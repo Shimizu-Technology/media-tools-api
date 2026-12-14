@@ -47,7 +47,7 @@ struct RenameRecordingSheet: View {
                         .textInputAutocapitalization(.sentences)
                         .submitLabel(.done)
                         .focused($isFocused)
-                        .onChange(of: name) { _, value in handleReturn(in: value) }
+                        .onChange(of: name) { previous, value in handleNewline(from: previous, to: value) }
                         .accessibilityIdentifier("recording.rename.field")
                         .listRowBackground(Theme.surface)
                 } footer: {
@@ -98,11 +98,12 @@ struct RenameRecordingSheet: View {
         return "Use a name you will recognize in search, exports, and collections."
     }
 
-    /// A title is one line, so Return saves. A newline anywhere else came from a paste.
-    private func handleReturn(in value: String) {
+    /// A title is one line. Return, wherever the cursor is, adds just a newline and saves;
+    /// pasted text carries its newlines with other text, and they become spaces.
+    private func handleNewline(from previous: String, to value: String) {
         guard value.contains("\n") else { return }
-        if value.hasSuffix("\n"), value.dropLast().contains("\n") == false {
-            name = String(value.dropLast())
+        if value.replacingOccurrences(of: "\n", with: "") == previous {
+            name = previous
             Task { await save() }
         } else {
             name = value.replacingOccurrences(of: "\n", with: " ")
@@ -111,7 +112,9 @@ struct RenameRecordingSheet: View {
 
     private func save() async {
         guard canSave else { return }
-        guard trimmedName != currentTitle else {
+        // Saving the same name still matters while the title is being generated: it is
+        // what tells the server to keep this name instead.
+        guard trimmedName != currentTitle || isAwaitingGeneratedTitle else {
             dismiss()
             return
         }

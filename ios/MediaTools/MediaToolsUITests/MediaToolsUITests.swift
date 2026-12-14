@@ -1467,8 +1467,8 @@ final class MediaToolsUITests: XCTestCase {
         XCTAssertTrue(field.waitForExistence(timeout: 5))
         expectation(for: NSPredicate(format: "hasKeyboardFocus == true"), evaluatedWith: field)
         waitForExpectations(timeout: 5)
-        field.typeText(" with Sam")
-        app.buttons["recording.rename.save"].tap()
+        // Return saves.
+        field.typeText(" with Sam\n")
         XCTAssertTrue(field.waitForNonExistence(timeout: 5))
 
         XCTAssertEqual(row.label, "Open Hafa Baby updates with Sam")

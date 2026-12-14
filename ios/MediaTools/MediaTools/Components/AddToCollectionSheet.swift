@@ -139,9 +139,10 @@ struct AddToCollectionSheet: View {
         defer { isAdding = false }
         var filed = false
         do {
-            if !currentCollectionIDs.contains(collection.id) {
-                try await service.addToCollection(collection.id, itemType: itemType, itemId: itemId)
-            }
+            // Always sent, even where this device thinks the item already is: that can be
+            // stale, and a move must never remove it from the old one without a home.
+            // The server ignores a duplicate.
+            try await service.addToCollection(collection.id, itemType: itemType, itemId: itemId)
             filed = true
             try await leaveSourceCollection()
             addedTo = collection.id
