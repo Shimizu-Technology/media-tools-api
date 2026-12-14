@@ -106,8 +106,18 @@ private struct RecordingLiveActivity: Widget {
                 Spacer()
 
                 HStack(spacing: 8) {
-                    // Interrupted offers Resume too: iOS does not always report a call's end.
-                    if context.state.isPaused || context.state.isInterrupted {
+                    // After a call iOS may refuse the microphone to an app in the
+                    // background, so that Resume opens the recorder, where it shows.
+                    if context.state.isInterrupted {
+                        Link(destination: Self.recorderURL) {
+                            Image(systemName: "play.fill")
+                                .font(.headline)
+                                .foregroundStyle(Theme.onHero)
+                                .frame(width: 44, height: 44)
+                                .background(Theme.onHero.opacity(0.22), in: Circle())
+                        }
+                        .accessibilityLabel("Open Media Tools to resume recording")
+                    } else if context.state.isPaused {
                         Button(intent: ResumeRecordingIntent()) {
                             Image(systemName: "play.fill")
                                 .font(.headline)
@@ -144,7 +154,7 @@ private struct RecordingLiveActivity: Widget {
             .background(Theme.heroGradient)
             .activityBackgroundTint(Theme.heroIcon)
             .activitySystemActionForegroundColor(Theme.onHero)
-            .widgetURL(URL(string: "mediatools://record"))
+            .widgetURL(Self.recorderURL)
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
@@ -162,7 +172,15 @@ private struct RecordingLiveActivity: Widget {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
-                        if context.state.isPaused || context.state.isInterrupted {
+                        if context.state.isInterrupted {
+                            Link(destination: Self.recorderURL) {
+                                Label("Resume", systemImage: "play.fill")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(.white)
+                            .accessibilityLabel("Open Media Tools to resume recording")
+                        } else if context.state.isPaused {
                             Button(intent: ResumeRecordingIntent()) {
                                 Label("Resume", systemImage: "play.fill")
                                     .font(.caption.weight(.semibold))
@@ -196,12 +214,13 @@ private struct RecordingLiveActivity: Widget {
                 Image(systemName: activityIcon(for: context.state))
                     .foregroundStyle(activityColor(for: context.state))
             }
-            .widgetURL(URL(string: "mediatools://record"))
+            .widgetURL(Self.recorderURL)
             .keylineTint(Theme.heroIcon)
         }
     }
 
     /// Readable on the Dynamic Island's black background in every appearance.
+    private static let recorderURL = URL(string: "mediatools://record")!
     private static let islandRecording = Color(red: 0xFF / 255, green: 0x8F / 255, blue: 0x5E / 255)
 
     private func activityTitle(for state: RecordingActivityAttributes.ContentState) -> String {

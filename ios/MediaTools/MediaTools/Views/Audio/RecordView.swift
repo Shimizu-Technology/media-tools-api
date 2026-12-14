@@ -121,6 +121,10 @@ struct RecordView: View {
                 announcement = "Recording resumed"
             case (_, .interrupted):
                 announcement = "Recording interrupted by another audio source"
+            case (.interrupted, .recording):
+                announcement = "Recording resumed"
+            case (.interrupted, .paused):
+                announcement = "Recording paused"
             case (_, .idle):
                 announcement = recorder.statusMessage ?? "Recording stopped"
             default:
@@ -130,6 +134,11 @@ struct RecordView: View {
                 notification: .announcement,
                 argument: announcement
             )
+        }
+        .onChange(of: recorder.statusMessage) { _, message in
+            // The call ended, but capture waits for a tap.
+            guard message == RecordingCoordinator.heldAfterInterruptionMessage else { return }
+            UIAccessibility.post(notification: .announcement, argument: message)
         }
         .alert(
             "Remove this share?",
@@ -282,6 +291,10 @@ struct RecordView: View {
                 Image(systemName: "pause.fill")
                     .accessibilityHidden(true)
                 Text("Paused")
+            case .interrupted where recorder.statusMessage == RecordingCoordinator.heldAfterInterruptionMessage:
+                Image(systemName: "pause.fill")
+                    .accessibilityHidden(true)
+                Text("Paused")
             case .interrupted:
                 Image(systemName: "exclamationmark.circle")
                     .accessibilityHidden(true)
@@ -364,11 +377,11 @@ struct RecordView: View {
         if recorder.errorMessage == RecordingCoordinator.resumeBlockedMessage {
             return RecordingCoordinator.resumeBlockedMessage
         }
-        if recorder.isInterrupted {
-            return "A call or another app has the microphone. Everything so far is saved. Tap Resume when it’s done, or stop and save now."
-        }
         if recorder.statusMessage == RecordingCoordinator.heldAfterInterruptionMessage {
             return RecordingCoordinator.heldAfterInterruptionMessage
+        }
+        if recorder.isInterrupted {
+            return "A call or another app has the microphone. Everything so far is saved. Tap Resume when it’s done, or stop and save now."
         }
         if recorder.isPaused { return "No audio is being added. Resume when you’re ready, or stop and save." }
         return ActionButtonSupport.isAvailable

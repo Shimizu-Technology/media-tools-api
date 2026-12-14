@@ -1312,6 +1312,7 @@ final class RecordingCoordinator {
     private static let invalidRecordingMessage =
         "This older recording ended before its audio index was saved. Export and keep the original file for a best-effort recovery attempt on a computer."
 
+    static let interruptedMessage = "Recording paused by another audio source"
     static let heldAfterInterruptionMessage =
         "Paused after a call or another app. Resume to keep adding to this recording."
     static let resumeBlockedMessage =
@@ -1442,7 +1443,11 @@ final class RecordingCoordinator {
 
         switch type {
         case .began:
-            guard captureState != .interrupted else { return }
+            guard captureState != .interrupted else {
+                // A second call while one recording waits after the first.
+                statusMessage = Self.interruptedMessage
+                return
+            }
             stateBeforeInterruption = captureState
             if let audioRecorder {
                 duration = max(duration, audioRecorder.currentTime)
@@ -1452,7 +1457,7 @@ final class RecordingCoordinator {
             timer = nil
             captureState = .interrupted
             audioLevel = 0
-            statusMessage = "Recording paused by another audio source"
+            statusMessage = Self.interruptedMessage
             updateLiveActivity()
         case .ended:
             // A tap on Resume may already have picked capture back up.
@@ -1484,8 +1489,12 @@ final class RecordingCoordinator {
 
     /// A call the person answered usually ends without iOS offering the microphone back,
     /// and sometimes the end is never reported at all. Ending the capture there split one
-    /// meeting into two recordings, or left one with nothing but Stop. Instead it waits,
-    /// paused, on the same file until the person resumes or stops it.
+    /// meeting into two recordings, or left one with nothing but Stop. Instead it waits on
+    /// the same file until the person resumes or stops it.
+    ///
+    /// It stays `.interrupted` rather than `.paused`: iOS gave the microphone away, and may
+    /// refuse it back to an app in the background, so Resume belongs in the app, where a
+    /// refusal can be seen. A deliberate pause keeps the session and can resume anywhere.
     private func holdAfterInterruption() {
         guard isRecording else { return }
         if let audioRecorder {
@@ -1496,7 +1505,7 @@ final class RecordingCoordinator {
         timer?.invalidate()
         timer = nil
         stateBeforeInterruption = nil
-        captureState = .paused
+        captureState = .interrupted
         audioLevel = 0
         statusMessage = Self.heldAfterInterruptionMessage
         updateLiveActivity()

@@ -62,6 +62,13 @@ final class RecordingInterruptionTests: XCTestCase {
         XCTAssertEqual(recorder.captureState, state, file: file, line: line)
     }
 
+    private func waitForMessage(_ message: String, file: StaticString = #filePath, line: UInt = #line) async {
+        for _ in 0..<200 where recorder.statusMessage != message {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(recorder.statusMessage, message, file: file, line: line)
+    }
+
     /// Gives a notification that should change nothing every chance to.
     private func settle() async {
         for _ in 0..<20 { try? await Task.sleep(for: .milliseconds(5)) }
@@ -71,17 +78,19 @@ final class RecordingInterruptionTests: XCTestCase {
 
     /// The reported defect: an answered call ended without iOS offering the microphone
     /// back, and the recording was finalized, so the rest of the meeting needed a new one.
-    func testACallThatEndsWithoutResumeLeavesTheSameRecordingPausedToContinue() async {
+    /// It stays interrupted, not paused: iOS gave the microphone away, so the Live Activity
+    /// sends Resume to the app rather than trying it from the background.
+    func testACallThatEndsWithoutResumeLeavesTheSameRecordingWaitingToContinue() async {
         let recordingID = savedRecordings.first?.id
         post(.began)
         await waitFor(.interrupted)
         post(.ended, shouldResume: false)
-        await waitFor(.paused)
+        await waitForMessage(RecordingCoordinator.heldAfterInterruptionMessage)
 
+        XCTAssertEqual(recorder.captureState, .interrupted)
         XCTAssertTrue(recorder.isRecording, "Capture is still open, not saved and closed")
         XCTAssertEqual(savedRecordings.count, 1)
         XCTAssertEqual(savedRecordings.first?.state, .recording)
-        XCTAssertEqual(recorder.statusMessage, RecordingCoordinator.heldAfterInterruptionMessage)
 
         XCTAssertTrue(recorder.resume())
         XCTAssertEqual(recorder.captureState, .recording)
@@ -124,6 +133,17 @@ final class RecordingInterruptionTests: XCTestCase {
     }
 
     /// An interruption type from a later iOS must not close the recording either.
+    /// A second call while the first one's recording waits says a call is on again.
+    func testASecondCallWhileWaitingSaysSo() async {
+        post(.began)
+        await waitFor(.interrupted)
+        post(.ended, shouldResume: false)
+        await waitForMessage(RecordingCoordinator.heldAfterInterruptionMessage)
+        post(.began)
+        await waitForMessage(RecordingCoordinator.interruptedMessage)
+        XCTAssertEqual(recorder.captureState, .interrupted)
+    }
+
     func testAnUnknownInterruptionHoldsTheRecordingInsteadOfEndingIt() async {
         NotificationCenter.default.post(
             name: AVAudioSession.interruptionNotification,
