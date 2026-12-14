@@ -65,6 +65,7 @@ a Clerk development instance, and App Review rejected build 9.
 | K | Redesign: Sunrise Home, Studio Library | J | Merged (#116 to #121); build 15 is the TestFlight release for Leon's device test |
 | L | Export files carry the transcript; Copy All on iOS and web | K | Merged (#123); build 16 supersedes 15 for Leon's device test |
 | M | Shared Voice Memos with stale trailing bytes import instead of failing as an invalid container | L | #125; build 17 supersedes 16 for Leon's device test |
+| N | Library paging, recordings held through a phone call, press-and-hold rename and move | M | #131, #132, #133; build 18 supersedes 17 for Leon's device test, including a real call during a recording |
 
 ### A. iOS capture and results flow
 
