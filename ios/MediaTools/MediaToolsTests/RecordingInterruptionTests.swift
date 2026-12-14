@@ -142,6 +142,11 @@ final class RecordingInterruptionTests: XCTestCase {
         post(.began)
         await waitForMessage(RecordingCoordinator.interruptedMessage)
         XCTAssertEqual(recorder.captureState, .interrupted)
+
+        // That second call ending must not start recording again without a tap.
+        post(.ended, shouldResume: true)
+        await waitForMessage(RecordingCoordinator.heldAfterInterruptionMessage)
+        XCTAssertEqual(recorder.captureState, .interrupted)
     }
 
     func testAnUnknownInterruptionHoldsTheRecordingInsteadOfEndingIt() async {

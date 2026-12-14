@@ -1470,6 +1470,12 @@ final class RecordingCoordinator {
                 updateLiveActivity()
                 return
             }
+            // Only capture that was running when the call came in picks up by itself. One
+            // already waiting after an earlier call keeps waiting for the person's tap.
+            guard previousState == .recording else {
+                holdAfterInterruption()
+                return
+            }
             let rawOptions = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
             if options.contains(.shouldResume) {
