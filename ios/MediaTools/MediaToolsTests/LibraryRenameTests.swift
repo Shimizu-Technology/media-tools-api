@@ -50,4 +50,15 @@ final class LibraryRenameTests: XCTestCase {
             LibraryRename(reference: reference, title: "Same")
         )
     }
+
+    func testReturnSavesWhereverTheCursorIs() {
+        XCTAssertEqual(RenameRecordingSheet.newlineEdit(from: "Call", to: "Call\n"), .returnKey)
+        XCTAssertEqual(RenameRecordingSheet.newlineEdit(from: "Call", to: "Ca\nll"), .returnKey)
+        XCTAssertNil(RenameRecordingSheet.newlineEdit(from: "Call", to: "Call with Sam"))
+    }
+
+    func testPastedLineBreaksBecomeSpaces() {
+        XCTAssertEqual(RenameRecordingSheet.newlineEdit(from: "", to: "A\n\nB"), .paste("A  B"))
+        XCTAssertEqual(RenameRecordingSheet.newlineEdit(from: "", to: "A\r\n\r\nB"), .paste("A  B"))
+    }
 }

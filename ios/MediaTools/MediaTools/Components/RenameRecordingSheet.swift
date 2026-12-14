@@ -98,18 +98,32 @@ struct RenameRecordingSheet: View {
         return "Use a name you will recognize in search, exports, and collections."
     }
 
+    enum NewlineEdit: Equatable {
+        case returnKey
+        case paste(String)
+    }
+
     /// A title is one line. Return, wherever the cursor is, adds exactly one newline and
-    /// nothing else, and saves; any other change that brings newlines is a paste, and they
-    /// become spaces.
-    private func handleNewline(from previous: String, to value: String) {
-        guard value.contains("\n") else { return }
+    /// nothing else; any other change that brings line breaks is a paste, and they become
+    /// spaces. Swift reads CRLF as one Character, so line breaks are matched by
+    /// `isNewline` rather than "\n".
+    static func newlineEdit(from previous: String, to value: String) -> NewlineEdit? {
+        guard value.contains(where: \.isNewline) else { return nil }
         let isReturn = value.count == previous.count + 1
-            && value.replacingOccurrences(of: "\n", with: "") == previous
-        if isReturn {
+            && String(value.filter { !$0.isNewline }) == previous
+        if isReturn { return .returnKey }
+        return .paste(String(value.map { $0.isNewline ? " " : $0 }))
+    }
+
+    private func handleNewline(from previous: String, to value: String) {
+        switch Self.newlineEdit(from: previous, to: value) {
+        case .returnKey:
             name = previous
             Task { await save() }
-        } else {
-            name = value.replacingOccurrences(of: "\n", with: " ")
+        case .paste(let line):
+            name = line
+        case nil:
+            break
         }
     }
 
