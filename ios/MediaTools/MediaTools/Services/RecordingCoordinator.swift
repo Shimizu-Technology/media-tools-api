@@ -908,7 +908,14 @@ final class RecordingCoordinator {
     func updateUploadProgress(_ recordingID: UUID, progress: Double) {
         guard let index = pendingRecordings.firstIndex(where: { $0.id == recordingID }) else { return }
         let normalized = min(max(progress, 0), 1)
-        let previousBucket = Int(((pendingRecordings[index].uploadProgress ?? 0) * 20).rounded(.down))
+        let previous = pendingRecordings[index].uploadProgress ?? 0
+        // URLSession reports progress many times a second, and Home and the Library
+        // redraw their whole lists on every change here, which made them stutter while
+        // a recording uploaded. The rows show whole percents, so only those land.
+        let previousPercent = Int((previous * 100).rounded(.down))
+        let nextPercent = Int((normalized * 100).rounded(.down))
+        guard nextPercent != previousPercent || (normalized == 1 && previous != 1) else { return }
+        let previousBucket = Int((previous * 20).rounded(.down))
         let nextBucket = Int((normalized * 20).rounded(.down))
         pendingRecordings[index].uploadProgress = normalized
         guard previousBucket != nextBucket || normalized == 1 else { return }
