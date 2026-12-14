@@ -149,6 +149,30 @@ final class RecordingInterruptionTests: XCTestCase {
         XCTAssertEqual(recorder.captureState, .interrupted)
     }
 
+    /// An earlier recording's upload finishing replaces the status line, but the one
+    /// waiting after the call is still paused, not interrupted again.
+    func testAnUploadFinishingElsewhereLeavesTheRecordingWaiting() async {
+        post(.began)
+        await waitFor(.interrupted)
+        post(.ended, shouldResume: false)
+        await waitForMessage(RecordingCoordinator.heldAfterInterruptionMessage)
+        XCTAssertTrue(recorder.isHeldAfterInterruption)
+
+        recorder.markServerAccepted(UUID(), transcriptionID: "earlier-recording")
+        XCTAssertNotEqual(recorder.statusMessage, RecordingCoordinator.heldAfterInterruptionMessage)
+        XCTAssertTrue(recorder.isHeldAfterInterruption)
+
+        post(.began)
+        await waitForMessage(RecordingCoordinator.interruptedMessage)
+        XCTAssertFalse(recorder.isHeldAfterInterruption, "A new call is on")
+        post(.ended, shouldResume: false)
+        await waitForMessage(RecordingCoordinator.heldAfterInterruptionMessage)
+        XCTAssertTrue(recorder.isHeldAfterInterruption)
+
+        XCTAssertTrue(recorder.resume())
+        XCTAssertFalse(recorder.isHeldAfterInterruption)
+    }
+
     func testAnUnknownInterruptionHoldsTheRecordingInsteadOfEndingIt() async {
         NotificationCenter.default.post(
             name: AVAudioSession.interruptionNotification,

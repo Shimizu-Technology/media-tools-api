@@ -135,10 +135,13 @@ struct RecordView: View {
                 argument: announcement
             )
         }
-        .onChange(of: recorder.statusMessage) { _, message in
+        .onChange(of: recorder.isHeldAfterInterruption) { _, isHeld in
             // The call ended, but capture waits for a tap.
-            guard message == RecordingCoordinator.heldAfterInterruptionMessage else { return }
-            UIAccessibility.post(notification: .announcement, argument: message)
+            guard isHeld else { return }
+            UIAccessibility.post(
+                notification: .announcement,
+                argument: RecordingCoordinator.heldAfterInterruptionMessage
+            )
         }
         .alert(
             "Remove this share?",
@@ -291,7 +294,7 @@ struct RecordView: View {
                 Image(systemName: "pause.fill")
                     .accessibilityHidden(true)
                 Text("Paused")
-            case .interrupted where recorder.statusMessage == RecordingCoordinator.heldAfterInterruptionMessage:
+            case .interrupted where recorder.isHeldAfterInterruption:
                 Image(systemName: "pause.fill")
                     .accessibilityHidden(true)
                 Text("Paused")
@@ -377,7 +380,7 @@ struct RecordView: View {
         // Only this recording's own error replaces the instructions. Others, such as an
         // earlier upload finishing, still show below the recorder.
         if let resumeErrorMessage = recorder.resumeErrorMessage { return resumeErrorMessage }
-        if recorder.statusMessage == RecordingCoordinator.heldAfterInterruptionMessage {
+        if recorder.isHeldAfterInterruption {
             return RecordingCoordinator.heldAfterInterruptionMessage
         }
         if recorder.isInterrupted {

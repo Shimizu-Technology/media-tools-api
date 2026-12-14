@@ -107,15 +107,16 @@ private struct RecordingLiveActivity: Widget {
 
                 HStack(spacing: 8) {
                     // After a call iOS may refuse the microphone to an app in the
-                    // background, so that Resume opens the recorder, where it shows.
+                    // background, so that Resume brings the app forward first.
                     if context.state.isInterrupted {
-                        Link(destination: Self.recorderURL) {
+                        Button(intent: ResumeAfterInterruptionIntent()) {
                             Image(systemName: "play.fill")
                                 .font(.headline)
                                 .foregroundStyle(Theme.onHero)
                                 .frame(width: 44, height: 44)
                                 .background(Theme.onHero.opacity(0.22), in: Circle())
                         }
+                        .buttonStyle(.plain)
                         .accessibilityLabel("Open Media Tools to resume recording")
                     } else if context.state.isPaused {
                         Button(intent: ResumeRecordingIntent()) {
@@ -173,7 +174,7 @@ private struct RecordingLiveActivity: Widget {
                             .foregroundStyle(.secondary)
                         Spacer()
                         if context.state.isInterrupted {
-                            Link(destination: Self.recorderURL) {
+                            Button(intent: ResumeAfterInterruptionIntent()) {
                                 Label("Resume", systemImage: "play.fill")
                                     .font(.caption.weight(.semibold))
                             }

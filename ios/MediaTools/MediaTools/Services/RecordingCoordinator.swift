@@ -28,7 +28,12 @@ final class RecordingCoordinator {
     static let pendingLegacyRecordingOwnerIDKey = "pendingLegacyRecordingOwnerID"
     static let pendingShareClaimOwnerIDKey = "pendingShareClaimOwnerID"
 
-    private(set) var captureState: RecordingCaptureState = .idle
+    private(set) var captureState: RecordingCaptureState = .idle {
+        didSet { if captureState != .interrupted { isHeldAfterInterruption = false } }
+    }
+    /// The call is over and capture waits for a tap. Kept apart from `statusMessage`,
+    /// which an earlier recording's upload can replace in the meantime.
+    private(set) var isHeldAfterInterruption = false
     private(set) var isStarting = false
     private(set) var pendingRecordings: [LocalRecording] = []
     private(set) var pendingSharedItems: [ShareInboxStore.Item] = []
@@ -1451,6 +1456,7 @@ final class RecordingCoordinator {
         case .began:
             guard captureState != .interrupted else {
                 // A second call while one recording waits after the first.
+                isHeldAfterInterruption = false
                 statusMessage = Self.interruptedMessage
                 return
             }
@@ -1518,6 +1524,7 @@ final class RecordingCoordinator {
         timer = nil
         stateBeforeInterruption = nil
         captureState = .interrupted
+        isHeldAfterInterruption = true
         audioLevel = 0
         statusMessage = Self.heldAfterInterruptionMessage
         updateLiveActivity()

@@ -94,6 +94,33 @@ struct ResumeRecordingIntent: LiveActivityIntent {
     }
 }
 
+/// The Live Activity's Resume for a recording a call left waiting. iOS may refuse the
+/// microphone to an app in the background after a call, so this one brings the app
+/// forward before resuming, like Quick Record. It resumes here rather than through a
+/// link, which only the signed-in app handles, so signed-out Quick Capture can continue.
+struct ResumeAfterInterruptionIntent: LiveActivityIntent {
+    static let title: LocalizedStringResource = "Resume Recording After a Call"
+    static let description = IntentDescription("Open Media Tools and resume the recording a call paused.")
+    static let openAppWhenRun = true
+
+    #if compiler(>=6.2)
+    @available(iOS 26.0, *)
+    static var supportedModes: IntentModes { [.foreground(.immediate)] }
+    #endif
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        #if WIDGET_EXTENSION
+        return .result()
+        #else
+        // A refusal shows on the recorder, which signed in is brought forward too.
+        _ = RecordingCoordinator.shared.resume()
+        QuickCaptureNavigation.requestRecordTab()
+        return .result()
+        #endif
+    }
+}
+
 extension Notification.Name {
     static let mediaToolsQuickCapture = Notification.Name("MediaToolsQuickCapture")
 }
