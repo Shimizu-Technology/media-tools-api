@@ -184,8 +184,9 @@ final class LibraryViewModel {
     private var paginationGeneration = 0
     private var lastLoadedAt: Date?
     private let now: () -> Date
-    /// The end of the list came into view while a reload was running, which holds
-    /// paging back. Those rows have already appeared, so nothing would ask again.
+    /// The end of the list has come into view and no page has landed since. A reload
+    /// holds paging back, and one can also throw away a page already on its way. The
+    /// rows at the end have appeared by then, so nothing else would ask again.
     private var wantsNextPage = false
 
     /// Separates tab switches and foregrounding from each other enough that
@@ -289,17 +290,18 @@ final class LibraryViewModel {
         guard let index = items.firstIndex(where: { $0.reference == reference }),
               Self.shouldPrefetch(itemIndex: index, itemCount: items.count)
         else { return }
-        guard !isLoading else {
-            wantsNextPage = true
-            return
-        }
+        wantsNextPage = true
+        guard !isLoading else { return }
         await loadNextPage(for: query)
     }
 
     /// Runs only once no reload is left: a newer one that is still running asks itself.
     private func loadDeferredPage() async {
         guard wantsNextPage, !isLoading else { return }
-        wantsNextPage = false
+        guard hasMore else {
+            wantsNextPage = false
+            return
+        }
         await loadNextPage(for: query)
     }
 
@@ -487,6 +489,7 @@ final class LibraryViewModel {
             let nextPage = currentPage + 1
             let endIndex = min(filtered.count, nextPage * pageSize)
             items = Array(filtered.prefix(endIndex))
+            wantsNextPage = false
             currentPage = nextPage
             totalPages = Int(ceil(Double(filtered.count) / Double(pageSize)))
             totalItems = filtered.count
@@ -502,6 +505,7 @@ final class LibraryViewModel {
                   pageGeneration == paginationGeneration
             else { return }
             items = deduplicated(items + response.data)
+            wantsNextPage = false
             currentPage = response.page
             totalPages = response.totalPages
             totalItems = response.totalItems

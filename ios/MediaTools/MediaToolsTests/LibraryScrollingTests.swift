@@ -66,6 +66,34 @@ final class LibraryScrollingTests: XCTestCase {
         XCTAssertEqual(model.items.map(\.id), ["a", "b", "c", "d"])
     }
 
+    /// A rename or move invalidates the list while the next page is on its way, which
+    /// throws that page away. The refresh that follows still has to fetch it.
+    func testAPageThrownAwayByAChangeIsFetchedAgainAfterTheRefresh() async {
+        let held = HeldPages()
+        let model = LibraryViewModel(pageSize: 2, loadPage: { number, _ in try await held.next(number) })
+
+        let first = Task { await model.refresh() }
+        await held.waitForRequest(1)
+        held.release(page(1, ["a", "b"], totalPages: 3))
+        await first.value
+
+        let paging = Task { await model.prefetchIfNeeded(after: model.items[1].reference) }
+        await held.waitForRequest(2)
+        model.invalidate()
+        held.release(page(2, ["c", "d"], totalPages: 3))
+        await paging.value
+        XCTAssertEqual(model.items.map(\.id), ["a", "b"], "The stale page did not land")
+
+        let refresh = Task { await model.refresh() }
+        await held.waitForRequest(3)
+        held.release(page(1, ["a", "b"], totalPages: 3))
+        await held.waitForRequest(4)
+        XCTAssertEqual(held.requestedPages, [1, 2, 1, 2])
+        held.release(page(2, ["c", "d"], totalPages: 3))
+        await refresh.value
+        XCTAssertEqual(model.items.map(\.id), ["a", "b", "c", "d"])
+    }
+
     /// A new filter or search starts over; the old list's wish for more does not carry.
     func testANewQueryDropsAPageAskedForUnderTheOldOne() async {
         let held = HeldPages()
