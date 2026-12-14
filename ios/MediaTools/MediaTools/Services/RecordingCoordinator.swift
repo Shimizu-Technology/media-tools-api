@@ -50,6 +50,8 @@ final class RecordingCoordinator {
     private var lastCheckpointedDuration: TimeInterval = 0
     private var lastStorageCheckDuration: TimeInterval = 0
     private var stateBeforeInterruption: RecordingCaptureState?
+    /// The error a failed Resume left, so a later successful one can clear it and only it.
+    private var resumeErrorMessage: String?
     private let notificationObservers = NotificationObserverBag()
     private var store: RecordingStore?
     /// False until the saved manifest has been read. Until then this launch only
@@ -721,9 +723,11 @@ final class RecordingCoordinator {
             statusMessage = "Recording resumed"
             return true
         } catch {
-            errorMessage = wasInterrupted
+            let message = wasInterrupted
                 ? Self.resumeBlockedMessage
                 : "Recording is still paused and could not resume: \(error.localizedDescription)"
+            errorMessage = message
+            resumeErrorMessage = message
             return false
         }
     }
@@ -739,7 +743,8 @@ final class RecordingCoordinator {
         }
         captureState = .recording
         stateBeforeInterruption = nil
-        if errorMessage == Self.resumeBlockedMessage { errorMessage = nil }
+        if let resumeErrorMessage, errorMessage == resumeErrorMessage { errorMessage = nil }
+        resumeErrorMessage = nil
         startMeterTimer()
         updateLiveActivity()
     }
