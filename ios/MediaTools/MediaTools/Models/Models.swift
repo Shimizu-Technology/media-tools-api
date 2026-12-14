@@ -172,7 +172,7 @@ struct PDFExtraction: Identifiable, Codable {
 struct LibraryListItem: Identifiable, Codable, Hashable {
     let id: String
     let itemType: String
-    let title: String
+    var title: String
     let subtitle: String
     let status: String
     let wordCount: Int
@@ -298,6 +298,14 @@ struct LibraryListResponse: Codable {
 
 /// IDs are only unique inside their media table, so every selection and
 /// navigation destination carries the type as part of its identity.
+/// One rename, told to every list. It has its own identity, so a second rename to the
+/// same name still reaches them.
+struct LibraryRename: Equatable {
+    let id = UUID()
+    let reference: LibraryReference
+    let title: String
+}
+
 struct LibraryReference: Identifiable, Codable, Hashable {
     let itemType: String
     let itemId: String

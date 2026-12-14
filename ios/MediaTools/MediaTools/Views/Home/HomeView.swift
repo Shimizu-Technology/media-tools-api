@@ -14,6 +14,7 @@ struct HomeView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var optionsTarget: DeviceItemTarget?
+    @State private var itemAction: LibraryItemActionRequest?
     @State private var width: CGFloat = 0
     @State private var isVisible = false
 
@@ -36,6 +37,7 @@ struct HomeView: View {
         .statusBarBackdrop()
         .refreshable { await model.refresh() }
         .deviceItemActions(target: $optionsTarget)
+        .libraryItemActions($itemAction)
         .onAppear {
             isVisible = true
             Task { await model.refreshIfStale() }
@@ -244,6 +246,11 @@ struct HomeView: View {
                     RecentCard(item: item)
                 }
                 .buttonStyle(PressFeedbackButtonStyle(pressedScale: 0.985))
+                .contextMenu {
+                    LibraryItemMenu(target: LibraryItemActionTarget(item)) { action in
+                        itemAction = LibraryItemActionRequest(target: LibraryItemActionTarget(item), action: action)
+                    }
+                }
                 .accessibilityLabel("Open \(item.displayTitle)")
                 .accessibilityIdentifier("home-row-\(item.reference.id)")
             }

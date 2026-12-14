@@ -18,6 +18,8 @@ final class MediaToolsService {
     private(set) var libraryRevision = 0
     /// What has been deleted this session. Lists drop these at once, before any refresh.
     private(set) var deletedReferences: Set<LibraryReference> = []
+    /// The newest rename, so every list shows it at once instead of after its refresh.
+    private(set) var lastRename: LibraryRename?
     @ObservationIgnored private var libraryListSequence = 0
     @ObservationIgnored private var rowSequences: [LibraryReference: Int] = [:]
     /// A collection made a moment ago may not be in `collections` yet.
@@ -213,6 +215,13 @@ final class MediaToolsService {
             body: RenameAudioRequest(name: name)
         )
         upsertAudioItem(item)
+        let reference = LibraryReference(itemType: "audio", itemId: id)
+        let title = item.displayTitle
+        if var row = libraryRows[reference.normalized] {
+            row.title = title
+            libraryRows[reference.normalized] = row
+        }
+        lastRename = LibraryRename(reference: reference, title: title)
         noteLibraryChanged()
         return item
     }
@@ -471,6 +480,19 @@ final class MediaToolsService {
             addedCollections[key, default: []].append(
                 LibraryItemCollection(id: known.id, name: known.name, color: known.color)
             )
+        }
+        noteLibraryChanged()
+    }
+
+    /// `membershipID` is the collection's own row for the item, which is what the server
+    /// removes; a collection's item list carries it.
+    func removeFromCollection(_ collectionId: String, membershipID: String, reference: LibraryReference) async throws {
+        try await api.delete("/collections/\(collectionId)/items/\(membershipID)")
+        let key = reference.normalized
+        addedCollections[key]?.removeAll { $0.id == collectionId }
+        if var row = libraryRows[key], row.collections?.contains(where: { $0.id == collectionId }) == true {
+            row.collections?.removeAll { $0.id == collectionId }
+            libraryRows[key] = row
         }
         noteLibraryChanged()
     }

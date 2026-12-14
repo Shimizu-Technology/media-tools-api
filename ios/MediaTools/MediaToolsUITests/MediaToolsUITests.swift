@@ -1450,6 +1450,74 @@ final class MediaToolsUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["UI test recording"].waitForExistence(timeout: 10))
     }
 
+    /// Renaming is usually an addition to the generated title, so the field opens with
+    /// the cursor after it, and the row shows the new name without a refresh.
+    func testPressAndHoldAddsToARecordingsTitleFromTheLibrary() {
+        let app = XCUIApplication()
+        app.launchArguments = signedInFixture + ["-ui-test-rich-content", "-ui-test-reset-recordings"]
+        app.launch()
+
+        openLibrary(in: app)
+        let row = app.buttons["library-row-audio:rich-hafa"]
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.press(forDuration: 1)
+        app.buttons["Rename"].tap()
+
+        let field = app.textFields["recording.rename.field"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        expectation(for: NSPredicate(format: "hasKeyboardFocus == true"), evaluatedWith: field)
+        waitForExpectations(timeout: 5)
+        // Return saves.
+        field.typeText(" with Sam\n")
+        XCTAssertTrue(field.waitForNonExistence(timeout: 5))
+
+        XCTAssertEqual(row.label, "Open Hafa Baby updates with Sam")
+    }
+
+    func testPressAndHoldMovesAnItemBetweenCollections() {
+        let app = XCUIApplication()
+        app.launchArguments = signedInFixture + ["-ui-test-rich-content", "-ui-test-reset-recordings"]
+        app.launch()
+
+        openCollections(in: app)
+        let baby = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Baby'")).firstMatch
+        XCTAssertTrue(baby.waitForExistence(timeout: 10))
+        baby.tap()
+        let item = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Hafa Baby updates'")).firstMatch
+        XCTAssertTrue(item.waitForExistence(timeout: 10))
+        item.press(forDuration: 1)
+        app.buttons["Move to Another Collection"].tap()
+
+        XCTAssertTrue(app.navigationBars["Move to Collection"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Baby'")).firstMatch.exists,
+                       "The collection it is leaving is not a choice")
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Work'")).firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["Empty Collection"].waitForExistence(timeout: 10))
+
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Work'")).firstMatch.tap()
+        XCTAssertTrue(item.waitForExistence(timeout: 10))
+    }
+
+    func testTappingARecordingsTitleRenamesIt() {
+        let app = XCUIApplication()
+        app.launchArguments = signedInFixture + [
+            "-ui-test-rich-content",
+            "-ui-test-notification-route",
+            "-ui-test-reset-recordings",
+        ]
+        app.launch()
+
+        let title = app.staticTexts["detail.title"]
+        XCTAssertTrue(title.waitForExistence(timeout: 10))
+        title.tap()
+        let field = app.textFields["recording.rename.field"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        XCTAssertEqual(field.value as? String, "Monday planning call")
+        app.buttons["Cancel"].tap()
+        XCTAssertTrue(field.waitForNonExistence(timeout: 5))
+    }
+
     func testCollectionsFilterTheLibrary() {
         let app = XCUIApplication()
         app.launchArguments = signedInFixture + ["-ui-test-reset-recordings"]

@@ -9,7 +9,7 @@ struct LibraryView: View {
     @State private var pendingDeletion: [LibraryReference] = []
     @State private var showDeleteConfirmation = false
     @State private var isDeleting = false
-    @State private var collectionTarget: LibraryReference?
+    @State private var itemAction: LibraryItemActionRequest?
     @State private var optionsTarget: DeviceItemTarget?
     @State private var isVisible = false
     @State private var listWidth: CGFloat = 0
@@ -49,13 +49,7 @@ struct LibraryView: View {
                 if isSelecting { selectionBar }
             }
             .deviceItemActions(target: $optionsTarget)
-            .sheet(item: $collectionTarget) { reference in
-                AddToCollectionSheet(
-                    itemType: reference.collectionItemType,
-                    itemId: reference.itemId,
-                    onDismiss: { collectionTarget = nil }
-                )
-            }
+            .libraryItemActions($itemAction)
             .confirmationDialog(
                 deletionTitle,
                 isPresented: $showDeleteConfirmation,
@@ -534,12 +528,26 @@ struct LibraryView: View {
             }
             .swipeActions(edge: .leading, allowsFullSwipe: true) {
                 Button {
-                    collectionTarget = item.reference
+                    perform(.addToCollection, on: LibraryItemActionTarget(item))
                 } label: {
                     Label("Collect", systemImage: "folder.badge.plus")
                 }
                 .tint(Theme.heroIcon)
             }
+            .contextMenu {
+                LibraryItemMenu(target: LibraryItemActionTarget(item)) { action in
+                    perform(action, on: LibraryItemActionTarget(item))
+                }
+            }
+        }
+    }
+
+    /// Deleting keeps the Library's own path, which also serves its selection.
+    private func perform(_ action: LibraryItemAction, on target: LibraryItemActionTarget) {
+        if case .delete = action {
+            requestDeletion([target.reference])
+        } else {
+            itemAction = LibraryItemActionRequest(target: target, action: action)
         }
     }
 
@@ -570,7 +578,7 @@ struct LibraryView: View {
                     systemImage: model.query.search.isEmpty ? "tray" : "magnifyingglass",
                     title: model.query.search.isEmpty ? "Empty Collection" : "No Results",
                     message: model.query.search.isEmpty
-                        ? "Swipe right on anything in your Library to add it."
+                        ? "Swipe right on anything in your Library, or press and hold it, to add it."
                         : "Try a different title."
                 )
             }
@@ -593,6 +601,19 @@ struct LibraryView: View {
                     .padding(.vertical, 10)
                 }
                 .buttonStyle(RowButtonStyle())
+                .contextMenu {
+                    if let filter = model.selectedCollection {
+                        let target = LibraryItemActionTarget(
+                            item,
+                            in: CollectionMembership(
+                                collectionID: filter.id,
+                                collectionName: filter.name,
+                                membershipID: item.id
+                            )
+                        )
+                        LibraryItemMenu(target: target) { perform($0, on: target) }
+                    }
+                }
                 .libraryRowStyle(insets: rowInsets)
             }
         }

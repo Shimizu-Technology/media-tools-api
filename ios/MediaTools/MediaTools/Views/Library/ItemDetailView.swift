@@ -47,8 +47,6 @@ struct ItemDetailView: View {
     @State private var tagInput = ""
     @State private var isSavingPreferences = false
     @State private var showRenameSheet = false
-    @State private var renameValue = ""
-    @State private var isRenaming = false
     @State private var isRetrying = false
     /// Nil until someone picks: timed lines when the audio has them, otherwise text.
     @State private var transcriptModeChoice: TranscriptViewMode?
@@ -162,7 +160,12 @@ struct ItemDetailView: View {
             ExportSheet(text: payload.text, title: payload.title)
         }
         .sheet(isPresented: $showRenameSheet) {
-            renameSheet
+            RenameRecordingSheet(
+                currentTitle: title,
+                isAwaitingGeneratedTitle: audio.map { $0.status == "pending" || $0.status == "processing" } ?? false
+            ) { name in
+                applyAudio(try await service.renameAudioItem(itemId, name: name))
+            }
         }
         .sheet(isPresented: $showTagsSheet) {
             tagsSheet
@@ -236,7 +239,7 @@ struct ItemDetailView: View {
                     Label("Add to Collection", systemImage: "folder.badge.plus")
                 }
                 if isAudioItem {
-                    Button(action: beginRename) {
+                    Button { showRenameSheet = true } label: {
                         Label("Rename Recording", systemImage: "pencil")
                     }
                 }
@@ -373,12 +376,30 @@ struct ItemDetailView: View {
 
     private var headerSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(title)
-                .font(.displayTitle)
-                .tracking(-0.3)
-                .foregroundStyle(Theme.text)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityAddTraits(.isHeader)
+            if isAudioItem {
+                // Renaming is common enough to sit on the title itself. It stays a
+                // heading for VoiceOver, with Rename among its actions.
+                (Text(title) + Text(verbatim: "  ") + Text(Image(systemName: "pencil"))
+                    .font(.title3)
+                    .foregroundStyle(Theme.textSecondary))
+                    .font(.displayTitle)
+                    .tracking(-0.3)
+                    .foregroundStyle(Theme.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .contentShape(Rectangle())
+                    .onTapGesture { showRenameSheet = true }
+                    .accessibilityLabel(title)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityAction(named: "Rename") { showRenameSheet = true }
+                    .accessibilityIdentifier("detail.title")
+            } else {
+                Text(title)
+                    .font(.displayTitle)
+                    .tracking(-0.3)
+                    .foregroundStyle(Theme.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+            }
 
             if let metadataText {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -1166,73 +1187,6 @@ struct ItemDetailView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Dismiss error")
-        }
-    }
-
-    private var renameSheet: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    TextField("Recording title", text: $renameValue)
-                        .textInputAutocapitalization(.sentences)
-                        .submitLabel(.done)
-                        .onSubmit { Task { await renameAudio() } }
-                        .accessibilityIdentifier("recording.rename.field")
-                        .listRowBackground(Theme.surface)
-                } footer: {
-                    Text("Use a name you will recognize in search, exports, and collections.")
-                        .foregroundStyle(Theme.textSecondary)
-                }
-
-                if let detailError {
-                    Section {
-                        InlineError(detailError)
-                            .listRowBackground(Color.clear)
-                    }
-                }
-            }
-            .themedListBackground()
-            .navigationTitle("Rename Recording")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { showRenameSheet = false }
-                        .disabled(isRenaming)
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button {
-                        Task { await renameAudio() }
-                    } label: {
-                        if isRenaming { ProgressView() } else { Text("Save") }
-                    }
-                    .disabled(renameValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isRenaming)
-                    .accessibilityIdentifier("recording.rename.save")
-                }
-            }
-        }
-        .presentationDetents([.medium, .large])
-    }
-
-    private func beginRename() {
-        renameValue = title
-        detailError = nil
-        showRenameSheet = true
-    }
-
-    private func renameAudio() async {
-        guard isAudioItem else { return }
-        let nextName = renameValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !nextName.isEmpty else { return }
-        isRenaming = true
-        detailError = nil
-        defer { isRenaming = false }
-        do {
-            applyAudio(try await service.renameAudioItem(itemId, name: nextName))
-            showRenameSheet = false
-            Haptics.success()
-        } catch {
-            detailError = error.localizedDescription
-            Haptics.error()
         }
     }
 
