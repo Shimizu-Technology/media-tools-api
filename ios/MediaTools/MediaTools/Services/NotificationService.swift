@@ -103,6 +103,21 @@ enum NotificationService {
         )
     }
 
+    static let recordingPausedType = "recording"
+
+    /// After a call, someone is rarely looking at Media Tools. A tap opens the recorder.
+    static func notifyRecordingPaused() {
+        let content = UNMutableNotificationContent()
+        content.title = "Recording Paused"
+        content.body = "Your recording is waiting after the interruption. Tap to resume it."
+        content.sound = .default
+        content.userInfo = ["type": recordingPausedType]
+
+        UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: "recording-paused", content: content, trigger: nil)
+        )
+    }
+
     static func notifyAudioStatusUnavailable(title: String, itemId: String) {
         let content = UNMutableNotificationContent()
         content.title = "Check Transcription Status"

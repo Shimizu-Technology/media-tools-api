@@ -709,26 +709,39 @@ final class RecordingCoordinator {
         return true
     }
 
+    /// Also works from an interruption iOS never reported the end of. A call that is
+    /// still holding the microphone makes this fail, and capture keeps waiting.
     @discardableResult
     func resume() -> Bool {
-        guard captureState == .paused else { return false }
+        guard captureState == .paused || captureState == .interrupted else { return false }
+        let wasInterrupted = captureState == .interrupted
 
         do {
-            if !simulatesCapture {
-                try AVAudioSession.sharedInstance().setActive(true)
-                guard let audioRecorder, audioRecorder.record() else {
-                    throw RecordingCoordinatorError.couldNotResume
-                }
-            }
-            captureState = .recording
+            try continueCapture()
             statusMessage = "Recording resumed"
-            startMeterTimer()
-            updateLiveActivity()
             return true
         } catch {
-            errorMessage = "Recording is still paused and could not resume: \(error.localizedDescription)"
+            errorMessage = wasInterrupted
+                ? Self.resumeBlockedMessage
+                : "Recording is still paused and could not resume: \(error.localizedDescription)"
             return false
         }
+    }
+
+    /// Picks capture back up in the same file, so a recording split by a pause or a
+    /// call is still one recording.
+    private func continueCapture() throws {
+        if !simulatesCapture {
+            try AVAudioSession.sharedInstance().setActive(true)
+            guard let audioRecorder, audioRecorder.record() else {
+                throw RecordingCoordinatorError.couldNotResume
+            }
+        }
+        captureState = .recording
+        stateBeforeInterruption = nil
+        if errorMessage == Self.resumeBlockedMessage { errorMessage = nil }
+        startMeterTimer()
+        updateLiveActivity()
     }
 
     func discard(_ recording: LocalRecording) {
@@ -1299,6 +1312,11 @@ final class RecordingCoordinator {
     private static let invalidRecordingMessage =
         "This older recording ended before its audio index was saved. Export and keep the original file for a best-effort recovery attempt on a computer."
 
+    static let heldAfterInterruptionMessage =
+        "Paused after a call or another app. Resume to keep adding to this recording."
+    static let resumeBlockedMessage =
+        "Another app is still using the microphone. End the call or audio, then tap Resume."
+
     #if DEBUG
     /// The two shapes on a real iPhone: a recording recovered after an interruption,
     /// never flagged for automatic transcription, and an old `.m4a` with no index.
@@ -1437,6 +1455,8 @@ final class RecordingCoordinator {
             statusMessage = "Recording paused by another audio source"
             updateLiveActivity()
         case .ended:
+            // A tap on Resume may already have picked capture back up.
+            guard captureState == .interrupted else { return }
             let previousState = stateBeforeInterruption
             stateBeforeInterruption = nil
             if previousState == .paused {
@@ -1447,31 +1467,41 @@ final class RecordingCoordinator {
             }
             let rawOptions = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
-            guard options.contains(.shouldResume), let audioRecorder else {
-                finalizeRecording(
-                    state: .interrupted,
-                    message: "Recording stopped after an audio interruption."
-                )
-                return
+            if options.contains(.shouldResume) {
+                do {
+                    try continueCapture()
+                    statusMessage = "Recording resumed"
+                    return
+                } catch {
+                    // iOS can refuse the microphone to an app still in the background.
+                }
             }
-            do {
-                try AVAudioSession.sharedInstance().setActive(true)
-                guard audioRecorder.record() else { throw RecordingCoordinatorError.couldNotResume }
-                captureState = .recording
-                statusMessage = "Recording resumed"
-                startMeterTimer()
-                updateLiveActivity()
-            } catch {
-                finalizeRecording(
-                    state: .interrupted,
-                    message: "Recording could not resume after an interruption."
-                )
-            }
+            holdAfterInterruption()
         @unknown default:
-            finalizeRecording(
-                state: .interrupted,
-                message: "Recording stopped after an unknown audio interruption."
-            )
+            holdAfterInterruption()
+        }
+    }
+
+    /// A call the person answered usually ends without iOS offering the microphone back,
+    /// and sometimes the end is never reported at all. Ending the capture there split one
+    /// meeting into two recordings, or left one with nothing but Stop. Instead it waits,
+    /// paused, on the same file until the person resumes or stops it.
+    private func holdAfterInterruption() {
+        guard isRecording else { return }
+        if let audioRecorder {
+            duration = max(duration, audioRecorder.currentTime)
+            audioRecorder.pause()
+        }
+        checkpointActiveRecordingIfNeeded(force: true)
+        timer?.invalidate()
+        timer = nil
+        stateBeforeInterruption = nil
+        captureState = .paused
+        audioLevel = 0
+        statusMessage = Self.heldAfterInterruptionMessage
+        updateLiveActivity()
+        if UIApplication.shared.applicationState != .active {
+            NotificationService.notifyRecordingPaused()
         }
     }
 

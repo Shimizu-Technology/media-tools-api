@@ -106,28 +106,27 @@ private struct RecordingLiveActivity: Widget {
                 Spacer()
 
                 HStack(spacing: 8) {
-                    if !context.state.isInterrupted {
-                        if context.state.isPaused {
-                            Button(intent: ResumeRecordingIntent()) {
-                                Image(systemName: "play.fill")
-                                    .font(.headline)
-                                    .foregroundStyle(Theme.onHero)
-                                    .frame(width: 44, height: 44)
-                                    .background(Theme.onHero.opacity(0.22), in: Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Resume recording")
-                        } else {
-                            Button(intent: PauseRecordingIntent()) {
-                                Image(systemName: "pause.fill")
-                                    .font(.headline)
-                                    .foregroundStyle(Theme.onHero)
-                                    .frame(width: 44, height: 44)
-                                    .background(Theme.onHero.opacity(0.22), in: Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Pause recording")
+                    // Interrupted offers Resume too: iOS does not always report a call's end.
+                    if context.state.isPaused || context.state.isInterrupted {
+                        Button(intent: ResumeRecordingIntent()) {
+                            Image(systemName: "play.fill")
+                                .font(.headline)
+                                .foregroundStyle(Theme.onHero)
+                                .frame(width: 44, height: 44)
+                                .background(Theme.onHero.opacity(0.22), in: Circle())
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Resume recording")
+                    } else {
+                        Button(intent: PauseRecordingIntent()) {
+                            Image(systemName: "pause.fill")
+                                .font(.headline)
+                                .foregroundStyle(Theme.onHero)
+                                .frame(width: 44, height: 44)
+                                .background(Theme.onHero.opacity(0.22), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Pause recording")
                     }
 
                     Button(intent: StopRecordingIntent()) {
@@ -163,22 +162,20 @@ private struct RecordingLiveActivity: Widget {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
-                        if !context.state.isInterrupted {
-                            if context.state.isPaused {
-                                Button(intent: ResumeRecordingIntent()) {
-                                    Label("Resume", systemImage: "play.fill")
-                                        .font(.caption.weight(.semibold))
-                                }
-                                .buttonStyle(.bordered)
-                                .tint(.white)
-                            } else {
-                                Button(intent: PauseRecordingIntent()) {
-                                    Label("Pause", systemImage: "pause.fill")
-                                        .font(.caption.weight(.semibold))
-                                }
-                                .buttonStyle(.bordered)
-                                .tint(.white)
+                        if context.state.isPaused || context.state.isInterrupted {
+                            Button(intent: ResumeRecordingIntent()) {
+                                Label("Resume", systemImage: "play.fill")
+                                    .font(.caption.weight(.semibold))
                             }
+                            .buttonStyle(.bordered)
+                            .tint(.white)
+                        } else {
+                            Button(intent: PauseRecordingIntent()) {
+                                Label("Pause", systemImage: "pause.fill")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(.white)
                         }
                         Button(intent: StopRecordingIntent()) {
                             Label("Stop & Save", systemImage: "stop.fill")
