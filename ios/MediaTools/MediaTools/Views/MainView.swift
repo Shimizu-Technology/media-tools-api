@@ -235,6 +235,11 @@ struct MainView: View {
             homeModel.remove(service.deletedReferences)
             libraryModel.remove(service.deletedReferences)
         }
+        .onChange(of: service.lastRename) { _, rename in
+            guard let rename else { return }
+            homeModel.apply(rename)
+            libraryModel.apply(rename)
+        }
         .task(id: service.libraryRevision) {
             guard service.libraryRevision > 0 else { return }
             do {

@@ -185,6 +185,7 @@ final class UITestAPIProtocol: URLProtocol {
         var archived: [String: Bool] = [:]
         var statuses: [String: String] = [:]
         var addedCollections: [String: [[String: String]]] = [:]
+        var removedCollections: [String: Set<String>] = [:]
     }
 
     private static func withEdits<T>(_ body: (inout RichEdits) -> T) -> T {
@@ -269,6 +270,17 @@ final class UITestAPIProtocol: URLProtocol {
         if method == "POST", path.hasSuffix("/retry") {
             Self.withEdits { $0.statuses[itemID] = "processing" }
             respond(["id": itemID, "title": "Retried", "status": "processing"])
+            return true
+        }
+        // Membership rows are named "member-<item id>" in `richCollection(id:)`.
+        if method == "DELETE", path.contains("/collections/rich-"), path.contains("/items/member-") {
+            let collectionID = parts.count >= 3 ? parts[parts.count - 3] : ""
+            let memberItem = String(url.lastPathComponent.dropFirst("member-".count))
+            Self.withEdits { edits in
+                edits.removedCollections[memberItem, default: []].insert(collectionID)
+                edits.addedCollections[memberItem]?.removeAll { $0["id"] == collectionID }
+            }
+            respondEmpty()
             return true
         }
         if method == "POST", path.hasSuffix("/items"), path.contains("/collections/rich-") {
@@ -485,7 +497,7 @@ final class UITestAPIProtocol: URLProtocol {
     private static func richCollection(id: String) -> [String: Any] {
         let collection = richCollections.first { $0["id"] as? String == id } ?? [:]
         let members = richLibraryItems.filter { item in
-            (item["collections"] as? [[String: String]])?.first?["id"] == id
+            (item["collections"] as? [[String: String]])?.contains { $0["id"] == id } == true
         }
         var result = collection
         result["items"] = members.map { item in
@@ -512,6 +524,10 @@ final class UITestAPIProtocol: URLProtocol {
             if let status = edits.statuses[id] { item["status"] = status }
             if let added = edits.addedCollections[id] {
                 item["collections"] = (item["collections"] as? [[String: String]] ?? []) + added
+            }
+            if let removed = edits.removedCollections[id] {
+                item["collections"] = (item["collections"] as? [[String: String]] ?? [])
+                    .filter { !removed.contains($0["id"] ?? "") }
             }
             return item
         }

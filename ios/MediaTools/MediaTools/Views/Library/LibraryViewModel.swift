@@ -345,6 +345,13 @@ final class LibraryViewModel {
         }
     }
 
+    /// Shows a rename straight away. The refresh that follows confirms it.
+    func apply(_ rename: LibraryRename) {
+        let key = rename.reference.normalized
+        guard let index = items.firstIndex(where: { $0.reference.normalized == key }) else { return }
+        items[index].title = rename.title
+    }
+
     private func withoutDeleted(_ source: [LibraryListItem]) -> [LibraryListItem] {
         source.filter { !deletedReferences.contains($0.reference.normalized) }
     }

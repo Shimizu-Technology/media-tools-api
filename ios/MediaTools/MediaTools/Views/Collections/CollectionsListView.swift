@@ -189,6 +189,7 @@ struct CollectionDetailView: View {
     @State private var collection: Collection?
     @State private var showChat = false
     @State private var error: String?
+    @State private var itemAction: LibraryItemActionRequest?
 
     private let service = MediaToolsService.shared
 
@@ -214,6 +215,19 @@ struct CollectionDetailView: View {
                                 }
                                 .frame(minHeight: 44, alignment: .leading)
                             }
+                            .contextMenu {
+                                let target = LibraryItemActionTarget(
+                                    item,
+                                    in: CollectionMembership(
+                                        collectionID: collection.id,
+                                        collectionName: collection.name,
+                                        membershipID: item.id
+                                    )
+                                )
+                                LibraryItemMenu(target: target) { action in
+                                    itemAction = LibraryItemActionRequest(target: target, action: action)
+                                }
+                            }
                             .listRowBackground(Color.clear)
                             .listRowSeparatorTint(Theme.separator)
                         }
@@ -221,7 +235,7 @@ struct CollectionDetailView: View {
                         ContentUnavailableView(
                             "Empty Collection",
                             systemImage: "tray",
-                            description: Text("Swipe right on anything in your Library to add it.")
+                            description: Text("Swipe right on anything in your Library, or press and hold it, to add it.")
                         )
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
@@ -270,6 +284,7 @@ struct CollectionDetailView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.background)
+        .libraryItemActions($itemAction)
         // Runs again after any known change, such as deleting one of its items.
         .task(id: service.libraryRevision) { await load() }
     }
