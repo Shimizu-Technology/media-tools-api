@@ -1614,7 +1614,7 @@ final class ModelDecodingTests: XCTestCase {
 
     @MainActor
     func testLibrarySnapshotSurvivesReentryAndPrefetchesBeforeTheLastRow() async {
-        let previewItems = (1...45).map { index in
+        let previewItems = (1...120).map { index in
             LibraryListItem(
                 id: "audio-\(index)", itemType: "audio", title: "Recording \(index).m4a",
                 subtitle: "EN", status: "completed", wordCount: index,
@@ -1625,21 +1625,22 @@ final class ModelDecodingTests: XCTestCase {
         let model = LibraryViewModel(previewItems: previewItems)
 
         await model.loadIfNeeded(for: model.query)
-        XCTAssertEqual(model.items.count, 20)
+        XCTAssertEqual(model.items.count, 50)
+        // Fifteen rows ahead of the end, so a fast scroll rarely outruns the next page.
         XCTAssertFalse(
-            LibraryViewModel.shouldPrefetch(itemIndex: 14, itemCount: model.items.count)
+            LibraryViewModel.shouldPrefetch(itemIndex: 34, itemCount: model.items.count)
         )
         XCTAssertTrue(
-            LibraryViewModel.shouldPrefetch(itemIndex: 15, itemCount: model.items.count)
+            LibraryViewModel.shouldPrefetch(itemIndex: 35, itemCount: model.items.count)
         )
 
         let anchor = model.items[10].reference
         model.visibleReference = anchor
-        await model.prefetchIfNeeded(after: model.items[15].reference)
-        XCTAssertEqual(model.items.count, 40)
+        await model.prefetchIfNeeded(after: model.items[35].reference)
+        XCTAssertEqual(model.items.count, 100)
 
         await model.loadIfNeeded(for: model.query)
-        XCTAssertEqual(model.items.count, 40)
+        XCTAssertEqual(model.items.count, 100)
         XCTAssertEqual(model.visibleReference, anchor)
     }
 

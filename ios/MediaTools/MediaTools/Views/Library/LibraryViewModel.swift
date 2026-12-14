@@ -184,15 +184,26 @@ final class LibraryViewModel {
     private var paginationGeneration = 0
     private var lastLoadedAt: Date?
     private let now: () -> Date
+    /// The end of the list has come into view and no page has landed since. A reload
+    /// holds paging back, and one can also throw away a page already on its way. The
+    /// rows at the end have appeared by then, so nothing else would ask again.
+    private var wantsNextPage = false
 
     /// Separates tab switches and foregrounding from each other enough that
     /// neither wakes the database twice for one glance at the Library.
     static let minimumAutomaticRefreshInterval: TimeInterval = 15
 
+    /// Large enough that a fling rarely reaches the end of what has loaded. The server
+    /// allows 100 a page.
+    static let defaultPageSize = 50
+    /// How many rows before the end the next page starts loading, so that it has
+    /// usually arrived before anyone scrolls that far.
+    static let prefetchThreshold = 15
+
     init(
         service: MediaToolsService = .shared,
         previewItems: [LibraryListItem]? = nil,
-        pageSize: Int = 20,
+        pageSize: Int = LibraryViewModel.defaultPageSize,
         now: @escaping () -> Date = Date.init,
         loadPage: ((Int, LibraryQuery) async throws -> LibraryListResponse)? = nil
     ) {
@@ -247,10 +258,12 @@ final class LibraryViewModel {
     func loadIfNeeded(for requestedQuery: LibraryQuery) async {
         guard loadedQuery != requestedQuery else { return }
         await reload(for: requestedQuery, clearExisting: true)
+        await loadDeferredPage()
     }
 
     func refresh() async {
         await reload(for: query, clearExisting: false)
+        await loadDeferredPage()
     }
 
     /// For events that do not prove anything changed: tab appearance and
@@ -270,10 +283,25 @@ final class LibraryViewModel {
 
     func retryInitialLoad() async {
         await reload(for: query, clearExisting: true)
+        await loadDeferredPage()
     }
 
     func prefetchIfNeeded(after reference: LibraryReference) async {
-        guard shouldPrefetch(after: reference) else { return }
+        guard let index = items.firstIndex(where: { $0.reference == reference }),
+              Self.shouldPrefetch(itemIndex: index, itemCount: items.count)
+        else { return }
+        wantsNextPage = true
+        guard !isLoading else { return }
+        await loadNextPage(for: query)
+    }
+
+    /// Runs only once no reload is left: a newer one that is still running asks itself.
+    private func loadDeferredPage() async {
+        guard wantsNextPage, !isLoading else { return }
+        guard hasMore else {
+            wantsNextPage = false
+            return
+        }
         await loadNextPage(for: query)
     }
 
@@ -355,18 +383,9 @@ final class LibraryViewModel {
         }
     }
 
-    static func shouldPrefetch(itemIndex: Int, itemCount: Int, threshold: Int = 5) -> Bool {
+    static func shouldPrefetch(itemIndex: Int, itemCount: Int, threshold: Int = prefetchThreshold) -> Bool {
         guard itemIndex >= 0, itemIndex < itemCount, itemCount > 0 else { return false }
         return itemIndex >= max(0, itemCount - max(1, threshold))
-    }
-
-    private func shouldPrefetch(after reference: LibraryReference) -> Bool {
-        guard hasMore,
-              !isLoading,
-              !isLoadingMore,
-              let index = items.firstIndex(where: { $0.reference == reference })
-        else { return false }
-        return Self.shouldPrefetch(itemIndex: index, itemCount: items.count)
     }
 
     private func reload(for requestedQuery: LibraryQuery, clearExisting: Bool) async {
@@ -376,6 +395,7 @@ final class LibraryViewModel {
         isLoadingMore = false
         if clearExisting {
             items = []
+            wantsNextPage = false
             visibleReference = nil
             currentPage = 0
             totalPages = 0
@@ -469,6 +489,7 @@ final class LibraryViewModel {
             let nextPage = currentPage + 1
             let endIndex = min(filtered.count, nextPage * pageSize)
             items = Array(filtered.prefix(endIndex))
+            wantsNextPage = false
             currentPage = nextPage
             totalPages = Int(ceil(Double(filtered.count) / Double(pageSize)))
             totalItems = filtered.count
@@ -484,6 +505,7 @@ final class LibraryViewModel {
                   pageGeneration == paginationGeneration
             else { return }
             items = deduplicated(items + response.data)
+            wantsNextPage = false
             currentPage = response.page
             totalPages = response.totalPages
             totalItems = response.totalItems
