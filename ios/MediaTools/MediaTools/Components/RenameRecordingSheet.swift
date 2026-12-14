@@ -98,11 +98,14 @@ struct RenameRecordingSheet: View {
         return "Use a name you will recognize in search, exports, and collections."
     }
 
-    /// A title is one line. Return, wherever the cursor is, adds just a newline and saves;
-    /// pasted text carries its newlines with other text, and they become spaces.
+    /// A title is one line. Return, wherever the cursor is, adds exactly one newline and
+    /// nothing else, and saves; any other change that brings newlines is a paste, and they
+    /// become spaces.
     private func handleNewline(from previous: String, to value: String) {
         guard value.contains("\n") else { return }
-        if value.replacingOccurrences(of: "\n", with: "") == previous {
+        let isReturn = value.count == previous.count + 1
+            && value.replacingOccurrences(of: "\n", with: "") == previous
+        if isReturn {
             name = previous
             Task { await save() }
         } else {
