@@ -374,9 +374,9 @@ struct RecordView: View {
 
     private var captureHint: String {
         if recorder.isStarting { return "Your recording starts as soon as the microphone is ready." }
-        // Starting clears errors, so one here belongs to this recording, such as a Resume
-        // that did not take.
-        if let errorMessage = recorder.errorMessage { return errorMessage }
+        // Only this recording's own error replaces the instructions. Others, such as an
+        // earlier upload finishing, still show below the recorder.
+        if let resumeErrorMessage = recorder.resumeErrorMessage { return resumeErrorMessage }
         if recorder.statusMessage == RecordingCoordinator.heldAfterInterruptionMessage {
             return RecordingCoordinator.heldAfterInterruptionMessage
         }

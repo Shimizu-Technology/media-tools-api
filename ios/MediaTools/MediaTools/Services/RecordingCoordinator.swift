@@ -51,7 +51,7 @@ final class RecordingCoordinator {
     private var lastStorageCheckDuration: TimeInterval = 0
     private var stateBeforeInterruption: RecordingCaptureState?
     /// The error a failed Resume left, so a later successful one can clear it and only it.
-    private var resumeErrorMessage: String?
+    private(set) var resumeErrorMessage: String?
     private let notificationObservers = NotificationObserverBag()
     private var store: RecordingStore?
     /// False until the saved manifest has been read. Until then this launch only
@@ -560,6 +560,7 @@ final class RecordingCoordinator {
 
         isStarting = true
         errorMessage = nil
+        resumeErrorMessage = nil
         statusMessage = nil
         storageIsLow = false
         permissionDenied = false
