@@ -106,28 +106,38 @@ private struct RecordingLiveActivity: Widget {
                 Spacer()
 
                 HStack(spacing: 8) {
-                    if !context.state.isInterrupted {
-                        if context.state.isPaused {
-                            Button(intent: ResumeRecordingIntent()) {
-                                Image(systemName: "play.fill")
-                                    .font(.headline)
-                                    .foregroundStyle(Theme.onHero)
-                                    .frame(width: 44, height: 44)
-                                    .background(Theme.onHero.opacity(0.22), in: Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Resume recording")
-                        } else {
-                            Button(intent: PauseRecordingIntent()) {
-                                Image(systemName: "pause.fill")
-                                    .font(.headline)
-                                    .foregroundStyle(Theme.onHero)
-                                    .frame(width: 44, height: 44)
-                                    .background(Theme.onHero.opacity(0.22), in: Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Pause recording")
+                    // After a call iOS may refuse the microphone to an app in the
+                    // background, so that Resume brings the app forward first.
+                    if context.state.isInterrupted {
+                        Button(intent: ResumeAfterInterruptionIntent()) {
+                            Image(systemName: "play.fill")
+                                .font(.headline)
+                                .foregroundStyle(Theme.onHero)
+                                .frame(width: 44, height: 44)
+                                .background(Theme.onHero.opacity(0.22), in: Circle())
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Open Media Tools to resume recording")
+                    } else if context.state.isPaused {
+                        Button(intent: ResumeRecordingIntent()) {
+                            Image(systemName: "play.fill")
+                                .font(.headline)
+                                .foregroundStyle(Theme.onHero)
+                                .frame(width: 44, height: 44)
+                                .background(Theme.onHero.opacity(0.22), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Resume recording")
+                    } else {
+                        Button(intent: PauseRecordingIntent()) {
+                            Image(systemName: "pause.fill")
+                                .font(.headline)
+                                .foregroundStyle(Theme.onHero)
+                                .frame(width: 44, height: 44)
+                                .background(Theme.onHero.opacity(0.22), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Pause recording")
                     }
 
                     Button(intent: StopRecordingIntent()) {
@@ -145,7 +155,7 @@ private struct RecordingLiveActivity: Widget {
             .background(Theme.heroGradient)
             .activityBackgroundTint(Theme.heroIcon)
             .activitySystemActionForegroundColor(Theme.onHero)
-            .widgetURL(URL(string: "mediatools://record"))
+            .widgetURL(Self.recorderURL)
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
@@ -163,22 +173,28 @@ private struct RecordingLiveActivity: Widget {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
-                        if !context.state.isInterrupted {
-                            if context.state.isPaused {
-                                Button(intent: ResumeRecordingIntent()) {
-                                    Label("Resume", systemImage: "play.fill")
-                                        .font(.caption.weight(.semibold))
-                                }
-                                .buttonStyle(.bordered)
-                                .tint(.white)
-                            } else {
-                                Button(intent: PauseRecordingIntent()) {
-                                    Label("Pause", systemImage: "pause.fill")
-                                        .font(.caption.weight(.semibold))
-                                }
-                                .buttonStyle(.bordered)
-                                .tint(.white)
+                        if context.state.isInterrupted {
+                            Button(intent: ResumeAfterInterruptionIntent()) {
+                                Label("Resume", systemImage: "play.fill")
+                                    .font(.caption.weight(.semibold))
                             }
+                            .buttonStyle(.bordered)
+                            .tint(.white)
+                            .accessibilityLabel("Open Media Tools to resume recording")
+                        } else if context.state.isPaused {
+                            Button(intent: ResumeRecordingIntent()) {
+                                Label("Resume", systemImage: "play.fill")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(.white)
+                        } else {
+                            Button(intent: PauseRecordingIntent()) {
+                                Label("Pause", systemImage: "pause.fill")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(.white)
                         }
                         Button(intent: StopRecordingIntent()) {
                             Label("Stop & Save", systemImage: "stop.fill")
@@ -199,12 +215,13 @@ private struct RecordingLiveActivity: Widget {
                 Image(systemName: activityIcon(for: context.state))
                     .foregroundStyle(activityColor(for: context.state))
             }
-            .widgetURL(URL(string: "mediatools://record"))
+            .widgetURL(Self.recorderURL)
             .keylineTint(Theme.heroIcon)
         }
     }
 
     /// Readable on the Dynamic Island's black background in every appearance.
+    private static let recorderURL = URL(string: "mediatools://record")!
     private static let islandRecording = Color(red: 0xFF / 255, green: 0x8F / 255, blue: 0x5E / 255)
 
     private func activityTitle(for state: RecordingActivityAttributes.ContentState) -> String {

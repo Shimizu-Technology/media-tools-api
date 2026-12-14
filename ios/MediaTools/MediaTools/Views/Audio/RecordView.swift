@@ -121,6 +121,10 @@ struct RecordView: View {
                 announcement = "Recording resumed"
             case (_, .interrupted):
                 announcement = "Recording interrupted by another audio source"
+            case (.interrupted, .recording):
+                announcement = "Recording resumed"
+            case (.interrupted, .paused):
+                announcement = "Recording paused"
             case (_, .idle):
                 announcement = recorder.statusMessage ?? "Recording stopped"
             default:
@@ -129,6 +133,14 @@ struct RecordView: View {
             UIAccessibility.post(
                 notification: .announcement,
                 argument: announcement
+            )
+        }
+        .onChange(of: recorder.isHeldAfterInterruption) { _, isHeld in
+            // The call ended, but capture waits for a tap.
+            guard isHeld else { return }
+            UIAccessibility.post(
+                notification: .announcement,
+                argument: RecordingCoordinator.heldAfterInterruptionMessage
             )
         }
         .alert(
@@ -282,6 +294,10 @@ struct RecordView: View {
                 Image(systemName: "pause.fill")
                     .accessibilityHidden(true)
                 Text("Paused")
+            case .interrupted where recorder.isHeldAfterInterruption:
+                Image(systemName: "pause.fill")
+                    .accessibilityHidden(true)
+                Text("Paused")
             case .interrupted:
                 Image(systemName: "exclamationmark.circle")
                     .accessibilityHidden(true)
@@ -312,33 +328,34 @@ struct RecordView: View {
     }
 
     private var captureControls: some View {
-        HStack(alignment: .center, spacing: 36) {
-            if !recorder.isInterrupted {
-                Button {
-                    if recorder.isPaused {
-                        if recorder.resume() { Haptics.medium() } else { Haptics.error() }
-                    } else {
-                        recorder.pause()
-                        Haptics.medium()
-                    }
-                } label: {
-                    Image(systemName: recorder.isPaused ? "play.fill" : "pause.fill")
-                        .font(.title2)
-                        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
-                        .foregroundStyle(Theme.onHero)
-                        .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
-                        .frame(width: 76, height: 76)
-                        .background(Theme.onHero.opacity(0.22), in: Circle())
-                        .contentShape(Circle())
+        // Interrupted shows Resume too: iOS does not always say when a call has ended.
+        let canResume = recorder.isPaused || recorder.isInterrupted
+        return HStack(alignment: .center, spacing: 36) {
+            Button {
+                if canResume {
+                    if recorder.resume() { Haptics.medium() } else { Haptics.error() }
+                } else {
+                    recorder.pause()
+                    Haptics.medium()
                 }
-                .buttonStyle(PressFeedbackButtonStyle())
-                .accessibilityLabel(recorder.isPaused ? "Resume recording" : "Pause recording")
-                .accessibilityHint(
-                    recorder.isPaused
-                        ? "Continues adding audio to this recording"
-                        : "Temporarily stops adding audio without saving yet"
-                )
+            } label: {
+                Image(systemName: canResume ? "play.fill" : "pause.fill")
+                    .font(.title2)
+                    .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+                    .foregroundStyle(Theme.onHero)
+                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                    .frame(width: 76, height: 76)
+                    .background(Theme.onHero.opacity(0.22), in: Circle())
+                    .contentShape(Circle())
             }
+            .buttonStyle(PressFeedbackButtonStyle())
+            .accessibilityLabel(canResume ? "Resume recording" : "Pause recording")
+            .accessibilityHint(
+                canResume
+                    ? "Continues adding audio to this recording"
+                    : "Temporarily stops adding audio without saving yet"
+            )
+            .accessibilityIdentifier("recording.pause-resume")
 
             Button {
                 recorder.stop()
@@ -360,8 +377,14 @@ struct RecordView: View {
 
     private var captureHint: String {
         if recorder.isStarting { return "Your recording starts as soon as the microphone is ready." }
+        // Only this recording's own error replaces the instructions. Others, such as an
+        // earlier upload finishing, still show below the recorder.
+        if let resumeErrorMessage = recorder.resumeErrorMessage { return resumeErrorMessage }
+        if recorder.isHeldAfterInterruption {
+            return RecordingCoordinator.heldAfterInterruptionMessage
+        }
         if recorder.isInterrupted {
-            return "Another audio source paused capture. It will resume when iOS allows, or you can stop and save now."
+            return "A call or another app has the microphone. Everything so far is saved. Tap Resume when it’s done, or stop and save now."
         }
         if recorder.isPaused { return "No audio is being added. Resume when you’re ready, or stop and save." }
         return ActionButtonSupport.isAvailable

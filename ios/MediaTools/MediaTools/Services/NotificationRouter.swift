@@ -48,11 +48,15 @@ extension AppDelegate: UNUserNotificationCenterDelegate {
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse
     ) async {
-        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier,
-              let reference = NotificationRouter.reference(
-                from: response.notification.request.content.userInfo
-              )
-        else { return }
+        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else { return }
+        let userInfo = response.notification.request.content.userInfo
+        if userInfo["type"] as? String == NotificationService.recordingPausedType {
+            await MainActor.run {
+                QuickCaptureNavigation.requestRecordTab()
+            }
+            return
+        }
+        guard let reference = NotificationRouter.reference(from: userInfo) else { return }
         await MainActor.run {
             NotificationRouter.shared.open(reference)
         }
