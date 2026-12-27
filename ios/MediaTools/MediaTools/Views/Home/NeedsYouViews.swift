@@ -327,9 +327,10 @@ struct DeviceItemOptionsSheet: View {
 
     @ViewBuilder
     private func recordingOptions(_ recording: LocalRecording) -> some View {
-        if let fileURL = recorder.fileURL(for: recording) {
-            ShareLink(item: fileURL) {
-                optionLabel("Save the file", systemImage: "square.and.arrow.up")
+        let exportURLs = recorder.exportURLs(for: recording)
+        if !exportURLs.isEmpty {
+            ShareLink(items: exportURLs) {
+                optionLabel(exportURLs.count > 1 ? "Save the files" : "Save the file", systemImage: "square.and.arrow.up")
             }
             .accessibilityIdentifier("options.save")
             Hairline()
@@ -417,6 +418,9 @@ struct DeviceItemOptionsSheet: View {
         case .success(let current):
             retryMessage = nil
             dismissThen { await uploader.transcribe(current) }
+        case .failure(.unjoinedParts):
+            retryMessage = RecordingCoordinator.unjoinedPartsMessage
+            Haptics.error()
         case .failure:
             retryMessage = "This file still can’t be read, because it stopped before it finished saving. It stays here until you save or delete it."
             Haptics.error()

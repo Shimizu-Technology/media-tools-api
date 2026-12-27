@@ -1,0 +1,427 @@
+import AVFoundation
+import XCTest
+@testable import MediaTools
+
+private final class QuietActivities: RecordingActivityManaging {
+    let areActivitiesEnabled = true
+    func start(for recording: LocalRecording) async throws {}
+    func update(recordingID: UUID, isPaused: Bool, isInterrupted: Bool, duration: TimeInterval) async {}
+    func end(recordingID: UUID?, finalDuration: TimeInterval) async {}
+}
+
+private func samples(in url: URL) throws -> [Int16] {
+    let file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatInt16, interleaved: true)
+    var result: [Int16] = []
+    // One read can return less than was asked for.
+    while file.framePosition < file.length {
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(
+            pcmFormat: file.processingFormat, frameCapacity: 65_536
+        ))
+        try file.read(into: buffer)
+        guard buffer.frameLength > 0 else { break }
+        let channel = try XCTUnwrap(buffer.int16ChannelData)
+        result += UnsafeBufferPointer(start: channel[0], count: Int(buffer.frameLength))
+    }
+    return result
+}
+
+private func seconds(in url: URL) throws -> TimeInterval {
+    let file = try AVAudioFile(forReading: url)
+    return Double(file.length) / file.fileFormat.sampleRate
+}
+
+final class RecordingPartJoinerTests: XCTestCase {
+    private var directory: URL!
+
+    override func setUpWithError() throws {
+        directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+
+    override func tearDown() { try? FileManager.default.removeItem(at: directory) }
+
+    private func write(_ name: String, _ data: Data) throws -> URL {
+        let url = directory.appendingPathComponent(name)
+        try data.write(to: url)
+        return url
+    }
+
+    private var joined: URL { directory.appendingPathComponent("joined.caf") }
+
+    func testJoinKeepsEverySampleInOrderAndLeavesThePartsAlone() throws {
+        let first = try write("1.caf", SimulatedCAF.data(samples: 40_000, value: 11))
+        let second = try write("2.caf", SimulatedCAF.data(samples: 900_000, value: 22))
+        let third = try write("3.caf", SimulatedCAF.data(samples: 3, value: 33))
+        let before = try [first, second, third].map { try Data(contentsOf: $0) }
+
+        try RecordingPartJoiner.join([first, second, third], into: joined)
+
+        let expected = Array(repeating: Int16(11), count: 40_000)
+            + Array(repeating: 22, count: 900_000) + [33, 33, 33]
+        XCTAssertTrue(try samples(in: joined) == expected)
+        XCTAssertEqual(try [first, second, third].map { try Data(contentsOf: $0) }, before)
+        guard case .success = RecordingIntegrityValidator.validate(url: joined) else {
+            return XCTFail("The joined file must be uploadable")
+        }
+    }
+
+    /// A termination leaves the length unknown and can cut the last sample in half.
+    func testJoinReadsPartsThatWereNeverFinished() throws {
+        let cutOff = SimulatedCAF.data(samples: 100, value: 1, dataSizeIsUnknown: true) + Data([7])
+        let first = try write("1.caf", cutOff)
+        let second = try write("2.caf", cutOff)
+        try RecordingPartJoiner.join([first, second], into: joined)
+        XCTAssertEqual(try samples(in: joined), Array(repeating: 1, count: 200))
+    }
+
+    func testPartsThatCapturedNothingAreSkipped() throws {
+        let missing = directory.appendingPathComponent("missing.caf")
+        let empty = try write("empty.caf", Data())
+        let audio = try write("audio.caf", SimulatedCAF.data(samples: 5, value: 4))
+        try RecordingPartJoiner.join([empty, missing, audio], into: joined)
+        XCTAssertEqual(try samples(in: joined), [4, 4, 4, 4, 4])
+
+        XCTAssertThrowsError(try RecordingPartJoiner.join([empty, missing], into: joined)) {
+            XCTAssertEqual($0 as? RecordingPartJoinerError, .noAudio)
+        }
+    }
+
+    func testAPartThatCannotBeReadFailsTheJoinInsteadOfBeingLeftOut() throws {
+        let audio = try write("audio.caf", SimulatedCAF.data(samples: 5))
+        let broken = try write("broken.caf", Data(repeating: 9, count: 50_000))
+        XCTAssertThrowsError(try RecordingPartJoiner.join([audio, broken], into: joined))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: joined.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: broken.path))
+    }
+}
+
+/// The simulated recorder finishes on an interruption and erases its file when it is
+/// recorded with again, as `AVAudioRecorder` does. These check the saved audio itself,
+/// because the state and the clock can look right while the audio is gone.
+@MainActor
+final class RecordingPartsTests: XCTestCase {
+    private var directory: URL!
+    private var store: RecordingStore!
+    private var recorder: RecordingCoordinator!
+    private var freeSpace: Int64 = 10 * 1_024 * 1_024 * 1_024
+
+    override func setUp() async throws {
+        directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        store = try RecordingStore(rootDirectory: directory)
+        recorder = makeCoordinator()
+    }
+
+    override func tearDown() async throws {
+        if recorder.isRecording { recorder.stop() }
+        recorder = nil
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    private func makeCoordinator() -> RecordingCoordinator {
+        RecordingCoordinator(
+            store: store,
+            simulatesCapture: true,
+            activityManager: QuietActivities(),
+            localAccountDefaults: UserDefaults(suiteName: "RecordingPartsTests.\(UUID().uuidString)")!,
+            availableCapacity: { [unowned self] _ in MainActor.assumeIsolated { self.freeSpace } }
+        )
+    }
+
+    private func post(_ type: AVAudioSession.InterruptionType, shouldResume: Bool = false) {
+        let options: AVAudioSession.InterruptionOptions = shouldResume ? .shouldResume : []
+        NotificationCenter.default.post(
+            name: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            userInfo: [
+                AVAudioSessionInterruptionTypeKey: type.rawValue,
+                AVAudioSessionInterruptionOptionKey: options.rawValue,
+            ]
+        )
+    }
+
+    private func waitFor(_ state: RecordingCaptureState, line: UInt = #line) async {
+        for _ in 0..<200 where recorder.captureState != state {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(recorder.captureState, state, line: line)
+    }
+
+    private func capture(_ seconds: Double) async { try? await Task.sleep(for: .seconds(seconds)) }
+
+    private func takeCall() async {
+        post(.began)
+        await waitFor(.interrupted)
+        post(.ended)
+        await capture(0.05)
+    }
+
+    private var audioFiles: [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [])
+            .filter { $0.hasSuffix(".caf") }.sorted()
+    }
+
+    private func current(line: UInt = #line) throws -> LocalRecording {
+        try XCTUnwrap(recorder.pendingRecordings.first, line: line)
+    }
+
+    /// The reported bug: Resume restarted the clock and erased everything before the call.
+    func testResumeAfterACallKeepsTheAudioFromBeforeIt() async throws {
+        recorder.start(contentType: "meeting")
+        await capture(1)
+        await takeCall()
+        let beforeCall = recorder.duration
+        XCTAssertGreaterThan(beforeCall, 0.8)
+
+        XCTAssertTrue(recorder.resume())
+        XCTAssertGreaterThanOrEqual(recorder.duration, beforeCall, "The clock carries on")
+        await capture(0.5)
+        XCTAssertGreaterThan(recorder.duration, beforeCall + 0.3)
+        recorder.stop()
+
+        XCTAssertEqual(recorder.pendingRecordings.count, 1)
+        let saved = try current()
+        XCTAssertEqual(saved.state, .ready)
+        XCTAssertTrue(saved.canUpload)
+        XCTAssertFalse(saved.hasUnjoinedParts)
+        XCTAssertGreaterThan(saved.duration, 1.3)
+        XCTAssertEqual(try seconds(in: store.fileURL(for: saved)), saved.duration, accuracy: 0.25)
+        XCTAssertEqual(audioFiles, [saved.filename], "The parts are gone once joined")
+        let reloaded = try store.loadRecordings()
+        XCTAssertEqual(reloaded.map(\.filename), [saved.filename])
+        XCTAssertEqual(reloaded.map(\.state), [.ready])
+    }
+
+    func testEveryPartSurvivesSeveralInterruptionsOfEachKind() async throws {
+        recorder.start(contentType: "meeting")
+        await capture(0.4)
+        await takeCall()
+        XCTAssertTrue(recorder.resume())
+        await capture(0.4)
+        post(.began)
+        await waitFor(.interrupted)
+        post(.ended, shouldResume: true)
+        await waitFor(.recording)
+        await capture(0.4)
+        // Paused on purpose before the call.
+        XCTAssertTrue(recorder.pause())
+        post(.began)
+        await waitFor(.interrupted)
+        post(.ended, shouldResume: true)
+        await waitFor(.paused)
+        XCTAssertTrue(recorder.resume())
+        await capture(0.4)
+        XCTAssertEqual(try current().laterPartFilenames?.count, 3)
+        recorder.stop()
+
+        let saved = try current()
+        XCTAssertGreaterThan(saved.duration, 1.4)
+        XCTAssertEqual(try seconds(in: store.fileURL(for: saved)), saved.duration, accuracy: 0.3)
+    }
+
+    func testADeliberatePauseStaysInOneFile() async throws {
+        recorder.start(contentType: "meeting")
+        await capture(0.4)
+        XCTAssertTrue(recorder.pause())
+        XCTAssertTrue(recorder.resume())
+        await capture(0.4)
+        XCTAssertFalse(try current().hasUnjoinedParts)
+        recorder.stop()
+        let saved = try current()
+        XCTAssertGreaterThan(try seconds(in: store.fileURL(for: saved)), 0.7)
+    }
+
+    func testStoppingDuringACallSavesWhatCameBeforeIt() async throws {
+        recorder.start(contentType: "meeting")
+        await capture(0.5)
+        post(.began)
+        await waitFor(.interrupted)
+        recorder.stop()
+        let saved = try current()
+        XCTAssertEqual(saved.state, .ready)
+        XCTAssertGreaterThan(try seconds(in: store.fileURL(for: saved)), 0.4)
+    }
+
+    func testATerminationAfterResumeRecoversBothSidesOfTheCall() async throws {
+        recorder.start(contentType: "meeting")
+        await capture(0.5)
+        await takeCall()
+        XCTAssertTrue(recorder.resume())
+        await capture(0.3)
+        // Pausing writes the simulated part, then a second launch reads the same folder.
+        XCTAssertTrue(recorder.pause())
+        let relaunched = makeCoordinator()
+
+        let recovered = try XCTUnwrap(relaunched.pendingRecordings.first)
+        XCTAssertEqual(relaunched.pendingRecordings.count, 1)
+        XCTAssertEqual(recovered.state, .interrupted)
+        XCTAssertTrue(recovered.canUpload)
+        XCTAssertGreaterThan(try seconds(in: store.fileURL(for: recovered)), 0.7)
+        XCTAssertEqual(audioFiles, [recovered.filename])
+    }
+
+    /// Terminated after the joined file was written and before the manifest named it.
+    func testATerminationDuringTheJoinDoesNotRepeatAudio() throws {
+        var recording = store.makeRecording(contentType: "meeting")
+        try SimulatedCAF.data(samples: 100, value: 1).write(to: store.fileURL(for: recording))
+        let part = store.nextPartFilename(for: recording)
+        try SimulatedCAF.data(samples: 50, value: 2).write(to: directory.appendingPathComponent(part))
+        recording.laterPartFilenames = [part]
+        try store.saveRecordings([recording])
+        _ = try store.joinParts(of: recording)
+        XCTAssertEqual(audioFiles.count, 3)
+
+        let recovered = try XCTUnwrap(makeCoordinator().pendingRecordings.first)
+        XCTAssertEqual(
+            try samples(in: store.fileURL(for: recovered)),
+            Array(repeating: 1, count: 100) + Array(repeating: 2, count: 50)
+        )
+        XCTAssertEqual(audioFiles, [recovered.filename])
+    }
+
+    /// Terminated after the manifest named the joined file and before the parts were removed.
+    func testLeftoverPartsAreRemovedOnTheNextLaunch() throws {
+        var recording = store.makeRecording(contentType: "meeting")
+        try SimulatedCAF.data(samples: 100).write(to: store.fileURL(for: recording))
+        let part = store.nextPartFilename(for: recording)
+        try SimulatedCAF.data(samples: 50).write(to: directory.appendingPathComponent(part))
+        recording.laterPartFilenames = [part]
+        var joined = try store.joinParts(of: recording)
+        joined.state = .ready
+        try store.saveRecordings([joined])
+
+        _ = makeCoordinator()
+        XCTAssertEqual(audioFiles, [joined.filename])
+    }
+
+    func testPartsThatCannotBeJoinedAreKeptAndNeverUploadedAlone() async throws {
+        recorder.start(contentType: "meeting")
+        await capture(0.3)
+        await takeCall()
+        XCTAssertTrue(recorder.resume())
+        await capture(0.3)
+        await takeCall()
+        let part = try XCTUnwrap(try current().laterPartFilenames?.first)
+        let partURL = directory.appendingPathComponent(part)
+        let good = try Data(contentsOf: partURL)
+        try Data(repeating: 9, count: 50_000).write(to: partURL)
+        recorder.stop()
+
+        let kept = try current()
+        XCTAssertEqual(kept.state, .invalid)
+        XCTAssertFalse(kept.canUpload)
+        XCTAssertEqual(kept.lastError, RecordingCoordinator.unjoinedPartsMessage)
+        XCTAssertEqual(recorder.exportURLs(for: kept).count, 2)
+        XCTAssertEqual(audioFiles.count, 2)
+        guard case .failure(.unjoinedParts) = recorder.recheckInvalidRecording(kept.id) else {
+            return XCTFail("Still unreadable")
+        }
+
+        // Once the cause is gone, the same recording joins on a tap.
+        try good.write(to: partURL)
+        guard case .success(let repaired) = recorder.recheckInvalidRecording(kept.id) else {
+            return XCTFail("Every part can be read again")
+        }
+        XCTAssertTrue(repaired.canUpload)
+        XCTAssertGreaterThan(try seconds(in: store.fileURL(for: repaired)), 0.5)
+        XCTAssertEqual(audioFiles, [repaired.filename])
+    }
+
+    func testDeletingARecordingDeletesEveryPart() async throws {
+        recorder.start(contentType: "meeting")
+        await capture(0.2)
+        await takeCall()
+        XCTAssertTrue(recorder.resume())
+        await capture(0.2)
+        XCTAssertEqual(audioFiles.count, 2)
+        let unrelated = directory.appendingPathComponent("other.caf")
+        try SimulatedCAF.data(samples: 1).write(to: unrelated)
+        try store.deleteFile(for: try current())
+        XCTAssertEqual(audioFiles, ["other.caf"])
+    }
+
+    /// Joining needs room for the later parts, so capture stops while there still is some.
+    func testLowStorageLeavesRoomToJoin() async throws {
+        recorder.start(contentType: "meeting")
+        await capture(0.3)
+        await takeCall()
+        XCTAssertTrue(recorder.resume())
+        await capture(0.3)
+        XCTAssertTrue(recorder.pause())
+        let later = store.bytesInLaterParts(of: try current())
+        XCTAssertGreaterThan(later, 0)
+        XCTAssertTrue(recorder.resume())
+
+        freeSpace = RecordingCoordinator.criticalRecordingCapacityBytes + later
+        recorder.enforceStorageSafetyIfNeeded(force: true)
+        XCTAssertTrue(recorder.isRecording)
+        freeSpace -= 1
+        recorder.enforceStorageSafetyIfNeeded(force: true)
+        XCTAssertFalse(recorder.isRecording)
+        XCTAssertEqual(try current().state, .ready)
+    }
+
+    func testAManifestFromBuild18StillLoads() throws {
+        let recording = store.makeRecording(contentType: "meeting")
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let json = try XCTUnwrap(String(data: encoder.encode(recording), encoding: .utf8))
+        XCTAssertFalse(json.contains("laterPartFilenames"), "Unchanged on disk without an interruption")
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        XCTAssertFalse(try decoder.decode(LocalRecording.self, from: Data(json.utf8)).hasUnjoinedParts)
+    }
+}
+
+/// The same journeys with the real `AVAudioRecorder`. They need microphone access, so
+/// they are skipped until it is granted:
+/// `xcrun simctl privacy <udid> grant microphone com.ShimizuTechnology.MediaTools`
+@MainActor
+final class RecordingRealMicrophoneTests: XCTestCase {
+    private func run(pauseFirst: Bool, shouldResume: Bool) async throws {
+        try XCTSkipUnless(
+            AVAudioApplication.shared.recordPermission == .granted,
+            "Microphone access is not granted on this simulator"
+        )
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try RecordingStore(rootDirectory: directory)
+        let recorder = RecordingCoordinator(
+            store: store, simulatesCapture: false, activityManager: QuietActivities(),
+            localAccountDefaults: UserDefaults(suiteName: "RealMicrophone.\(UUID().uuidString)")!
+        )
+        func post(_ type: AVAudioSession.InterruptionType, _ options: AVAudioSession.InterruptionOptions = []) {
+            NotificationCenter.default.post(
+                name: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance(),
+                userInfo: [
+                    AVAudioSessionInterruptionTypeKey: type.rawValue,
+                    AVAudioSessionInterruptionOptionKey: options.rawValue,
+                ]
+            )
+        }
+        recorder.start(contentType: "meeting")
+        try await Task.sleep(for: .seconds(3))
+        XCTAssertEqual(recorder.captureState, .recording)
+        if pauseFirst { XCTAssertTrue(recorder.pause()) }
+        post(.began)
+        try await Task.sleep(for: .seconds(1))
+        let beforeCall = recorder.duration
+        XCTAssertGreaterThan(beforeCall, 2)
+        post(.ended, shouldResume ? .shouldResume : [])
+        try await Task.sleep(for: .milliseconds(300))
+        if recorder.captureState != .recording { XCTAssertTrue(recorder.resume()) }
+        try await Task.sleep(for: .seconds(2))
+        XCTAssertGreaterThan(recorder.duration, beforeCall + 1)
+        recorder.stop()
+
+        let saved = try XCTUnwrap(recorder.pendingRecordings.first)
+        XCTAssertEqual(saved.state, .ready)
+        let audio = try seconds(in: store.fileURL(for: saved))
+        print("real microphone: before call \(beforeCall)s, clock \(saved.duration)s, audio \(audio)s")
+        XCTAssertGreaterThan(audio, beforeCall + 1)
+        XCTAssertEqual(audio, saved.duration, accuracy: 0.8)
+    }
+
+    func testResumeAfterACall() async throws { try await run(pauseFirst: false, shouldResume: false) }
+    func testAutomaticResumeAfterACall() async throws { try await run(pauseFirst: false, shouldResume: true) }
+    func testPausedBeforeTheCall() async throws { try await run(pauseFirst: true, shouldResume: false) }
+}

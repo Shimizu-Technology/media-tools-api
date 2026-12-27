@@ -4,6 +4,7 @@ enum RecordingIntegrityError: LocalizedError, Equatable {
     case emptyFile
     case malformedContainer
     case unfinalizedContainer
+    case unjoinedParts
 
     var errorDescription: String? {
         switch self {
@@ -13,6 +14,8 @@ enum RecordingIntegrityError: LocalizedError, Equatable {
             return "The saved recording has an invalid audio container."
         case .unfinalizedContainer:
             return "The recording stopped before its audio container was finalized."
+        case .unjoinedParts:
+            return "The parts of this recording could not be joined."
         }
     }
 }

@@ -20,7 +20,7 @@ enum LocalRecordingState: String, Codable, Sendable {
 
 struct LocalRecording: Identifiable, Codable, Equatable, Sendable {
     let id: UUID
-    let filename: String
+    var filename: String
     let originalFilename: String?
     let createdAt: Date
     var duration: TimeInterval
@@ -44,6 +44,12 @@ struct LocalRecording: Identifiable, Codable, Equatable, Sendable {
     /// The session of an upload the share extension started. While this is set
     /// and the state is `.uploading`, the transfer is running outside this app.
     var shareUploadSessionIdentifier: String? = nil
+    /// Files recorded after an interruption, in order. `filename` holds the first part.
+    /// Set only until the parts are joined, and nothing may upload before then: the
+    /// first part alone would look like a complete recording.
+    var laterPartFilenames: [String]? = nil
+
+    var hasUnjoinedParts: Bool { laterPartFilenames?.isEmpty == false }
 
     var displayTitle: String {
         if let originalFilename, !originalFilename.isEmpty {
@@ -99,7 +105,7 @@ struct LocalRecording: Identifiable, Codable, Equatable, Sendable {
     }
 
     var canUpload: Bool {
-        state == .ready || state == .interrupted || state == .uploadFailed
+        !hasUnjoinedParts && (state == .ready || state == .interrupted || state == .uploadFailed)
     }
 
     /// A failed upload stays manual: it would otherwise retry a permanent

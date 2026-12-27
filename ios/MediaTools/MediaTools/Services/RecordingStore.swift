@@ -61,7 +61,7 @@ struct RecordingStore {
             throw CocoaError(.coderReadCorrupt)
         }
         return manifest.recordings
-            .filter { fileManager.fileExists(atPath: fileURL(for: $0).path) }
+            .filter(hasAnyFile)
             .sorted { $0.createdAt > $1.createdAt }
     }
 
@@ -98,7 +98,7 @@ struct RecordingStore {
         try unmergedURLs().compactMap { url in
             let data = try Data(contentsOf: url)
             guard let recording = try? Self.decoder.decode(LocalRecording.self, from: data),
-                  fileManager.fileExists(atPath: fileURL(for: recording).path)
+                  hasAnyFile(recording)
             else { return nil }
             return recording
         }
@@ -211,16 +211,91 @@ struct RecordingStore {
     }
 
     func protectRecordingFile(_ recording: LocalRecording) throws {
+        try protectFile(at: fileURL(for: recording))
+    }
+
+    func protectFile(at url: URL) throws {
         try fileManager.setAttributes(
             [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-            ofItemAtPath: fileURL(for: recording).path
+            ofItemAtPath: url.path
         )
     }
 
+    /// Every part of the recording, first to last.
+    func partURLs(for recording: LocalRecording) -> [URL] {
+        ([recording.filename] + (recording.laterPartFilenames ?? [])).map {
+            directoryURL.appendingPathComponent($0, isDirectory: false)
+        }
+    }
+
+    private func hasAnyFile(_ recording: LocalRecording) -> Bool {
+        partURLs(for: recording).contains { fileManager.fileExists(atPath: $0.path) }
+    }
+
+    /// A name no file has yet, because a recorder overwrites whatever is at its URL.
+    func nextPartFilename(for recording: LocalRecording) -> String {
+        var number = (recording.laterPartFilenames?.count ?? 0) + 2
+        while true {
+            let filename = "\(Self.filePrefix(for: recording))-part-\(number).caf"
+            let url = directoryURL.appendingPathComponent(filename, isDirectory: false)
+            if !fileManager.fileExists(atPath: url.path) { return filename }
+            number += 1
+        }
+    }
+
+    /// Joins the parts into a new file and returns the recording that points to it. The
+    /// parts stay on disk until the caller has saved that recording and calls
+    /// `removeJoinedParts`, so a termination in between only repeats the join.
+    func joinParts(of recording: LocalRecording) throws -> LocalRecording {
+        guard recording.hasUnjoinedParts else { return recording }
+        var joined = recording
+        joined.filename = Self.joinedFilename(for: recording)
+        joined.laterPartFilenames = nil
+        try RecordingPartJoiner.join(partURLs(for: recording), into: fileURL(for: joined))
+        try protectRecordingFile(joined)
+        return joined
+    }
+
+    /// Only for a recording already saved as joined. Any other recording's parts are
+    /// the only copy of its audio.
+    func removeJoinedParts(of recording: LocalRecording) throws {
+        guard !recording.hasUnjoinedParts,
+              recording.filename == Self.joinedFilename(for: recording),
+              fileManager.fileExists(atPath: fileURL(for: recording).path) else { return }
+        for url in try files(of: recording) where url.lastPathComponent != recording.filename {
+            try fileManager.removeItem(at: url)
+        }
+    }
+
+    func bytesInLaterParts(of recording: LocalRecording) -> Int64 {
+        partURLs(for: recording).dropFirst().reduce(0) { total, url in
+            total + Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        }
+    }
+
+    /// Includes parts and a half-finished join, so no audio outlives its recording.
     func deleteFile(for recording: LocalRecording) throws {
-        let url = fileURL(for: recording)
-        guard fileManager.fileExists(atPath: url.path) else { return }
-        try fileManager.removeItem(at: url)
+        let named = partURLs(for: recording).filter { fileManager.fileExists(atPath: $0.path) }
+        let owned = try files(of: recording)
+        for filename in Set((named + owned).map(\.lastPathComponent)) {
+            try fileManager.removeItem(
+                at: directoryURL.appendingPathComponent(filename, isDirectory: false)
+            )
+        }
+    }
+
+    /// The ID is unique, so everything named after it belongs to this recording.
+    private func files(of recording: LocalRecording) throws -> [URL] {
+        try fileManager.contentsOfDirectory(at: directoryURL, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix(Self.filePrefix(for: recording)) }
+    }
+
+    private static func filePrefix(for recording: LocalRecording) -> String {
+        recording.id.uuidString.lowercased()
+    }
+
+    private static func joinedFilename(for recording: LocalRecording) -> String {
+        "\(filePrefix(for: recording))-joined.caf"
     }
 
     func deleteAllRecordings() throws {

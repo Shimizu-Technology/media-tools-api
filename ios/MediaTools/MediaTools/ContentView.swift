@@ -661,8 +661,9 @@ struct WelcomeView: View {
                 .foregroundStyle(Theme.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
             ForEach(recorder.availableRecordings) { recording in
-                if let fileURL = recorder.fileURL(for: recording) {
-                    ShareLink(item: fileURL) {
+                let exportURLs = recorder.exportURLs(for: recording)
+                if !exportURLs.isEmpty {
+                    ShareLink(items: exportURLs) {
                         savedRowLabel(recording.displayTitle)
                     }
                 }

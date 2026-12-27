@@ -48,7 +48,11 @@ final class RecordingCoordinator {
     var errorMessage: String?
     var permissionDenied = false
 
-    private var audioRecorder: AVAudioRecorder?
+    /// The part being recorded. Nil after an interruption, because that part is closed
+    /// and capture can only continue in a new one.
+    private var partRecorder: RecordingPartRecorder?
+    /// Time captured in the parts before `partRecorder`.
+    private var earlierPartsDuration: TimeInterval = 0
     private var activeRecordingID: UUID?
     private var timer: Timer?
     private var activityUpdateTask: Task<Void, Never>?
@@ -246,6 +250,16 @@ final class RecordingCoordinator {
 
     func fileURL(for recording: LocalRecording) -> URL? {
         store?.fileURL(for: recording)
+    }
+
+    /// Everything to hand over when someone saves the audio themselves: one file, or
+    /// every part when they could not be joined.
+    func exportURLs(for recording: LocalRecording) -> [URL] {
+        guard let store else { return [] }
+        guard recording.hasUnjoinedParts else { return [store.fileURL(for: recording)] }
+        return store.partURLs(for: recording).filter {
+            FileManager.default.fileExists(atPath: $0.path)
+        }
     }
 
     /// Provider IDs still owning work on this device. Server IDs are UUIDs, so
@@ -504,7 +518,7 @@ final class RecordingCoordinator {
         if simulatesCapture {
             // Preserve deterministic synchronous state transitions for unit and
             // UI tests; ActivityKit setup can still complete independently.
-            startSimulatedRecording(contentType: contentType)
+            startRecording(contentType: contentType)
             Task {
                 _ = await startActivityAfterCapture(requiresLiveActivity: false)
             }
@@ -584,7 +598,7 @@ final class RecordingCoordinator {
         }
 
         if simulatesCapture {
-            startSimulatedRecording(contentType: contentType)
+            startRecording(contentType: contentType)
             return await startActivityAfterCapture(requiresLiveActivity: requiresLiveActivity)
         }
 
@@ -619,7 +633,7 @@ final class RecordingCoordinator {
             return .microphonePermissionRequired
         }
 
-        startRecording(session: AVAudioSession.sharedInstance(), contentType: contentType)
+        startRecording(contentType: contentType)
         return await startActivityAfterCapture(requiresLiveActivity: requiresLiveActivity)
     }
 
@@ -703,10 +717,8 @@ final class RecordingCoordinator {
     @discardableResult
     func pause() -> Bool {
         guard captureState == .recording else { return false }
-        if let audioRecorder {
-            duration = max(duration, audioRecorder.currentTime)
-            audioRecorder.pause()
-        }
+        updateDuration()
+        partRecorder?.pause()
         checkpointActiveRecordingIfNeeded(force: true)
         timer?.invalidate()
         timer = nil
@@ -738,14 +750,20 @@ final class RecordingCoordinator {
         }
     }
 
-    /// Picks capture back up in the same file, so a recording split by a pause or a
-    /// call is still one recording.
+    /// Picks capture back up in the same recording. After a deliberate pause that is the
+    /// same file. After an interruption it is a new part, joined to the others on stop.
     private func continueCapture() throws {
         if !simulatesCapture {
             try AVAudioSession.sharedInstance().setActive(true)
-            guard let audioRecorder, audioRecorder.record() else {
-                throw RecordingCoordinatorError.couldNotResume
-            }
+        }
+        // Recording again with a finished recorder would erase its file. iOS can finish
+        // one without telling the app, so this asks the recorder rather than trusting
+        // that an interruption was seen.
+        if let partRecorder, partRecorder.currentTime > 0 {
+            guard partRecorder.record() else { throw RecordingCoordinatorError.couldNotResume }
+        } else {
+            closeCurrentPart()
+            try startNextPart()
         }
         captureState = .recording
         stateBeforeInterruption = nil
@@ -753,6 +771,58 @@ final class RecordingCoordinator {
         resumeErrorMessage = nil
         startMeterTimer()
         updateLiveActivity()
+    }
+
+    /// Ends the current part and keeps its file as it is.
+    private func closeCurrentPart() {
+        updateDuration()
+        partRecorder?.stop()
+        partRecorder = nil
+        earlierPartsDuration = duration
+    }
+
+    /// The recording clock never moves back, so a recorder that has finished, and reads
+    /// zero, cannot erase the time already captured.
+    private func updateDuration() {
+        guard let partRecorder else { return }
+        duration = max(duration, earlierPartsDuration + partRecorder.currentTime)
+    }
+
+    /// The part is listed in the manifest before it records, so a termination at any
+    /// point leaves every part findable.
+    private func startNextPart() throws {
+        guard let store, let activeRecordingID,
+              let recording = recording(withID: activeRecordingID)
+        else { throw RecordingCoordinatorError.couldNotResume }
+
+        let filename = store.nextPartFilename(for: recording)
+        let url = store.directoryURL.appendingPathComponent(filename, isDirectory: false)
+        do {
+            setLaterParts((recording.laterPartFilenames ?? []) + [filename], for: activeRecordingID)
+            try persistPendingRecordings()
+            let recorder = try makePartRecorder(at: url)
+            guard recorder.record() else { throw RecordingCoordinatorError.couldNotResume }
+            // The folder already gives new files this protection.
+            try? store.protectFile(at: url)
+            partRecorder = recorder
+        } catch {
+            setLaterParts(recording.laterPartFilenames, for: activeRecordingID)
+            try? FileManager.default.removeItem(at: url)
+            try? persistPendingRecordings()
+            throw error
+        }
+    }
+
+    private func setLaterParts(_ filenames: [String]?, for recordingID: UUID) {
+        guard let index = pendingRecordings.firstIndex(where: { $0.id == recordingID }) else { return }
+        pendingRecordings[index].laterPartFilenames = filenames
+    }
+
+    private func makePartRecorder(at url: URL) throws -> RecordingPartRecorder {
+        #if DEBUG
+        if simulatesCapture { return SimulatedPartRecorder(url: url) }
+        #endif
+        return try AVAudioRecorder.forPart(at: url)
     }
 
     func discard(_ recording: LocalRecording) {
@@ -776,12 +846,15 @@ final class RecordingCoordinator {
             return .failure(.emptyFile)
         }
         guard current.state == .invalid else { return .success(current) }
-        switch RecordingIntegrityValidator.validate(url: store.fileURL(for: current)) {
+        var checked = current
+        switch Self.joinAndValidate(&checked, store: store) {
         case .success:
-            updateRecording(recordingID) { recording in
+            let saved = updateRecording(recordingID) { recording in
+                recording = checked
                 recording.state = .ready
                 recording.lastError = nil
             }
+            if saved { try? store.removeJoinedParts(of: checked) }
             return .success(recording(withID: recordingID) ?? current)
         case .failure(let error):
             return .failure(error)
@@ -966,36 +1039,28 @@ final class RecordingCoordinator {
         }
     }
 
+    @discardableResult
     private func updateRecording(
         _ recordingID: UUID,
         mutation: (inout LocalRecording) -> Void
-    ) {
-        guard let index = pendingRecordings.firstIndex(where: { $0.id == recordingID }) else { return }
+    ) -> Bool {
+        guard let index = pendingRecordings.firstIndex(where: { $0.id == recordingID }) else { return false }
         mutation(&pendingRecordings[index])
         do {
             try persistPendingRecordings()
+            return true
         } catch {
             errorMessage = "The recording is safe, but its upload status could not be saved."
+            return false
         }
     }
 
-    private func startRecording(session: AVAudioSession, contentType: String) {
+    private func startRecording(contentType: String) {
         defer { isStarting = false }
         guard let store else { return }
 
         do {
-            let bluetoothInput: AVAudioSession.CategoryOptions
-            #if compiler(>=6.2)
-            bluetoothInput = .allowBluetoothHFP
-            #else
-            bluetoothInput = .allowBluetooth
-            #endif
-            try session.setCategory(
-                .playAndRecord,
-                mode: .default,
-                options: [.defaultToSpeaker, bluetoothInput]
-            )
-            try session.setActive(true)
+            try activateSession()
         } catch {
             errorMessage = "Could not start the audio session: \(error.localizedDescription)"
             return
@@ -1013,31 +1078,18 @@ final class RecordingCoordinator {
             try persistPendingRecordings()
 
             let url = store.fileURL(for: newRecording)
-            let settings: [String: Any] = [
-                // Linear PCM in CAF remains structurally recoverable if iOS
-                // terminates the app before AVAudioRecorder.stop() can run.
-                // 16 kHz mono is the speech model's target bandwidth and uses
-                // about 115 MB per hour before the server normalizes to MP3.
-                AVFormatIDKey: Int(kAudioFormatLinearPCM),
-                AVSampleRateKey: 16_000.0,
-                AVNumberOfChannelsKey: 1,
-                AVLinearPCMBitDepthKey: 16,
-                AVLinearPCMIsFloatKey: false,
-                AVLinearPCMIsBigEndianKey: false,
-                AVLinearPCMIsNonInterleaved: false,
-            ]
-            let replacementRecorder = try AVAudioRecorder(url: url, settings: settings)
-            replacementRecorder.isMeteringEnabled = true
-            guard replacementRecorder.record() else {
+            let recorder = try makePartRecorder(at: url)
+            guard recorder.record() else {
                 throw RecordingCoordinatorError.couldNotStart
             }
             try store.protectRecordingFile(newRecording)
 
-            audioRecorder = replacementRecorder
+            partRecorder = recorder
             activeRecordingID = newRecording.id
             captureState = .recording
             stateBeforeInterruption = nil
             duration = 0
+            earlierPartsDuration = 0
             lastCheckpointedDuration = 0
             lastStorageCheckDuration = 0
             audioLevel = 0
@@ -1045,60 +1097,37 @@ final class RecordingCoordinator {
             statusMessage = "Recording securely on this iPhone"
             startMeterTimer()
         } catch {
-            audioRecorder = nil
+            partRecorder = nil
             if let recording {
                 pendingRecordings.removeAll { $0.id == recording.id }
                 try? store.deleteFile(for: recording)
                 try? persistPendingRecordings()
             }
             errorMessage = "Recording failed: \(error.localizedDescription)"
-            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            deactivateSession()
         }
     }
 
-    /// UI tests need to exercise the complete persistence experience without
-    /// depending on whichever microphone device happens to be connected to the
-    /// Mac running Simulator. This branch is compiled only into Debug builds.
-    private func startSimulatedRecording(contentType: String) {
-        defer { isStarting = false }
-        guard let store else { return }
+    private func activateSession() throws {
+        guard !simulatesCapture else { return }
+        let bluetoothInput: AVAudioSession.CategoryOptions
+        #if compiler(>=6.2)
+        bluetoothInput = .allowBluetoothHFP
+        #else
+        bluetoothInput = .allowBluetooth
+        #endif
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(
+            .playAndRecord,
+            mode: .default,
+            options: [.defaultToSpeaker, bluetoothInput]
+        )
+        try session.setActive(true)
+    }
 
-        var recording: LocalRecording?
-        do {
-            let newRecording = store.makeRecording(
-                contentType: contentType,
-                ownerID: activeOwnerID,
-                autoTranscribeRequested: autoTranscribeEnabledForNewRecordings
-            )
-            recording = newRecording
-            // A tiny CAF fixture exercises the crash-recovery validator without
-            // depending on Simulator microphone hardware.
-            try Self.simulatedCAFData.write(
-                to: store.fileURL(for: newRecording),
-                options: .atomic
-            )
-            try store.protectRecordingFile(newRecording)
-            pendingRecordings.insert(newRecording, at: 0)
-            try persistPendingRecordings()
-
-            activeRecordingID = newRecording.id
-            captureState = .recording
-            stateBeforeInterruption = nil
-            duration = 0
-            lastCheckpointedDuration = 0
-            lastStorageCheckDuration = 0
-            audioLevel = 0.35
-            levelMeter = LiveLevelMeter()
-            statusMessage = "Recording securely on this iPhone"
-            startMeterTimer()
-        } catch {
-            if let recording {
-                pendingRecordings.removeAll { $0.id == recording.id }
-                try? store.deleteFile(for: recording)
-                try? persistPendingRecordings()
-            }
-            errorMessage = "Recording failed: \(error.localizedDescription)"
-        }
+    private func deactivateSession() {
+        guard !simulatesCapture else { return }
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     private func startMeterTimer() {
@@ -1111,20 +1140,11 @@ final class RecordingCoordinator {
     }
 
     private func updateMeters() {
-        guard captureState == .recording else { return }
-        if simulatesCapture {
-            duration += 0.1
-            // A believable speech envelope for simulator runs, which have no microphone.
-            audioLevel = 0.02 + (0.3 * CGFloat(abs(sin(duration * 4.3) * cos(duration * 1.7))))
-            levelMeter.append(linearLevel: audioLevel)
-            checkpointActiveRecordingIfNeeded()
-            enforceStorageSafetyIfNeeded()
-            return
-        }
-        guard let audioRecorder else { return }
-        audioRecorder.updateMeters()
-        duration = audioRecorder.currentTime
-        let power = max(-60, min(0, audioRecorder.averagePower(forChannel: 0)))
+        // A tick can land after iOS finishes the recorder and before the app hears why.
+        guard captureState == .recording, let partRecorder, partRecorder.isRecording else { return }
+        partRecorder.updateMeters()
+        updateDuration()
+        let power = max(-60, min(0, partRecorder.averagePower(forChannel: 0)))
         audioLevel = CGFloat(pow(10, power / 20))
         levelMeter.append(linearLevel: audioLevel)
         checkpointActiveRecordingIfNeeded()
@@ -1137,12 +1157,15 @@ final class RecordingCoordinator {
     func enforceStorageSafetyIfNeeded(force: Bool = false) {
         guard captureState == .recording,
               force || duration - lastStorageCheckDuration >= 10,
-              let directoryURL = store?.directoryURL
+              let store
         else { return }
 
         lastStorageCheckDuration = duration
-        guard let bytesAvailable = availableCapacity(directoryURL),
-              bytesAvailable < Self.criticalRecordingCapacityBytes
+        // Joining appends the later parts to a copy of the first, so they need room too.
+        let bytesToJoin = activeRecordingID.flatMap(recording(withID:))
+            .map(store.bytesInLaterParts(of:)) ?? 0
+        guard let bytesAvailable = availableCapacity(store.directoryURL),
+              bytesAvailable < Self.criticalRecordingCapacityBytes + bytesToJoin
         else { return }
 
         storageIsLow = true
@@ -1173,11 +1196,7 @@ final class RecordingCoordinator {
     ) -> TimeInterval {
         guard isRecording || activeRecordingID != nil else { return duration }
         let recordingIDToEnd = activeRecordingID
-        if let audioRecorder {
-            duration = max(duration, audioRecorder.currentTime)
-            audioRecorder.stop()
-        }
-        audioRecorder = nil
+        closeCurrentPart()
         timer?.invalidate()
         timer = nil
         captureState = .idle
@@ -1188,33 +1207,34 @@ final class RecordingCoordinator {
         if let activeRecordingID,
            let index = pendingRecordings.firstIndex(where: { $0.id == activeRecordingID }),
            let store {
-            pendingRecordings[index].duration = duration
-            let validation = RecordingIntegrityValidator.validate(
-                url: store.fileURL(for: pendingRecordings[index])
-            )
-            switch validation {
+            var finished = pendingRecordings[index]
+            finished.duration = duration
+            switch Self.joinAndValidate(&finished, store: store) {
             case .success:
-                pendingRecordings[index].state = state
-                pendingRecordings[index].lastError = state == .interrupted ? message : nil
-            case .failure:
-                pendingRecordings[index].state = .invalid
-                pendingRecordings[index].lastError = Self.invalidRecordingMessage
-                finalStatusMessage = Self.invalidRecordingMessage
+                finished.state = state
+                finished.lastError = state == .interrupted ? message : nil
+            case .failure(let error):
+                finished.state = .invalid
+                finished.lastError = Self.message(for: error)
+                finalStatusMessage = Self.message(for: error)
             }
+            pendingRecordings[index] = finished
             do {
                 try persistPendingRecordings()
+                try? store.removeJoinedParts(of: finished)
             } catch {
                 errorMessage = "The recording was saved, but its recovery information could not be updated."
             }
         }
         self.activeRecordingID = nil
         statusMessage = finalStatusMessage
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        deactivateSession()
         let finalDuration = duration
         // The saved LocalRecording retains the completed duration. `duration`
         // is the live capture clock, so carrying it into the ready state makes
         // the next recording look as though it has already been running.
         duration = 0
+        earlierPartsDuration = 0
         if endActivityAutomatically {
             Task {
                 await endLiveActivity(
@@ -1262,6 +1282,10 @@ final class RecordingCoordinator {
                 // termination between the two only repeats this same merge.
                 try store.saveRecordings(merged)
             }
+            // Saved above or earlier, so a joined recording no longer needs its parts.
+            for recording in merged where recording.id != activeRecordingID {
+                try? store.removeJoinedParts(of: recording)
+            }
             try store.removeAllUnmergedRecordings()
             pendingRecordings = merged
             unmergedRecordingIDs = []
@@ -1300,22 +1324,42 @@ final class RecordingCoordinator {
         var recoveredAny = false
         for index in recordings.indices {
             let recording = recordings[index]
-            guard recording.state == .recording || recording.canUpload else { continue }
-            switch RecordingIntegrityValidator.validate(url: store.fileURL(for: recording)) {
-            case .success where recording.state == .recording:
+            guard recording.state == .recording || recording.canUpload || recording.hasUnjoinedParts
+            else { continue }
+            switch Self.joinAndValidate(&recordings[index], store: store) {
+            case .success where recording.state == .recording || recording.hasUnjoinedParts:
                 recordings[index].state = .interrupted
                 recordings[index].lastError =
                     "Recovered and verified after Media Tools stopped unexpectedly."
                 recoveredAny = true
-            case .failure:
+            case .failure(let error):
                 recordings[index].state = .invalid
-                recordings[index].lastError = Self.invalidRecordingMessage
+                recordings[index].lastError = Self.message(for: error)
                 recoveredAny = true
             default:
                 break
             }
         }
         return recoveredAny
+    }
+
+    /// Checks the one file an upload would send, joining the parts into it first. When
+    /// they cannot be joined, the recording and all of its parts stay as they were.
+    private static func joinAndValidate(
+        _ recording: inout LocalRecording,
+        store: RecordingStore
+    ) -> Result<Void, RecordingIntegrityError> {
+        if recording.hasUnjoinedParts {
+            guard let joined = try? store.joinParts(of: recording) else {
+                return .failure(.unjoinedParts)
+            }
+            recording = joined
+        }
+        return RecordingIntegrityValidator.validate(url: store.fileURL(for: recording))
+    }
+
+    private static func message(for error: RecordingIntegrityError) -> String {
+        error == .unjoinedParts ? unjoinedPartsMessage : invalidRecordingMessage
     }
 
     private static func newestFirst(_ recordings: [LocalRecording]) -> [LocalRecording] {
@@ -1329,6 +1373,9 @@ final class RecordingCoordinator {
 
     private static let invalidRecordingMessage =
         "This older recording ended before its audio index was saved. Export and keep the original file for a best-effort recovery attempt on a computer."
+
+    static let unjoinedPartsMessage =
+        "This recording is saved in parts that could not be joined. Free some storage, then try again. Every part is still on this iPhone."
 
     static let interruptedMessage = "Recording paused by another audio source"
     static let heldAfterInterruptionMessage =
@@ -1357,28 +1404,11 @@ final class RecordingCoordinator {
         // An ISO media header and audio bytes with no `moov` box, as a crash leaves it.
         let unfinalized = Data([0, 0, 0, 16]) + Data("ftypM4A ".utf8) + Data(count: 4)
             + Data([0, 0, 0, 16]) + Data("mdat".utf8) + Data(count: 8)
-        try? Self.simulatedCAFData.write(to: store.fileURL(for: interrupted))
+        try? SimulatedCAF.data(samples: 1).write(to: store.fileURL(for: interrupted))
         try? unfinalized.write(to: store.fileURL(for: invalid))
         try? store.saveRecordings([interrupted, invalid])
     }
     #endif
-
-    private static let simulatedCAFData: Data = {
-        func chunk(_ type: String, payload: Data) -> Data {
-            let size = UInt64(payload.count)
-            var data = Data(type.utf8)
-            data.append(contentsOf: (0..<8).reversed().map {
-                UInt8((size >> UInt64($0 * 8)) & 0xff)
-            })
-            data.append(payload)
-            return data
-        }
-        var description = Data(count: 32)
-        description.replaceSubrange(8..<12, with: Data("lpcm".utf8))
-        return Data("caff".utf8) + Data([0x00, 0x01, 0x00, 0x00])
-            + chunk("desc", payload: description)
-            + chunk("data", payload: Data([0, 0, 0, 0, 1, 0]))
-    }()
 
     private func persistPendingRecordings() throws {
         guard let store else { return }
@@ -1468,9 +1498,7 @@ final class RecordingCoordinator {
                 return
             }
             stateBeforeInterruption = captureState
-            if let audioRecorder {
-                duration = max(duration, audioRecorder.currentTime)
-            }
+            closeCurrentPart()
             checkpointActiveRecordingIfNeeded(force: true)
             timer?.invalidate()
             timer = nil
@@ -1514,18 +1542,15 @@ final class RecordingCoordinator {
 
     /// A call the person answered usually ends without iOS offering the microphone back,
     /// and sometimes the end is never reported at all. Ending the capture there split one
-    /// meeting into two recordings, or left one with nothing but Stop. Instead it waits on
-    /// the same file until the person resumes or stops it.
+    /// meeting into two recordings, or left one with nothing but Stop. Instead it stays one
+    /// recording and waits until the person resumes or stops it.
     ///
     /// It stays `.interrupted` rather than `.paused`: iOS gave the microphone away, and may
     /// refuse it back to an app in the background, so Resume belongs in the app, where a
     /// refusal can be seen. A deliberate pause keeps the session and can resume anywhere.
     private func holdAfterInterruption() {
         guard isRecording else { return }
-        if let audioRecorder {
-            duration = max(duration, audioRecorder.currentTime)
-            audioRecorder.pause()
-        }
+        closeCurrentPart()
         checkpointActiveRecordingIfNeeded(force: true)
         timer?.invalidate()
         timer = nil
