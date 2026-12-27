@@ -1282,11 +1282,12 @@ final class RecordingCoordinator {
                 // termination between the two only repeats this same merge.
                 try store.saveRecordings(merged)
             }
-            // Saved above or earlier, so a joined recording no longer needs its parts.
+            try store.removeAllUnmergedRecordings()
+            // Only once nothing on disk lists the parts any more. An unmerged file left
+            // behind would join whichever parts remained over the complete recording.
             for recording in merged where recording.id != activeRecordingID {
                 try? store.removeJoinedParts(of: recording)
             }
-            try store.removeAllUnmergedRecordings()
             pendingRecordings = merged
             unmergedRecordingIDs = []
             hasRestoredManifest = true

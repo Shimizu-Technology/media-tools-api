@@ -78,11 +78,15 @@ final class RecordingPartJoinerTests: XCTestCase {
         let missing = directory.appendingPathComponent("missing.caf")
         let empty = try write("empty.caf", Data())
         let audio = try write("audio.caf", SimulatedCAF.data(samples: 5, value: 4))
-        try RecordingPartJoiner.join([empty, missing, audio], into: joined)
+        // Only the newest part can be listed before its file exists.
+        try RecordingPartJoiner.join([empty, audio, missing], into: joined)
         XCTAssertEqual(try samples(in: joined), [4, 4, 4, 4, 4])
 
         XCTAssertThrowsError(try RecordingPartJoiner.join([empty, missing], into: joined)) {
             XCTAssertEqual($0 as? RecordingPartJoinerError, .noAudio)
+        }
+        XCTAssertThrowsError(try RecordingPartJoiner.join([missing, audio], into: joined)) {
+            XCTAssertEqual($0 as? RecordingPartJoinerError, .missingPart)
         }
     }
 
@@ -291,6 +295,49 @@ final class RecordingPartsTests: XCTestCase {
 
         _ = makeCoordinator()
         XCTAssertEqual(audioFiles, [joined.filename])
+    }
+
+    /// Made while the phone was locked, so it sits in its own file rather than the manifest.
+    /// The parts may go only after that file does: read again, it would join what is left.
+    func testAnUnmergedRecordingKeepsItsPartsUntilItsOwnFileIsGone() throws {
+        var recording = store.makeRecording(contentType: "meeting")
+        try SimulatedCAF.data(samples: 100, value: 1).write(to: store.fileURL(for: recording))
+        let part = store.nextPartFilename(for: recording)
+        try SimulatedCAF.data(samples: 50, value: 2).write(to: directory.appendingPathComponent(part))
+        recording.laterPartFilenames = [part]
+        try store.saveUnmergedRecording(recording)
+        // An immutable file cannot be removed, so it stays behind after the join.
+        let locked: [FileAttributeKey: Any] = [.immutable: true]
+        let unmerged = directory.appendingPathComponent("unmerged-\(recording.id.uuidString.lowercased()).json")
+        try FileManager.default.setAttributes(locked, ofItemAtPath: unmerged.path)
+        defer { try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: unmerged.path) }
+
+        _ = makeCoordinator()
+        XCTAssertTrue(audioFiles.contains(recording.filename) && audioFiles.contains(part))
+
+        try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: unmerged.path)
+        let recovered = try XCTUnwrap(makeCoordinator().pendingRecordings.first)
+        XCTAssertEqual(
+            try samples(in: store.fileURL(for: recovered)),
+            Array(repeating: 1, count: 100) + Array(repeating: 2, count: 50)
+        )
+        XCTAssertEqual(audioFiles, [recovered.filename])
+    }
+
+    /// Build 18 accepts manifest versions 1 and 2 and would upload the first part alone.
+    func testOnlyAManifestWithPartsIsClosedToOlderBuilds() throws {
+        func savedVersion() throws -> Int? {
+            let data = try Data(contentsOf: directory.appendingPathComponent("recordings.json"))
+            return try (JSONSerialization.jsonObject(with: data) as? [String: Any])?["version"] as? Int
+        }
+        var recording = store.makeRecording(contentType: "meeting")
+        try SimulatedCAF.data(samples: 1).write(to: store.fileURL(for: recording))
+        try store.saveRecordings([recording])
+        XCTAssertEqual(try savedVersion(), 2)
+        recording.laterPartFilenames = [store.nextPartFilename(for: recording)]
+        try store.saveRecordings([recording])
+        XCTAssertEqual(try savedVersion(), 3)
+        XCTAssertEqual(try store.loadRecordings().first?.laterPartFilenames, recording.laterPartFilenames)
     }
 
     func testPartsThatCannotBeJoinedAreKeptAndNeverUploadedAlone() async throws {

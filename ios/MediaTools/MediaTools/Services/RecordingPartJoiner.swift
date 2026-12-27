@@ -3,6 +3,7 @@ import Foundation
 
 enum RecordingPartJoinerError: Error, Equatable {
     case noAudio
+    case missingPart
     case unreadablePart
     case differentFormat
     case couldNotWrite
@@ -19,6 +20,11 @@ enum RecordingPartJoiner {
     private static let copyBufferSize: UInt32 = 1_024 * 1_024
 
     static func join(_ parts: [URL], into destination: URL) throws {
+        // The app can be terminated after the newest part is listed and before its file
+        // exists. Any other missing file held audio.
+        guard parts.dropLast().allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) else {
+            throw RecordingPartJoinerError.missingPart
+        }
         let parts = try parts.filter { try audioByteCount(of: $0) > 0 }
         guard let first = parts.first else { throw RecordingPartJoinerError.noAudio }
 
@@ -67,7 +73,6 @@ enum RecordingPartJoiner {
     /// Whole frames only: a termination can cut the last one short.
     static func audioByteCount(of url: URL) throws -> Int64 {
         let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize
-        // The app can be terminated after a part is listed and before its file exists.
         guard FileManager.default.fileExists(atPath: url.path) else { return 0 }
         do {
             return try closing(open(url, .readPermission)) { try wholeFrameByteCount($0) }

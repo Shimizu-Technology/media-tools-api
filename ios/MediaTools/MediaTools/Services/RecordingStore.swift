@@ -20,6 +20,8 @@ struct RecordingStore {
         var recordings: [LocalRecording]
     }
 
+    private static let partsManifestVersion = 3
+
     let directoryURL: URL
     private let manifestURL: URL
     private let fileManager: FileManager
@@ -57,7 +59,7 @@ struct RecordingStore {
         guard fileManager.fileExists(atPath: manifestURL.path) else { return [] }
         let data = try Data(contentsOf: manifestURL)
         let manifest = try Self.decoder.decode(Manifest.self, from: data)
-        guard manifest.version == 1 || manifest.version == 2 else {
+        guard (1...Self.partsManifestVersion).contains(manifest.version) else {
             throw CocoaError(.coderReadCorrupt)
         }
         return manifest.recordings
@@ -66,7 +68,10 @@ struct RecordingStore {
     }
 
     func saveRecordings(_ recordings: [LocalRecording]) throws {
-        let manifest = Manifest(version: 2, recordings: recordings)
+        // Build 18 and earlier would ignore the later parts and send the first as the
+        // whole recording. They leave a version they do not know untouched instead.
+        let version = recordings.contains(where: \.hasUnjoinedParts) ? Self.partsManifestVersion : 2
+        let manifest = Manifest(version: version, recordings: recordings)
         let data = try Self.encoder.encode(manifest)
         try data.write(
             to: manifestURL,
@@ -251,8 +256,16 @@ struct RecordingStore {
         var joined = recording
         joined.filename = Self.joinedFilename(for: recording)
         joined.laterPartFilenames = nil
-        try RecordingPartJoiner.join(partURLs(for: recording), into: fileURL(for: joined))
-        try protectRecordingFile(joined)
+        let url = fileURL(for: joined)
+        try RecordingPartJoiner.join(partURLs(for: recording), into: url)
+        do {
+            // The caller gives up the parts for this file, so it has to be one that uploads.
+            try RecordingIntegrityValidator.validate(url: url).get()
+            try protectFile(at: url)
+        } catch {
+            try? fileManager.removeItem(at: url)
+            throw error
+        }
         return joined
     }
 
