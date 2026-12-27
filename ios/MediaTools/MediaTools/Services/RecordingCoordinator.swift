@@ -1167,9 +1167,9 @@ final class RecordingCoordinator {
         else { return }
 
         lastStorageCheckDuration = duration
-        // Joining appends the later parts to a copy of the first, so they need room too.
+        // Joining writes a new file while the parts are still there, so it needs room too.
         let bytesToJoin = activeRecordingID.flatMap(recording(withID:))
-            .map(store.bytesInLaterParts(of:)) ?? 0
+            .map(store.bytesNeededToJoin) ?? 0
         guard let bytesAvailable = availableCapacity(store.directoryURL),
               bytesAvailable < Self.criticalRecordingCapacityBytes + bytesToJoin
         else { return }
@@ -1275,7 +1275,14 @@ final class RecordingCoordinator {
             // one of them may be capturing right now. Recovery must leave them alone.
             let journaled = try store.loadUnmergedRecordings()
             var known = Set(pendingRecordings.map(\.id))
-            var adopted = journaled.filter { !known.contains($0.id) }
+            // A termination after the manifest took a joined recording leaves its journal
+            // still listing parts. Joining them again would put a finished file at risk.
+            // Any other saved entry may be older than its journal.
+            let joined = ((try? store.loadRecordings()) ?? []).filter(store.pointsToJoinedFile)
+            var adopted = journaled.filter { !known.contains($0.id) }.map { journal in
+                guard journal.hasUnjoinedParts else { return journal }
+                return joined.first { $0.id == journal.id } ?? journal
+            }
             var recoveredAny = recoverInterruptedRecordings(&adopted, store: store)
             pendingRecordings = Self.newestFirst(pendingRecordings + adopted)
             unmergedRecordingIDs.formUnion(journaled.map(\.id))

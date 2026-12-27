@@ -272,16 +272,23 @@ struct RecordingStore {
     /// Only for a recording already saved as joined. Any other recording's parts are
     /// the only copy of its audio.
     func removeJoinedParts(of recording: LocalRecording) throws {
-        guard !recording.hasUnjoinedParts,
-              recording.filename == Self.joinedFilename(for: recording),
-              fileManager.fileExists(atPath: fileURL(for: recording).path) else { return }
+        guard pointsToJoinedFile(recording) else { return }
         for url in try files(of: recording) where url.lastPathComponent != recording.filename {
             try fileManager.removeItem(at: url)
         }
     }
 
-    func bytesInLaterParts(of recording: LocalRecording) -> Int64 {
-        partURLs(for: recording).dropFirst().reduce(0) { total, url in
+    func pointsToJoinedFile(_ recording: LocalRecording) -> Bool {
+        !recording.hasUnjoinedParts
+            && recording.filename == Self.joinedFilename(for: recording)
+            && fileManager.fileExists(atPath: fileURL(for: recording).path)
+    }
+
+    /// The most a join can add. It usually clones the first part for free, but a second
+    /// attempt writes every part into a new file.
+    func bytesNeededToJoin(_ recording: LocalRecording) -> Int64 {
+        guard recording.hasUnjoinedParts else { return 0 }
+        return partURLs(for: recording).reduce(0) { total, url in
             total + Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
         }
     }

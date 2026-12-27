@@ -505,7 +505,51 @@ final class RecordingPartsTests: XCTestCase {
         try assertAudioMatchesClock(saved)
     }
 
-    /// Joining needs room for the later parts, so capture stops while there still is some.
+    /// Terminated after the manifest took the joined recording and before its journal went.
+    func testAStaleJournalNeverReplacesAFinishedRecording() throws {
+        let (recording, part) = try makeTwoParts()
+        var joined = try store.joinParts(of: recording)
+        joined.state = .ready
+        try store.saveRecordings([joined])
+        try store.saveUnmergedRecording(recording)
+        // Joining again would now fail, and would first delete the finished file.
+        try Data(repeating: 7, count: 9_000).write(to: directory.appendingPathComponent(part))
+
+        let restored = makeCoordinator().pendingRecordings
+        XCTAssertEqual(restored.map(\.filename), [joined.filename])
+        XCTAssertEqual(restored.first?.state, .ready)
+        XCTAssertEqual(
+            try samples(in: store.fileURL(for: joined)),
+            Array(repeating: 1, count: 100) + Array(repeating: 2, count: 50)
+        )
+        XCTAssertEqual(audioFiles, [joined.filename])
+    }
+
+    /// The manifest can also be the older copy, from before a call added a part.
+    func testAJournalWithMorePartsThanTheManifestKeepsThemAll() throws {
+        let (recording, _) = try makeTwoParts()
+        var older = recording
+        older.laterPartFilenames = nil
+        try store.saveRecordings([older])
+        try store.saveUnmergedRecording(recording)
+
+        let restored = try XCTUnwrap(makeCoordinator().pendingRecordings.first)
+        XCTAssertEqual(
+            try samples(in: store.fileURL(for: restored)),
+            Array(repeating: 1, count: 100) + Array(repeating: 2, count: 50)
+        )
+    }
+
+    private func makeTwoParts() throws -> (LocalRecording, String) {
+        var recording = store.makeRecording(contentType: "meeting")
+        try SimulatedCAF.data(samples: 100, value: 1).write(to: store.fileURL(for: recording))
+        let part = store.nextPartFilename(for: recording)
+        try SimulatedCAF.data(samples: 50, value: 2).write(to: directory.appendingPathComponent(part))
+        recording.laterPartFilenames = [part]
+        return (recording, part)
+    }
+
+    /// Joining needs room for a whole new file, so capture stops while there still is some.
     func testLowStorageLeavesRoomToJoin() async throws {
         recorder.start(contentType: "meeting")
         await capture(0.3)
@@ -513,11 +557,14 @@ final class RecordingPartsTests: XCTestCase {
         XCTAssertTrue(recorder.resume())
         await capture(0.3)
         XCTAssertTrue(recorder.pause())
-        let later = store.bytesInLaterParts(of: try current())
-        XCTAssertGreaterThan(later, 0)
+        let recording = try current()
+        let needed = store.bytesNeededToJoin(recording)
+        let sizes = try store.partURLs(for: recording).map { try Data(contentsOf: $0).count }
+        XCTAssertEqual(sizes.count, 2)
+        XCTAssertEqual(needed, Int64(sizes.reduce(0, +)), "The first part counts too")
         XCTAssertTrue(recorder.resume())
 
-        freeSpace = RecordingCoordinator.criticalRecordingCapacityBytes + later
+        freeSpace = RecordingCoordinator.criticalRecordingCapacityBytes + needed
         recorder.enforceStorageSafetyIfNeeded(force: true)
         XCTAssertTrue(recorder.isRecording)
         freeSpace -= 1
