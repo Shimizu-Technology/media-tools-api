@@ -104,6 +104,8 @@ MediaTools/
 │   ├── NotificationService.swift    # Local notifications on completion
 │   ├── BackgroundUploadService.swift # Background URLSession for large files
 │   ├── RecordingCoordinator.swift   # App-level capture + interruption handling
+│   ├── RecordingPartRecorder.swift  # One recorder per part, and its test stand-in
+│   ├── RecordingPartJoiner.swift    # Joins the parts of an interrupted recording
 │   ├── RecordingActivityManager.swift # Recording Live Activity lifecycle
 │   ├── RecordingStore.swift         # Protected audio files + atomic queue manifest
 │   └── SpotlightService.swift       # CoreSpotlight indexing for system search
