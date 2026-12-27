@@ -749,7 +749,10 @@ struct RecordView: View {
 
             if recording.hasUnjoinedParts {
                 Button("Try Again") {
-                    if case .failure = recorder.recheckInvalidRecording(recording.id) { Haptics.error() }
+                    switch recorder.recheckInvalidRecording(recording.id) {
+                    case .success: recorder.onSavedRecordingsChanged?()
+                    case .failure: Haptics.error()
+                    }
                 }
                 .buttonStyle(QuietButtonStyle())
                 .disabled(recorder.isRecording || recorder.isStarting)

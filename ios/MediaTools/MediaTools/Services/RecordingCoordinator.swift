@@ -860,7 +860,7 @@ final class RecordingCoordinator {
                 recording.state = .ready
                 recording.lastError = nil
             }
-            if saved { try? store.removeJoinedParts(of: checked) }
+            if saved { removeJoinedParts(of: checked) }
             return .success(recording(withID: recordingID) ?? current)
         case .failure(let error):
             return .failure(error)
@@ -1228,7 +1228,7 @@ final class RecordingCoordinator {
             pendingRecordings[index] = finished
             do {
                 try persistPendingRecordings()
-                try? store.removeJoinedParts(of: finished)
+                removeJoinedParts(of: finished)
             } catch {
                 errorMessage = "The recording was saved, but its recovery information could not be updated."
             }
@@ -1367,6 +1367,13 @@ final class RecordingCoordinator {
             }
         }
         return RecordingIntegrityValidator.validate(url: store.fileURL(for: recording))
+    }
+
+    /// Until the manifest can be read, only a recovery file names the joined one. The
+    /// parts wait for the restore, which removes them once the manifest is saved.
+    private func removeJoinedParts(of recording: LocalRecording) {
+        guard hasRestoredManifest else { return }
+        try? store?.removeJoinedParts(of: recording)
     }
 
     private static func message(for error: RecordingIntegrityError) -> String {
@@ -1523,6 +1530,7 @@ final class RecordingCoordinator {
             let previousState = stateBeforeInterruption
             stateBeforeInterruption = nil
             if previousState == .paused {
+                clearResumeError()
                 captureState = .paused
                 statusMessage = "Recording paused"
                 updateLiveActivity()

@@ -287,13 +287,15 @@ struct RecordingStore {
     }
 
     /// Includes parts and a half-finished join, so no audio outlives its recording.
+    ///
+    /// Listed files go last, first part to newest. If this is cut short, an earlier part
+    /// is missing, which keeps what is left from joining and uploading as a recording.
     func deleteFile(for recording: LocalRecording) throws {
-        let named = partURLs(for: recording).filter { fileManager.fileExists(atPath: $0.path) }
-        let owned = try files(of: recording)
-        for filename in Set((named + owned).map(\.lastPathComponent)) {
-            try fileManager.removeItem(
-                at: directoryURL.appendingPathComponent(filename, isDirectory: false)
-            )
+        let listed = partURLs(for: recording)
+        let listedNames = Set(listed.map(\.lastPathComponent))
+        let unlisted = try files(of: recording).filter { !listedNames.contains($0.lastPathComponent) }
+        for url in unlisted + listed where fileManager.fileExists(atPath: url.path) {
+            try fileManager.removeItem(at: url)
         }
     }
 

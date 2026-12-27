@@ -460,6 +460,51 @@ final class RecordingPartsTests: XCTestCase {
         XCTAssertEqual(audioFiles, ["other.caf"])
     }
 
+    /// Terminated partway through a discard. What is left must not come back as a recording.
+    func testAnInterruptedDeleteNeverLeavesAnUploadablePart() throws {
+        var recording = store.makeRecording(contentType: "meeting")
+        try SimulatedCAF.data(samples: 100).write(to: store.fileURL(for: recording))
+        for _ in 0..<2 {
+            let part = store.nextPartFilename(for: recording)
+            try SimulatedCAF.data(samples: 50).write(to: directory.appendingPathComponent(part))
+            recording.laterPartFilenames = (recording.laterPartFilenames ?? []) + [part]
+        }
+        try store.saveRecordings([recording])
+        // The second part cannot be removed, so the delete stops there.
+        let stuck = directory.appendingPathComponent(try XCTUnwrap(recording.laterPartFilenames?.first))
+        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: stuck.path)
+        XCTAssertThrowsError(try store.deleteFile(for: recording))
+        try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: stuck.path)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.fileURL(for: recording).path))
+        XCTAssertEqual(audioFiles.count, 2)
+
+        let left = try XCTUnwrap(makeCoordinator().pendingRecordings.first)
+        XCTAssertEqual(left.state, .invalid)
+        XCTAssertFalse(left.canUpload)
+    }
+
+    /// Before the first unlock after a restart, the manifest cannot be read.
+    func testPartsStayUntilTheManifestNamesTheJoinedFile() async throws {
+        let manifest = directory.appendingPathComponent("recordings.json")
+        try Data("locked".utf8).write(to: manifest)
+        recorder = makeCoordinator()
+        recorder.start(contentType: "meeting")
+        await capture(0.3)
+        await takeCall()
+        XCTAssertTrue(recorder.resume())
+        await capture(0.3)
+        recorder.stop()
+        let saved = try current()
+        XCTAssertEqual(saved.state, .ready)
+        XCTAssertEqual(audioFiles.count, 3, "Both parts and the joined file")
+
+        try FileManager.default.removeItem(at: manifest)
+        recorder.retryRestorationIfNeeded()
+        XCTAssertEqual(audioFiles, [saved.filename])
+        XCTAssertEqual(try store.loadRecordings().map(\.filename), [saved.filename])
+        try assertAudioMatchesClock(saved)
+    }
+
     /// Joining needs room for the later parts, so capture stops while there still is some.
     func testLowStorageLeavesRoomToJoin() async throws {
         recorder.start(contentType: "meeting")
@@ -528,8 +573,12 @@ final class RecordingRealMicrophoneTests: XCTestCase {
         let beforeCall = recorder.duration
         XCTAssertGreaterThan(beforeCall, 2)
         if call { post(.ended, shouldResume ? .shouldResume : []) }
-        try await Task.sleep(for: .milliseconds(300))
-        if recorder.captureState != .recording { XCTAssertTrue(recorder.resume()) }
+        try await Task.sleep(for: .milliseconds(500))
+        if shouldResume {
+            XCTAssertEqual(recorder.captureState, .recording, "Resumes with no tap")
+        } else {
+            XCTAssertTrue(recorder.resume())
+        }
         try await Task.sleep(for: .seconds(2))
         XCTAssertGreaterThan(recorder.duration, beforeCall + 1)
         recorder.stop()
