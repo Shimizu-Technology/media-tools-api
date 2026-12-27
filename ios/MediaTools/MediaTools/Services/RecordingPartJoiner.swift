@@ -157,7 +157,10 @@ enum RecordingPartJoiner {
             throw RecordingPartJoinerError.unreadablePart
         }
         let frameSize = UInt64(max(1, try dataFormat(file).mBytesPerFrame))
-        return Int64(count - count % frameSize)
+        guard let wholeFrames = Int64(exactly: count - count % frameSize) else {
+            throw RecordingPartJoinerError.unreadablePart
+        }
+        return wholeFrames
     }
 
     private static func dataFormat(_ file: AudioFileID) throws -> AudioStreamBasicDescription {

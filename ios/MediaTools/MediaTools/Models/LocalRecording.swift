@@ -111,7 +111,7 @@ struct LocalRecording: Identifiable, Codable, Equatable, Sendable {
     /// A failed upload stays manual: it would otherwise retry a permanent
     /// rejection on every foreground. Invalid audio is never offered.
     var isWaitingForAutomaticTranscription: Bool {
-        autoTranscribeRequested == true && (state == .ready || state == .interrupted)
+        autoTranscribeRequested == true && !hasUnjoinedParts && (state == .ready || state == .interrupted)
     }
 
     private static let titleFormatter: DateFormatter = {

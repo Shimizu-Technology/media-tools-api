@@ -747,6 +747,15 @@ struct RecordView: View {
                     .accessibilityIdentifier("recording.recovery-guidance")
             }
 
+            if recording.hasUnjoinedParts {
+                Button("Try Again") {
+                    if case .failure = recorder.recheckInvalidRecording(recording.id) { Haptics.error() }
+                }
+                .buttonStyle(QuietButtonStyle())
+                .disabled(recorder.isRecording || recorder.isStarting)
+                .accessibilityIdentifier("recording.retry.\(recording.id.uuidString)")
+            }
+
             HStack(spacing: 16) {
                 let exportURLs = recorder.exportURLs(for: recording)
                 if recording.state == .invalid, !exportURLs.isEmpty {

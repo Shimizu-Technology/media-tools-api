@@ -734,14 +734,18 @@ final class RecordingCoordinator {
     @discardableResult
     func resume() -> Bool {
         guard captureState == .paused || captureState == .interrupted else { return false }
-        let wasInterrupted = captureState == .interrupted
+        // Nothing is open to record into after an interruption, even one that ended.
+        let needsMicrophoneBack = captureState == .interrupted || partRecorder == nil
 
         do {
             try continueCapture()
             statusMessage = "Recording resumed"
             return true
         } catch {
-            let message = wasInterrupted
+            // Someone who paused before the call can tap Resume on the Lock Screen, where
+            // a refusal shows nothing. Held, the Live Activity opens the app to resume.
+            if captureState == .paused, needsMicrophoneBack { holdAfterInterruption() }
+            let message = needsMicrophoneBack
                 ? Self.resumeBlockedMessage
                 : "Recording is still paused and could not resume: \(error.localizedDescription)"
             errorMessage = message
@@ -753,9 +757,7 @@ final class RecordingCoordinator {
     /// Picks capture back up in the same recording. After a deliberate pause that is the
     /// same file. After an interruption it is a new part, joined to the others on stop.
     private func continueCapture() throws {
-        if !simulatesCapture {
-            try AVAudioSession.sharedInstance().setActive(true)
-        }
+        try activateSession()
         // Recording again with a finished recorder would erase its file. iOS can finish
         // one without telling the app, so this asks the recorder rather than trusting
         // that an interruption was seen.
@@ -767,10 +769,14 @@ final class RecordingCoordinator {
         }
         captureState = .recording
         stateBeforeInterruption = nil
-        if let resumeErrorMessage, errorMessage == resumeErrorMessage { errorMessage = nil }
-        resumeErrorMessage = nil
+        clearResumeError()
         startMeterTimer()
         updateLiveActivity()
+    }
+
+    private func clearResumeError() {
+        if let resumeErrorMessage, errorMessage == resumeErrorMessage { errorMessage = nil }
+        resumeErrorMessage = nil
     }
 
     /// Ends the current part and keeps its file as it is.
@@ -1197,6 +1203,7 @@ final class RecordingCoordinator {
         guard isRecording || activeRecordingID != nil else { return duration }
         let recordingIDToEnd = activeRecordingID
         closeCurrentPart()
+        clearResumeError()
         timer?.invalidate()
         timer = nil
         captureState = .idle
@@ -1351,10 +1358,13 @@ final class RecordingCoordinator {
         store: RecordingStore
     ) -> Result<Void, RecordingIntegrityError> {
         if recording.hasUnjoinedParts {
-            guard let joined = try? store.joinParts(of: recording) else {
+            do {
+                recording = try store.joinParts(of: recording)
+            } catch RecordingPartJoinerError.noAudio {
+                return .failure(.emptyFile)
+            } catch {
                 return .failure(.unjoinedParts)
             }
-            recording = joined
         }
         return RecordingIntegrityValidator.validate(url: store.fileURL(for: recording))
     }
@@ -1552,6 +1562,7 @@ final class RecordingCoordinator {
     private func holdAfterInterruption() {
         guard isRecording else { return }
         closeCurrentPart()
+        clearResumeError()
         checkpointActiveRecordingIfNeeded(force: true)
         timer?.invalidate()
         timer = nil

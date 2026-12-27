@@ -69,9 +69,12 @@ final class RecordingPartJoinerTests: XCTestCase {
     func testJoinReadsPartsThatWereNeverFinished() throws {
         let cutOff = SimulatedCAF.data(samples: 100, value: 1, dataSizeIsUnknown: true) + Data([7])
         let first = try write("1.caf", cutOff)
-        let second = try write("2.caf", cutOff)
+        let second = try write("2.caf", SimulatedCAF.data(samples: 50, value: 2, dataSizeIsUnknown: true))
         try RecordingPartJoiner.join([first, second], into: joined)
-        XCTAssertEqual(try samples(in: joined), Array(repeating: 1, count: 200))
+        XCTAssertEqual(
+            try samples(in: joined),
+            Array(repeating: 1, count: 100) + Array(repeating: 2, count: 50)
+        )
     }
 
     func testPartsThatCapturedNothingAreSkipped() throws {
@@ -116,6 +119,7 @@ final class RecordingPartsTests: XCTestCase {
     }
 
     override func tearDown() async throws {
+        SimulatedPartRecorder.refusesToRecord = false
         if recorder.isRecording { recorder.stop() }
         recorder = nil
         try? FileManager.default.removeItem(at: directory)
@@ -150,13 +154,30 @@ final class RecordingPartsTests: XCTestCase {
         XCTAssertEqual(recorder.captureState, state, line: line)
     }
 
-    private func capture(_ seconds: Double) async { try? await Task.sleep(for: .seconds(seconds)) }
+    /// Waits for the recording clock rather than the wall clock, which a busy machine
+    /// can let run ahead of it.
+    private func capture(_ seconds: Double, line: UInt = #line) async {
+        let target = recorder.duration + seconds
+        for _ in 0..<1_000 where recorder.duration < target {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertGreaterThanOrEqual(recorder.duration, target, line: line)
+    }
+
+    private func settle() async { try? await Task.sleep(for: .milliseconds(50)) }
+
+    /// The file holds at least all the time the clock counted.
+    private func assertAudioMatchesClock(_ recording: LocalRecording, line: UInt = #line) throws {
+        XCTAssertGreaterThan(
+            try seconds(in: store.fileURL(for: recording)), recording.duration - 0.05, line: line
+        )
+    }
 
     private func takeCall() async {
         post(.began)
         await waitFor(.interrupted)
         post(.ended)
-        await capture(0.05)
+        await settle()
     }
 
     private var audioFiles: [String] {
@@ -174,12 +195,11 @@ final class RecordingPartsTests: XCTestCase {
         await capture(1)
         await takeCall()
         let beforeCall = recorder.duration
-        XCTAssertGreaterThan(beforeCall, 0.8)
+        XCTAssertGreaterThanOrEqual(beforeCall, 1)
 
         XCTAssertTrue(recorder.resume())
         XCTAssertGreaterThanOrEqual(recorder.duration, beforeCall, "The clock carries on")
         await capture(0.5)
-        XCTAssertGreaterThan(recorder.duration, beforeCall + 0.3)
         recorder.stop()
 
         XCTAssertEqual(recorder.pendingRecordings.count, 1)
@@ -187,8 +207,8 @@ final class RecordingPartsTests: XCTestCase {
         XCTAssertEqual(saved.state, .ready)
         XCTAssertTrue(saved.canUpload)
         XCTAssertFalse(saved.hasUnjoinedParts)
-        XCTAssertGreaterThan(saved.duration, 1.3)
-        XCTAssertEqual(try seconds(in: store.fileURL(for: saved)), saved.duration, accuracy: 0.25)
+        XCTAssertGreaterThanOrEqual(saved.duration, 1.5)
+        try assertAudioMatchesClock(saved)
         XCTAssertEqual(audioFiles, [saved.filename], "The parts are gone once joined")
         let reloaded = try store.loadRecordings()
         XCTAssertEqual(reloaded.map(\.filename), [saved.filename])
@@ -218,8 +238,8 @@ final class RecordingPartsTests: XCTestCase {
         recorder.stop()
 
         let saved = try current()
-        XCTAssertGreaterThan(saved.duration, 1.4)
-        XCTAssertEqual(try seconds(in: store.fileURL(for: saved)), saved.duration, accuracy: 0.3)
+        XCTAssertGreaterThanOrEqual(saved.duration, 1.6)
+        try assertAudioMatchesClock(saved)
     }
 
     func testADeliberatePauseStaysInOneFile() async throws {
@@ -232,6 +252,60 @@ final class RecordingPartsTests: XCTestCase {
         recorder.stop()
         let saved = try current()
         XCTAssertGreaterThan(try seconds(in: store.fileURL(for: saved)), 0.7)
+    }
+
+    /// Resume tapped while the call still has the microphone.
+    func testAResumeThatFailsLosesNothingAndCanBeTriedAgain() async throws {
+        recorder.start(contentType: "meeting")
+        await capture(0.5)
+        post(.began)
+        await waitFor(.interrupted)
+
+        SimulatedPartRecorder.refusesToRecord = true
+        XCTAssertFalse(recorder.resume())
+        XCTAssertEqual(recorder.captureState, .interrupted)
+        XCTAssertEqual(recorder.errorMessage, RecordingCoordinator.resumeBlockedMessage)
+        XCTAssertFalse(try current().hasUnjoinedParts)
+        XCTAssertEqual(audioFiles.count, 1)
+        post(.ended)
+        await settle()
+        XCTAssertNil(recorder.resumeErrorMessage, "The call is over, so the hint says to resume")
+
+        SimulatedPartRecorder.refusesToRecord = false
+        XCTAssertTrue(recorder.resume())
+        await capture(0.5)
+        recorder.stop()
+        let saved = try current()
+        XCTAssertGreaterThanOrEqual(saved.duration, 1)
+        try assertAudioMatchesClock(saved)
+        XCTAssertNil(recorder.errorMessage)
+    }
+
+    /// The Lock Screen's Resume shows no error, so a refusal must not look like a pause
+    /// that is ready to continue.
+    func testARefusedResumeAfterPausingBeforeACallIsHeld() async throws {
+        recorder.start(contentType: "meeting")
+        await capture(0.3)
+        XCTAssertTrue(recorder.pause())
+        post(.began)
+        await waitFor(.interrupted)
+        post(.ended)
+        await waitFor(.paused)
+        SimulatedPartRecorder.refusesToRecord = true
+        XCTAssertFalse(recorder.resume())
+        XCTAssertEqual(recorder.captureState, .interrupted)
+        XCTAssertTrue(recorder.isHeldAfterInterruption)
+        XCTAssertEqual(recorder.resumeErrorMessage, RecordingCoordinator.resumeBlockedMessage)
+    }
+
+    func testATerminationBeforeTheNewPartHasAFileKeepsTheFirst() throws {
+        var recording = store.makeRecording(contentType: "meeting")
+        try SimulatedCAF.data(samples: 100, value: 1).write(to: store.fileURL(for: recording))
+        recording.laterPartFilenames = [store.nextPartFilename(for: recording)]
+        try store.saveRecordings([recording])
+        let recovered = try XCTUnwrap(makeCoordinator().pendingRecordings.first)
+        XCTAssertTrue(recovered.canUpload)
+        XCTAssertEqual(try samples(in: store.fileURL(for: recovered)), Array(repeating: 1, count: 100))
     }
 
     func testStoppingDuringACallSavesWhatCameBeforeIt() async throws {
@@ -424,7 +498,7 @@ final class RecordingPartsTests: XCTestCase {
 /// `xcrun simctl privacy <udid> grant microphone com.ShimizuTechnology.MediaTools`
 @MainActor
 final class RecordingRealMicrophoneTests: XCTestCase {
-    private func run(pauseFirst: Bool, shouldResume: Bool) async throws {
+    private func run(pauseFirst: Bool, shouldResume: Bool, call: Bool = true) async throws {
         try XCTSkipUnless(
             AVAudioApplication.shared.recordPermission == .granted,
             "Microphone access is not granted on this simulator"
@@ -449,11 +523,11 @@ final class RecordingRealMicrophoneTests: XCTestCase {
         try await Task.sleep(for: .seconds(3))
         XCTAssertEqual(recorder.captureState, .recording)
         if pauseFirst { XCTAssertTrue(recorder.pause()) }
-        post(.began)
+        if call { post(.began) }
         try await Task.sleep(for: .seconds(1))
         let beforeCall = recorder.duration
         XCTAssertGreaterThan(beforeCall, 2)
-        post(.ended, shouldResume ? .shouldResume : [])
+        if call { post(.ended, shouldResume ? .shouldResume : []) }
         try await Task.sleep(for: .milliseconds(300))
         if recorder.captureState != .recording { XCTAssertTrue(recorder.resume()) }
         try await Task.sleep(for: .seconds(2))
@@ -470,5 +544,6 @@ final class RecordingRealMicrophoneTests: XCTestCase {
 
     func testResumeAfterACall() async throws { try await run(pauseFirst: false, shouldResume: false) }
     func testAutomaticResumeAfterACall() async throws { try await run(pauseFirst: false, shouldResume: true) }
+    func testPauseAndResumeWithNoCall() async throws { try await run(pauseFirst: true, shouldResume: false, call: false) }
     func testPausedBeforeTheCall() async throws { try await run(pauseFirst: true, shouldResume: false) }
 }

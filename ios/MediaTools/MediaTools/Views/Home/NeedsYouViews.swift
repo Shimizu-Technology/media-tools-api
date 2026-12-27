@@ -306,6 +306,8 @@ struct DeviceItemOptionsSheet: View {
     private var explanation: String {
         if let recording {
             switch recording.state {
+            case .invalid where recording.hasUnjoinedParts:
+                return recording.recoveryDescription
             case .invalid:
                 return "\(recording.needsYouDetail). You can keep the file, check it again, or delete it."
             case .uploadFailed, .ready, .interrupted:

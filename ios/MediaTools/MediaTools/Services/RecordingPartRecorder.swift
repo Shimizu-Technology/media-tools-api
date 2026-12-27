@@ -61,9 +61,12 @@ final class SimulatedPartRecorder: RecordingPartRecorder {
         ) { [weak self] notification in
             guard notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
                 == AVAudioSession.InterruptionType.began.rawValue else { return }
-            MainActor.assumeIsolated {
-                // A paused recorder survives an interruption; a running one finishes.
-                if self?.isRecording == true { self?.stop() }
+            // Tests post on the main thread and need this before the app's own handler.
+            // The system can post on another.
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { self?.finishIfRunning() }
+            } else {
+                Task { @MainActor [weak self] in self?.finishIfRunning() }
             }
         }
     }
@@ -74,13 +77,22 @@ final class SimulatedPartRecorder: RecordingPartRecorder {
         }
     }
 
+    /// A paused recorder survives an interruption; a running one finishes.
+    private func finishIfRunning() {
+        if isRecording { stop() }
+    }
+
     var isRecording: Bool { runningSince != nil }
 
     var currentTime: TimeInterval {
         recordedBeforePause + (runningSince.map { Date().timeIntervalSince($0) } ?? 0)
     }
 
+    /// A call still holding the microphone.
+    static var refusesToRecord = false
+
     func record() -> Bool {
+        guard !Self.refusesToRecord else { return false }
         if !hasStarted {
             guard write(seconds: 0) else { return false }
             hasStarted = true
