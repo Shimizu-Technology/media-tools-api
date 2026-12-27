@@ -20,6 +20,8 @@ struct RecordingStore {
         var recordings: [LocalRecording]
     }
 
+    private static let partsManifestVersion = 3
+
     let directoryURL: URL
     private let manifestURL: URL
     private let fileManager: FileManager
@@ -57,16 +59,19 @@ struct RecordingStore {
         guard fileManager.fileExists(atPath: manifestURL.path) else { return [] }
         let data = try Data(contentsOf: manifestURL)
         let manifest = try Self.decoder.decode(Manifest.self, from: data)
-        guard manifest.version == 1 || manifest.version == 2 else {
+        guard (1...Self.partsManifestVersion).contains(manifest.version) else {
             throw CocoaError(.coderReadCorrupt)
         }
         return manifest.recordings
-            .filter { fileManager.fileExists(atPath: fileURL(for: $0).path) }
+            .filter(hasAnyFile)
             .sorted { $0.createdAt > $1.createdAt }
     }
 
     func saveRecordings(_ recordings: [LocalRecording]) throws {
-        let manifest = Manifest(version: 2, recordings: recordings)
+        // Build 18 and earlier would ignore the later parts and send the first as the
+        // whole recording. They leave a version they do not know untouched instead.
+        let version = recordings.contains(where: \.hasUnjoinedParts) ? Self.partsManifestVersion : 2
+        let manifest = Manifest(version: version, recordings: recordings)
         let data = try Self.encoder.encode(manifest)
         try data.write(
             to: manifestURL,
@@ -98,7 +103,7 @@ struct RecordingStore {
         try unmergedURLs().compactMap { url in
             let data = try Data(contentsOf: url)
             guard let recording = try? Self.decoder.decode(LocalRecording.self, from: data),
-                  fileManager.fileExists(atPath: fileURL(for: recording).path)
+                  hasAnyFile(recording)
             else { return nil }
             return recording
         }
@@ -211,16 +216,108 @@ struct RecordingStore {
     }
 
     func protectRecordingFile(_ recording: LocalRecording) throws {
+        try protectFile(at: fileURL(for: recording))
+    }
+
+    func protectFile(at url: URL) throws {
         try fileManager.setAttributes(
             [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-            ofItemAtPath: fileURL(for: recording).path
+            ofItemAtPath: url.path
         )
     }
 
+    /// Every part of the recording, first to last.
+    func partURLs(for recording: LocalRecording) -> [URL] {
+        ([recording.filename] + (recording.laterPartFilenames ?? [])).map {
+            directoryURL.appendingPathComponent($0, isDirectory: false)
+        }
+    }
+
+    private func hasAnyFile(_ recording: LocalRecording) -> Bool {
+        partURLs(for: recording).contains { fileManager.fileExists(atPath: $0.path) }
+    }
+
+    /// A name no file has yet, because a recorder overwrites whatever is at its URL.
+    func nextPartFilename(for recording: LocalRecording) -> String {
+        var number = (recording.laterPartFilenames?.count ?? 0) + 2
+        while true {
+            let filename = "\(Self.filePrefix(for: recording))-part-\(number).caf"
+            let url = directoryURL.appendingPathComponent(filename, isDirectory: false)
+            if !fileManager.fileExists(atPath: url.path) { return filename }
+            number += 1
+        }
+    }
+
+    /// Joins the parts into a new file and returns the recording that points to it. The
+    /// parts stay on disk until the caller has saved that recording and calls
+    /// `removeJoinedParts`, so a termination in between only repeats the join.
+    func joinParts(of recording: LocalRecording) throws -> LocalRecording {
+        guard recording.hasUnjoinedParts else { return recording }
+        var joined = recording
+        joined.filename = Self.joinedFilename(for: recording)
+        joined.laterPartFilenames = nil
+        let url = fileURL(for: joined)
+        try RecordingPartJoiner.join(partURLs(for: recording), into: url)
+        do {
+            // The caller gives up the parts for this file, so it has to be one that uploads.
+            try RecordingIntegrityValidator.validate(url: url).get()
+            try protectFile(at: url)
+        } catch {
+            try? fileManager.removeItem(at: url)
+            throw error
+        }
+        return joined
+    }
+
+    /// Only for a recording already saved as joined. Any other recording's parts are
+    /// the only copy of its audio.
+    func removeJoinedParts(of recording: LocalRecording) throws {
+        guard pointsToJoinedFile(recording) else { return }
+        for url in try files(of: recording) where url.lastPathComponent != recording.filename {
+            try fileManager.removeItem(at: url)
+        }
+    }
+
+    func pointsToJoinedFile(_ recording: LocalRecording) -> Bool {
+        !recording.hasUnjoinedParts
+            && recording.filename == Self.joinedFilename(for: recording)
+            && fileManager.fileExists(atPath: fileURL(for: recording).path)
+    }
+
+    /// The most a join can add. It usually clones the first part for free, but a second
+    /// attempt writes every part into a new file.
+    func bytesNeededToJoin(_ recording: LocalRecording) -> Int64 {
+        guard recording.hasUnjoinedParts else { return 0 }
+        return partURLs(for: recording).reduce(0) { total, url in
+            total + Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        }
+    }
+
+    /// Includes parts and a half-finished join, so no audio outlives its recording.
+    ///
+    /// Listed files go last, first part to newest. If this is cut short, an earlier part
+    /// is missing, which keeps what is left from joining and uploading as a recording.
     func deleteFile(for recording: LocalRecording) throws {
-        let url = fileURL(for: recording)
-        guard fileManager.fileExists(atPath: url.path) else { return }
-        try fileManager.removeItem(at: url)
+        let listed = partURLs(for: recording)
+        let listedNames = Set(listed.map(\.lastPathComponent))
+        let unlisted = try files(of: recording).filter { !listedNames.contains($0.lastPathComponent) }
+        for url in unlisted + listed where fileManager.fileExists(atPath: url.path) {
+            try fileManager.removeItem(at: url)
+        }
+    }
+
+    /// The ID is unique, so everything named after it belongs to this recording.
+    private func files(of recording: LocalRecording) throws -> [URL] {
+        try fileManager.contentsOfDirectory(at: directoryURL, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix(Self.filePrefix(for: recording)) }
+    }
+
+    private static func filePrefix(for recording: LocalRecording) -> String {
+        recording.id.uuidString.lowercased()
+    }
+
+    private static func joinedFilename(for recording: LocalRecording) -> String {
+        "\(filePrefix(for: recording))-joined.caf"
     }
 
     func deleteAllRecordings() throws {

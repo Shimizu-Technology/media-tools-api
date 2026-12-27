@@ -739,7 +739,7 @@ struct RecordView: View {
                     )
             }
 
-            if recording.state == .invalid {
+            if recording.state == .invalid, !recording.hasUnjoinedParts {
                 Text("Uploading this file unchanged will still fail. Keep the exported original for a recovery attempt.")
                     .font(.footnote)
                     .foregroundStyle(Theme.textSecondary)
@@ -747,10 +747,22 @@ struct RecordView: View {
                     .accessibilityIdentifier("recording.recovery-guidance")
             }
 
+            if recording.hasUnjoinedParts {
+                Button("Try Again") {
+                    switch recorder.recheckInvalidRecording(recording.id) {
+                    case .success: recorder.onSavedRecordingsChanged?()
+                    case .failure: Haptics.error()
+                    }
+                }
+                .buttonStyle(QuietButtonStyle())
+                .disabled(recorder.isRecording || recorder.isStarting)
+                .accessibilityIdentifier("recording.retry.\(recording.id.uuidString)")
+            }
+
             HStack(spacing: 16) {
-                if recording.state == .invalid,
-                   let fileURL = recorder.fileURL(for: recording) {
-                    ShareLink(item: fileURL) {
+                let exportURLs = recorder.exportURLs(for: recording)
+                if recording.state == .invalid, !exportURLs.isEmpty {
+                    ShareLink(items: exportURLs) {
                         Label("Export for Recovery", systemImage: "square.and.arrow.up")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Theme.accentText)
