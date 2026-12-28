@@ -460,6 +460,57 @@ final class RecordingPartsTests: XCTestCase {
         XCTAssertEqual(audioFiles, ["other.caf"])
     }
 
+    /// Changing your mind mid-recording leaves nothing behind, with or without a call.
+    func testDiscardingWhileRecordingDeletesEverythingAndReadiesTheNext() async throws {
+        recorder.start(contentType: "meeting")
+        await capture(0.2)
+        recorder.stop()
+        let kept = try current()
+
+        for state in [RecordingCaptureState.recording, .paused, .interrupted] {
+            recorder.start(contentType: "meeting")
+            await capture(0.2)
+            await takeCall()
+            if state != .interrupted {
+                XCTAssertTrue(recorder.resume())
+                await capture(0.2)
+            }
+            if state == .paused { XCTAssertTrue(recorder.pause()) }
+            XCTAssertEqual(recorder.captureState, state)
+
+            recorder.discardActiveRecording()
+            XCTAssertEqual(recorder.captureState, .idle)
+            XCTAssertEqual(recorder.duration, 0)
+            XCTAssertNil(recorder.statusMessage, "Nothing was saved")
+            XCTAssertNil(recorder.errorMessage)
+            XCTAssertEqual(recorder.pendingRecordings, [kept])
+            XCTAssertEqual(try store.loadRecordings().map(\.id), [kept.id])
+            XCTAssertEqual(audioFiles, [kept.filename], "Discarded while \(state)")
+        }
+        XCTAssertEqual(makeCoordinator().pendingRecordings.map(\.id), [kept.id])
+    }
+
+    /// Terminated before the files went, or a file that would not delete. It may come back
+    /// as a saved recording, but must never be sent without being asked for.
+    func testADiscardThatCannotDeleteNeverUploadsByItself() async throws {
+        recorder.setActiveOwnerID("owner-a")
+        recorder.start(contentType: "meeting")
+        XCTAssertEqual(try current().autoTranscribeRequested, true)
+        await capture(0.2)
+        let stuck = store.fileURL(for: try current())
+        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: stuck.path)
+        defer { try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: stuck.path) }
+
+        recorder.discardActiveRecording()
+        XCTAssertEqual(recorder.captureState, .idle)
+        XCTAssertNotNil(recorder.errorMessage)
+        XCTAssertFalse(try current().isWaitingForAutomaticTranscription)
+        try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: stuck.path)
+
+        let restored = try XCTUnwrap(makeCoordinator().pendingRecordings.first)
+        XCTAssertFalse(restored.isWaitingForAutomaticTranscription)
+    }
+
     /// Terminated partway through a discard. What is left must not come back as a recording.
     func testAnInterruptedDeleteNeverLeavesAnUploadablePart() throws {
         var recording = store.makeRecording(contentType: "meeting")
