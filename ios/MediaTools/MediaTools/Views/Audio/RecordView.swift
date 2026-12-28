@@ -37,6 +37,7 @@ struct RecordView: View {
     @State private var pollingTask: Task<Void, Never>?
     @State private var error: String?
     @State private var recordingToDiscard: LocalRecording?
+    @State private var confirmsDiscardingCapture = false
     @State private var showFilePicker = false
     @State private var sharedItemToRemove: ShareInboxStore.Item?
     @State private var startedAt: Date?
@@ -111,6 +112,8 @@ struct RecordView: View {
         }
         .onChange(of: recorder.captureState) { previousState, captureState in
             if previousState == .idle { startedAt = Date() }
+            // Capture can also end by itself, which saves it. The question is then moot.
+            if captureState == .idle { confirmsDiscardingCapture = false }
             let announcement: String
             switch (previousState, captureState) {
             case (.idle, .recording):
@@ -126,7 +129,8 @@ struct RecordView: View {
             case (.interrupted, .paused):
                 announcement = "Recording paused"
             case (_, .idle):
-                announcement = recorder.statusMessage ?? "Recording stopped"
+                // Every way of stopping leaves a message. Only a discard does not.
+                announcement = recorder.statusMessage ?? "Recording discarded"
             default:
                 return
             }
@@ -160,6 +164,15 @@ struct RecordView: View {
             }
         } message: { _ in
             Text("This removes the copy saved on this iPhone and cannot be undone.")
+        }
+        .alert("Discard this recording?", isPresented: $confirmsDiscardingCapture) {
+            Button("Discard", role: .destructive) {
+                recorder.discardActiveRecording()
+                Haptics.medium()
+            }
+            Button("Keep Recording", role: .cancel) {}
+        } message: {
+            Text("This deletes everything recorded so far from this iPhone and cannot be undone.")
         }
         .alert(
             "Discard recording?",
@@ -259,7 +272,8 @@ struct RecordView: View {
             .accessibilityIdentifier("recording.hint")
     }
 
-    /// The status, centered, with a way back to reading on the left.
+    /// The status, centered, with a way back to reading on the left. Discard sits on the
+    /// right, well away from Pause and Stop.
     private var activeTopRow: some View {
         ZStack {
             statusLine
@@ -277,8 +291,21 @@ struct RecordView: View {
                     .accessibilityIdentifier("recording.minimize")
                 }
                 Spacer()
+                if recorder.isRecording {
+                    Button { confirmsDiscardingCapture = true } label: {
+                        Image(systemName: "trash")
+                            .font(.body.weight(.semibold))
+                            .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PressFeedbackButtonStyle())
+                    .accessibilityLabel("Discard recording")
+                    .accessibilityHint("Asks first, then deletes this recording without saving it")
+                    .accessibilityIdentifier("recording.discard-active")
+                }
             }
-            .padding(.leading, -12)
+            .padding(.horizontal, -12)
         }
         .frame(minHeight: 44)
         .padding(.top, 4)

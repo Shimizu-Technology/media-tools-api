@@ -966,6 +966,8 @@ final class MediaToolsUITests: XCTestCase {
         XCTAssertTrue(stop.isHittable)
         XCTAssertGreaterThanOrEqual(stop.frame.height.rounded(), 44)
         XCTAssertTrue(app.buttons["Pause recording"].isHittable)
+        XCTAssertTrue(app.buttons["recording.discard-active"].isHittable)
+        keepScreenshot("recording-largest-text", in: app)
     }
 
     func testRecordingCanStartStopAndRemainAvailableAfterRelaunch() {
@@ -1015,6 +1017,39 @@ final class MediaToolsUITests: XCTestCase {
         ).firstMatch
         XCTAssertTrue(savedQueueLabel.waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label == 'Transcribe'")).firstMatch.exists)
+    }
+
+    func testDiscardingWhileRecordingAsksFirstAndSavesNothing() {
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-ui-test-record",
+            "-ui-test-simulated-recording",
+            "-ui-test-reset-recordings",
+        ]
+        app.launch()
+
+        let start = app.buttons["Start recording"]
+        XCTAssertTrue(start.waitForExistence(timeout: 10))
+        start.tap()
+        let discard = app.buttons["recording.discard-active"]
+        XCTAssertTrue(discard.waitForExistence(timeout: 5))
+        keepScreenshot("recording-with-discard", in: app)
+
+        discard.tap()
+        let alert = app.alerts["Discard this recording?"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 5))
+        keepScreenshot("recording-discard-question", in: app)
+        alert.buttons["Keep Recording"].tap()
+        XCTAssertTrue(app.buttons["Stop and save recording"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Recording"].exists, "Capture never stopped")
+
+        discard.tap()
+        XCTAssertTrue(alert.waitForExistence(timeout: 5))
+        alert.buttons["Discard"].tap()
+        XCTAssertTrue(app.staticTexts["Ready to record"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts.matching(
+            NSPredicate(format: "label BEGINSWITH 'Recording — '")
+        ).firstMatch.exists)
     }
 
     func testSavedRecordingUploadsWithNoTapsAndDeliversCompletion() {

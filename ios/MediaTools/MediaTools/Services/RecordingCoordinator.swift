@@ -714,6 +714,27 @@ final class RecordingCoordinator {
         _ = finalizeRecording(state: .ready, message: "Saved on this iPhone")
     }
 
+    /// Ends capture and deletes what it recorded, instead of saving it.
+    func discardActiveRecording() {
+        guard isRecording, let recordingID = activeRecordingID else { return }
+        endCapture()
+        activeRecordingID = nil
+        // The previous recording was not saved, so the ready screen must not say so.
+        statusMessage = nil
+        if let index = pendingRecordings.firstIndex(where: { $0.id == recordingID }) {
+            // If the delete fails or is cut short, what is left is an ordinary saved
+            // recording. Without this it would be recovered and uploaded by itself.
+            pendingRecordings[index].state = .ready
+            pendingRecordings[index].duration = duration
+            pendingRecordings[index].autoTranscribeRequested = false
+            try? persistPendingRecordings()
+            discard(pendingRecordings[index])
+        }
+        resetClock()
+        deactivateSession()
+        Task { await endLiveActivity(recordingID: recordingID, finalDuration: 0) }
+    }
+
     @discardableResult
     func pause() -> Bool {
         guard captureState == .recording else { return false }
@@ -1202,13 +1223,7 @@ final class RecordingCoordinator {
     ) -> TimeInterval {
         guard isRecording || activeRecordingID != nil else { return duration }
         let recordingIDToEnd = activeRecordingID
-        closeCurrentPart()
-        clearResumeError()
-        timer?.invalidate()
-        timer = nil
-        captureState = .idle
-        stateBeforeInterruption = nil
-        audioLevel = 0
+        endCapture()
         var finalStatusMessage = message
 
         if let activeRecordingID,
@@ -1237,11 +1252,7 @@ final class RecordingCoordinator {
         statusMessage = finalStatusMessage
         deactivateSession()
         let finalDuration = duration
-        // The saved LocalRecording retains the completed duration. `duration`
-        // is the live capture clock, so carrying it into the ready state makes
-        // the next recording look as though it has already been running.
-        duration = 0
-        earlierPartsDuration = 0
+        resetClock()
         if endActivityAutomatically {
             Task {
                 await endLiveActivity(
@@ -1252,6 +1263,24 @@ final class RecordingCoordinator {
         }
         onSavedRecordingsChanged?()
         return finalDuration
+    }
+
+    private func endCapture() {
+        closeCurrentPart()
+        clearResumeError()
+        timer?.invalidate()
+        timer = nil
+        captureState = .idle
+        stateBeforeInterruption = nil
+        audioLevel = 0
+    }
+
+    /// The saved LocalRecording retains the completed duration. `duration` is the live
+    /// capture clock, so carrying it into the ready state makes the next recording look
+    /// as though it has already been running.
+    private func resetClock() {
+        duration = 0
+        earlierPartsDuration = 0
     }
 
     /// Files protected until first unlock cannot be read after a restart until
