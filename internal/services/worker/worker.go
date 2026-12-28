@@ -1843,6 +1843,17 @@ sendLoop:
 		if result.Err == nil {
 			continue
 		}
+		if isOutOfCredits(result.Err) {
+			return nil, result.Err
+		}
+		// One failed chunk cancels the others. A canceled request looks like a network
+		// error worth retrying, so it must not stand in for the failure that caused it.
+		if errors.Is(result.Err, context.Canceled) {
+			if firstErr == nil {
+				firstErr = result.Err
+			}
+			continue
+		}
 		if isRetryableError(result.Err) {
 			return nil, result.Err
 		}
@@ -1887,6 +1898,9 @@ func isRetryableError(err error) bool {
 	// Check for structured WhisperAPIError first (preferred — no string parsing)
 	var whisperErr *audio.WhisperAPIError
 	if errors.As(err, &whisperErr) {
+		if whisperErr.OutOfCredits() {
+			return false // Only adding credits helps, not waiting
+		}
 		if whisperErr.StatusCode == 429 {
 			return true // Rate limited
 		}
@@ -2590,7 +2604,18 @@ func newPublicAudioError(message string) error { return &publicAudioError{messag
 
 const genericAudioFailureMessage = "We couldn't finish this transcription. Your recording is saved, so you can try again."
 
+// Trying again cannot work until someone adds credits, so this must not suggest it will.
+const outOfCreditsMessage = "Media Tools has run out of transcription credits. Your recording is saved. Once credits are added, retry to finish it."
+
+func isOutOfCredits(err error) bool {
+	var whisperErr *audio.WhisperAPIError
+	return errors.As(err, &whisperErr) && whisperErr.OutOfCredits()
+}
+
 func publicAudioFailureMessage(err error) string {
+	if isOutOfCredits(err) {
+		return outOfCreditsMessage
+	}
 	var public *publicAudioError
 	if errors.As(err, &public) {
 		return public.message
