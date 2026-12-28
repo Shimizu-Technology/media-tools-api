@@ -38,8 +38,7 @@ func (e *WhisperAPIError) Error() string {
 }
 
 // OutOfCredits reports whether the account has nothing left to spend. OpenAI sends
-// the same 429 for this as for a rate limit, but waiting never fixes it: someone has
-// to add credits.
+// the same 429 for this as for a rate limit, but someone has to add credits to fix it.
 func (e *WhisperAPIError) OutOfCredits() bool {
 	var body struct {
 		Error struct {

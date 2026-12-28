@@ -9,16 +9,29 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/audio"
 )
 
 const noCreditsBody = `{"error":{"message":"You have no credits remaining. Add credits at https://platform.openai.com/settings/organization/billing/.","type":"insufficient_quota","param":null,"code":"credit_balance_exhausted"}}`
 
+func noCreditsResponse() *http.Response {
+	return &http.Response{
+		StatusCode: http.StatusTooManyRequests, Header: make(http.Header),
+		Body: io.NopCloser(strings.NewReader(noCreditsBody)),
+	}
+}
+
 // One chunk learns the credits are gone while an earlier one is still in flight. The
 // canceled chunk used to be reported instead, which looks temporary, so the whole job
 // ran again and again.
 func TestOutOfCreditsStopsTheJobAndSaysSo(t *testing.T) {
+	// The bubble's clock skips the waits between attempts.
+	synctest.Test(t, testOutOfCreditsStopsTheJobAndSaysSo)
+}
+
+func testOutOfCreditsStopsTheJobAndSaysSo(t *testing.T) {
 	var calls atomic.Int64
 	inFlight := make(chan struct{})
 	original := http.DefaultTransport
@@ -31,10 +44,7 @@ func TestOutOfCreditsStopsTheJobAndSaysSo(t *testing.T) {
 			return nil, r.Context().Err()
 		}
 		<-inFlight
-		return &http.Response{
-			StatusCode: http.StatusTooManyRequests, Header: make(http.Header),
-			Body: io.NopCloser(strings.NewReader(noCreditsBody)),
-		}, nil
+		return noCreditsResponse(), nil
 	})
 	defer func() { http.DefaultTransport = original }()
 
@@ -56,8 +66,8 @@ func TestOutOfCreditsStopsTheJobAndSaysSo(t *testing.T) {
 	if isRetryableError(err) {
 		t.Fatalf("running out of credits must not be retried: %v", err)
 	}
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("provider calls=%d, want one per chunk", got)
+	if got := calls.Load(); got != 5 {
+		t.Fatalf("provider calls=%d, want one for the slow chunk and four for the refused one", got)
 	}
 	message := publicAudioFailureMessage(err)
 	if message != outOfCreditsMessage {
@@ -68,6 +78,36 @@ func TestOutOfCreditsStopsTheJobAndSaysSo(t *testing.T) {
 			t.Fatalf("message leaks %q: %s", private, message)
 		}
 	}
+}
+
+// Seen in production for four minutes after credits were added.
+func TestAStrayRefusalAfterAddingCreditsDoesNotEndTheJob(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		original := http.DefaultTransport
+		http.DefaultTransport = checkpointTransport(func(r *http.Request) (*http.Response, error) {
+			calls++
+			_, _ = io.Copy(io.Discard, r.Body)
+			if calls == 1 {
+				return noCreditsResponse(), nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK, Header: make(http.Header),
+				Body: io.NopCloser(strings.NewReader(`{"text":"Please call tomorrow.","duration":60,"language":"en"}`)),
+			}, nil
+		})
+		defer func() { http.DefaultTransport = original }()
+		path := filepath.Join(t.TempDir(), "1.mp3")
+		if err := os.WriteFile(path, []byte("audio"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		p := NewPool(1, 1, nil, nil, nil)
+		p.SetAudioTranscriber(audio.NewTranscriber("fake-key"))
+		result, err := p.transcribeFile(context.Background(), path, "meeting.m4a")
+		if err != nil || result.Text != "Please call tomorrow." {
+			t.Fatalf("result=%v err=%v", result, err)
+		}
+	})
 }
 
 func TestOrdinaryRateLimitIsStillRetried(t *testing.T) {

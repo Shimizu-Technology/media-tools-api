@@ -1899,7 +1899,7 @@ func isRetryableError(err error) bool {
 	var whisperErr *audio.WhisperAPIError
 	if errors.As(err, &whisperErr) {
 		if whisperErr.OutOfCredits() {
-			return false // Only adding credits helps, not waiting
+			return false // Starting the whole job over cannot add credits
 		}
 		if whisperErr.StatusCode == 429 {
 			return true // Rate limited
@@ -1980,8 +1980,10 @@ func (p *Pool) transcribeFileWithRetry(ctx context.Context, path, originalName s
 		lastErr = err
 		log.Printf("⚠️  Whisper attempt %d/%d failed for %s: %v", attempt+1, maxAttempts, "[recording]", err)
 
-		// Don't retry non-transient errors (4xx, bad format, etc)
-		if !isRetryableError(err) {
+		// Don't retry non-transient errors (4xx, bad format, etc). For some minutes after
+		// credits are added, OpenAI still refuses an occasional request for having none,
+		// and the next attempt works, so that one refusal must not end the job.
+		if !isRetryableError(err) && !isOutOfCredits(err) {
 			log.Printf("❌ Non-retryable error, failing immediately: %v", err)
 			return nil, err
 		}
