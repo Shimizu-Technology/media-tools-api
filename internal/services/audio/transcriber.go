@@ -37,6 +37,23 @@ func (e *WhisperAPIError) Error() string {
 	return fmt.Sprintf("Whisper API returned status %d: %s", e.StatusCode, e.Body)
 }
 
+// OutOfCredits reports whether the account has nothing left to spend. OpenAI sends
+// the same 429 for this as for a rate limit, but someone has to add credits to fix it.
+func (e *WhisperAPIError) OutOfCredits() bool {
+	var body struct {
+		Error struct {
+			Type string `json:"type"`
+			Code any    `json:"code"` // A string, a number, or null, depending on the error.
+		} `json:"error"`
+	}
+	if json.Unmarshal([]byte(e.Body), &body) != nil {
+		return false
+	}
+	return body.Error.Type == "insufficient_quota" ||
+		body.Error.Code == "insufficient_quota" ||
+		body.Error.Code == "credit_balance_exhausted"
+}
+
 // TranscriptionSegment is returned by Whisper's verbose_json response.
 // The quality fields are useful for catching classic Whisper hallucinations:
 // repeated text, high compression ratios, or low-confidence/no-speech segments.

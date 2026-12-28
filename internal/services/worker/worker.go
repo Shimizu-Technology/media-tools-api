@@ -1838,26 +1838,45 @@ sendLoop:
 	close(indexes)
 	wg.Wait()
 
-	var firstErr error
-	for _, result := range results {
-		if result.Err == nil {
-			continue
-		}
-		if isRetryableError(result.Err) {
-			return nil, result.Err
-		}
-		if firstErr == nil || errors.Is(firstErr, context.Canceled) {
-			firstErr = result.Err
-		}
-	}
-	if firstErr != nil {
-		return nil, firstErr
+	if err := chunkFailure(results); err != nil {
+		return nil, err
 	}
 
 	if err := chunkCtx.Err(); err != nil && ctx.Err() == nil {
 		return nil, fmt.Errorf("chunk transcription canceled: %w", err)
 	}
 	return results, ctx.Err()
+}
+
+// chunkFailure picks the error that decides what happens to the whole job.
+func chunkFailure(results []chunkTranscription) error {
+	// No other chunk's temporary failure may restart a job that has no credits.
+	for _, result := range results {
+		if isOutOfCredits(result.Err) {
+			return result.Err
+		}
+	}
+	var firstErr error
+	for _, result := range results {
+		if result.Err == nil {
+			continue
+		}
+		// One failed chunk cancels the others. A canceled request looks like a network
+		// error worth retrying, so it must not stand in for the failure that caused it.
+		if errors.Is(result.Err, context.Canceled) {
+			if firstErr == nil {
+				firstErr = result.Err
+			}
+			continue
+		}
+		if isRetryableError(result.Err) {
+			return result.Err
+		}
+		if firstErr == nil || errors.Is(firstErr, context.Canceled) {
+			firstErr = result.Err
+		}
+	}
+	return firstErr
 }
 
 // whisperUploadFilename ensures the multipart filename extension matches the
@@ -1887,6 +1906,9 @@ func isRetryableError(err error) bool {
 	// Check for structured WhisperAPIError first (preferred — no string parsing)
 	var whisperErr *audio.WhisperAPIError
 	if errors.As(err, &whisperErr) {
+		if whisperErr.OutOfCredits() {
+			return false // Starting the whole job over cannot add credits
+		}
 		if whisperErr.StatusCode == 429 {
 			return true // Rate limited
 		}
@@ -1966,8 +1988,10 @@ func (p *Pool) transcribeFileWithRetry(ctx context.Context, path, originalName s
 		lastErr = err
 		log.Printf("⚠️  Whisper attempt %d/%d failed for %s: %v", attempt+1, maxAttempts, "[recording]", err)
 
-		// Don't retry non-transient errors (4xx, bad format, etc)
-		if !isRetryableError(err) {
+		// Don't retry non-transient errors (4xx, bad format, etc). For some minutes after
+		// credits are added, OpenAI still refuses an occasional request for having none,
+		// and the next attempt works, so that one refusal must not end the job.
+		if !isRetryableError(err) && !isOutOfCredits(err) {
 			log.Printf("❌ Non-retryable error, failing immediately: %v", err)
 			return nil, err
 		}
@@ -2590,7 +2614,18 @@ func newPublicAudioError(message string) error { return &publicAudioError{messag
 
 const genericAudioFailureMessage = "We couldn't finish this transcription. Your recording is saved, so you can try again."
 
+// Trying again cannot work until someone adds credits, so this must not suggest it will.
+const outOfCreditsMessage = "Media Tools has run out of transcription credits. Your recording is saved. Once credits are added, retry to finish it."
+
+func isOutOfCredits(err error) bool {
+	var whisperErr *audio.WhisperAPIError
+	return errors.As(err, &whisperErr) && whisperErr.OutOfCredits()
+}
+
 func publicAudioFailureMessage(err error) string {
+	if isOutOfCredits(err) {
+		return outOfCreditsMessage
+	}
 	var public *publicAudioError
 	if errors.As(err, &public) {
 		return public.message
