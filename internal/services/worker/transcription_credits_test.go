@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -108,6 +109,33 @@ func TestAStrayRefusalAfterAddingCreditsDoesNotEndTheJob(t *testing.T) {
 			t.Fatalf("result=%v err=%v", result, err)
 		}
 	})
+}
+
+func TestTheDecidingChunkFailureDoesNotDependOnOrder(t *testing.T) {
+	noCredits := fmt.Errorf("chunk: %w", &audio.WhisperAPIError{StatusCode: 429, Body: noCreditsBody})
+	temporary := fmt.Errorf("chunk: %w", &audio.WhisperAPIError{StatusCode: 503})
+	rejected := fmt.Errorf("chunk: %w", &audio.WhisperAPIError{StatusCode: 400})
+	canceled := fmt.Errorf("chunk: %w", context.Canceled)
+	for name, tc := range map[string]struct{ deciding, other error }{
+		"no credits over temporary": {noCredits, temporary},
+		"no credits over rejected":  {noCredits, rejected},
+		"no credits over canceled":  {noCredits, canceled},
+		"temporary over rejected":   {temporary, rejected},
+		"temporary over canceled":   {temporary, canceled},
+		"rejected over canceled":    {rejected, canceled},
+	} {
+		for _, results := range [][]chunkTranscription{
+			{{Err: tc.deciding}, {}, {Err: tc.other}},
+			{{Err: tc.other}, {}, {Err: tc.deciding}},
+		} {
+			if got := chunkFailure(results); got != tc.deciding {
+				t.Errorf("%s: got %v", name, got)
+			}
+		}
+	}
+	if err := chunkFailure([]chunkTranscription{{}, {}}); err != nil {
+		t.Errorf("no failure: got %v", err)
+	}
 }
 
 func TestOrdinaryRateLimitIsStillRetried(t *testing.T) {

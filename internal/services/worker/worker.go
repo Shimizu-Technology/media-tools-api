@@ -1838,13 +1838,28 @@ sendLoop:
 	close(indexes)
 	wg.Wait()
 
+	if err := chunkFailure(results); err != nil {
+		return nil, err
+	}
+
+	if err := chunkCtx.Err(); err != nil && ctx.Err() == nil {
+		return nil, fmt.Errorf("chunk transcription canceled: %w", err)
+	}
+	return results, ctx.Err()
+}
+
+// chunkFailure picks the error that decides what happens to the whole job.
+func chunkFailure(results []chunkTranscription) error {
+	// No other chunk's temporary failure may restart a job that has no credits.
+	for _, result := range results {
+		if isOutOfCredits(result.Err) {
+			return result.Err
+		}
+	}
 	var firstErr error
 	for _, result := range results {
 		if result.Err == nil {
 			continue
-		}
-		if isOutOfCredits(result.Err) {
-			return nil, result.Err
 		}
 		// One failed chunk cancels the others. A canceled request looks like a network
 		// error worth retrying, so it must not stand in for the failure that caused it.
@@ -1855,20 +1870,13 @@ sendLoop:
 			continue
 		}
 		if isRetryableError(result.Err) {
-			return nil, result.Err
+			return result.Err
 		}
 		if firstErr == nil || errors.Is(firstErr, context.Canceled) {
 			firstErr = result.Err
 		}
 	}
-	if firstErr != nil {
-		return nil, firstErr
-	}
-
-	if err := chunkCtx.Err(); err != nil && ctx.Err() == nil {
-		return nil, fmt.Errorf("chunk transcription canceled: %w", err)
-	}
-	return results, ctx.Err()
+	return firstErr
 }
 
 // whisperUploadFilename ensures the multipart filename extension matches the
