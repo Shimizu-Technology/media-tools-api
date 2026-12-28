@@ -67,6 +67,7 @@ a Clerk development instance, and App Review rejected build 9.
 | M | Shared Voice Memos with stale trailing bytes import instead of failing as an invalid container | L | #125; build 17 supersedes 16 for Leon's device test |
 | N | Library paging, recordings held through a phone call, press-and-hold rename and move | M | #131, #132, #133; build 18 supersedes 17 for Leon's device test, including a real call during a recording |
 | O | Resume after an interruption keeps the audio from before it, recorded in parts and joined on stop | N | #136; build 19 supersedes 18, whose Resume after a call erased the earlier audio. Leon's device test must include a real call: record, answer, hang up, Resume, stop, and play it back |
+| P | Discard a recording while it is still running | O | #138; build 20 supersedes 19. Leon's device test: start a recording, tap the trash button, keep it once, then discard it and confirm nothing was saved |
 
 ### A. iOS capture and results flow
 
