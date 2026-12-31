@@ -172,20 +172,30 @@ qualifying cost score or a ranking.
 
 ### Reproducing the Offline Pack and Verification Locally
 
+Create the pack and inventory once. Keep the original inventory private.
+For later replays set `OUT` to the saved directory and run only the second
+block. Never rebuild the inventory from the files being checked.
+
 ```bash
-# The generator creates a new owner-only directory outside any Git checkout.
-OUT="$(mktemp -d)/speech156-pack"
-python3 tools/generate-speech156-fixtures.py --out "$OUT"
-(cd "$OUT" && shasum -a 256 outputs/*/*/*.json > attempts.sha256)
+OUT="$(mktemp -d)/speech156-pack" &&
+  python3 tools/generate-speech156-fixtures.py --out "$OUT" &&
+  (export LC_ALL=C && cd "$OUT" && shasum -a 256 outputs/*/*/*.json > attempts.sha256)
+```
 
-# Before later replays, compare against the saved inventory.
-(cd "$OUT" && shasum -a 256 -c attempts.sha256)
+Run this block as a unit in Bash. Missing, changed or added attempt files
+stop the replay before scoring.
 
-PIN="$(cat "$OUT/manifest.sha256")"
-go run ./cmd/mtbench verify --manifest "$OUT/manifest.json" --pin "$PIN"
-go run ./cmd/mtbench run    --manifest "$OUT/manifest.json" --pin "$PIN"
-go run ./cmd/mtbench run    --manifest "$OUT/manifest.json" --pin "$PIN" --split all --unseal-heldout --json "$OUT/report.json"
-go run ./cmd/mtbench show   --manifest "$OUT/manifest.json" --pin "$PIN" --candidate control-exact --sample C1
+```bash
+(
+  set -euo pipefail
+  export LC_ALL=C
+  (cd "${OUT:?Set OUT to the saved pack}" && shasum -a 256 outputs/*/*/*.json | diff -u attempts.sha256 -)
+  PIN="$(cat "$OUT/manifest.sha256")"
+  go run ./cmd/mtbench verify --manifest "$OUT/manifest.json" --pin "$PIN"
+  go run ./cmd/mtbench run    --manifest "$OUT/manifest.json" --pin "$PIN"
+  go run ./cmd/mtbench run    --manifest "$OUT/manifest.json" --pin "$PIN" --split all --unseal-heldout --json "$OUT/report.json"
+  go run ./cmd/mtbench show   --manifest "$OUT/manifest.json" --pin "$PIN" --candidate control-exact --sample C1
+)
 ```
 
 ---
@@ -225,6 +235,8 @@ and verify the pin before scoring.
    representative samples (including a sealed blind held-out split) before any
    production route recommendation.
 5. **Disclosure, consent, and cutoff safety:** Review existing privacy copy
-   before switching even within OpenAI; keep third-party providers isolated
-   until separate disclosure/consent approval ships; keep the February 26, 2027
-   speech cutoff active regardless of whether a replacement qualifies.
+   before switching even within OpenAI. Keep third-party providers isolated
+   until separate disclosure and consent approval ships. The [application
+   cutoff](MODEL_RETIREMENT_ROLLOUT.md) starts **February 25, 2027 at
+   00:00 UTC**, one day before the **February 26, 2027** provider shutdown.
+   Keep the cutoff active even if no replacement qualifies.

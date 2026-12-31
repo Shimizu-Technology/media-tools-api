@@ -467,7 +467,12 @@ def write_json(path: Path, data: Any) -> bytes:
 
 
 def run_cmd(cmd: list[str]) -> str:
-    proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    try:
+        proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    except subprocess.CalledProcessError as exc:
+        # The argument list can include the entire spoken passage.
+        detail = (exc.stderr or "").strip() or "no diagnostic on stderr"
+        raise RuntimeError(f"{cmd[0]} exited with status {exc.returncode}: {detail}") from exc
     return proc.stdout.strip()
 
 

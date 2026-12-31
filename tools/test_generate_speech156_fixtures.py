@@ -9,8 +9,10 @@ timing and overlap constraints, and deterministic noise seeding.
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -102,6 +104,16 @@ class TestSpeech156GeneratorSafety(unittest.TestCase):
                 self.fail("generator script must not reference rmtree")
         self.assertNotIn("--allow-in-repo", src)
         self.assertNotIn("--mark-checked-as", src)
+
+    def test_failed_tool_reports_stderr_without_echoing_speech(self) -> None:
+        command = ["say", "-v", "Samantha", "private text"]
+        failure = subprocess.CalledProcessError(7, command, stderr="voice unavailable\n")
+        err = io.StringIO()
+        with patch.object(GEN, "generate_pack", side_effect=lambda _: GEN.run_cmd(command)), \
+                patch.object(GEN.subprocess, "run", side_effect=failure), contextlib.redirect_stderr(err):
+            self.assertEqual(GEN.main(["--out", "unused"]), 1)
+        self.assertIn("say exited with status 7: voice unavailable", err.getvalue())
+        self.assertNotIn("private text", err.getvalue())
 
     def test_cli_rejects_removed_flags(self) -> None:
         for flag in ("--allow-in-repo", "--mark-checked-as=tester"):
