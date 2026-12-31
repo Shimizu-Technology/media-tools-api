@@ -12,6 +12,10 @@ import (
 	"testing"
 )
 
+// Literal wire fixture from a compatibility client, independent of the API implementation.
+const partialDisplaySentinelStart = "\u2060\u200C"
+const partialDisplayTaggedLabel = partialDisplaySentinelStart + "[Partial transcript]\u200C\u2060"
+
 type orderedStreamWriter struct {
 	mu     *sync.Mutex
 	label  string
@@ -233,11 +237,11 @@ func TestTranscribeFailedRetryWithRetainedResultEmptyStdoutAndItemsGetAccess(t *
 		if stdout.Len() != 0 {
 			t.Fatalf("args %v: failed retry must leave stdout empty, got %q", args, stdout.String())
 		}
+		if n := strings.Count(stderr.String()+err.Error(), "mta items get audio:"+audioID); n != 1 {
+			t.Fatalf("printed %d recovery instructions, want exactly one", n)
+		}
 		if !strings.Contains(stderr.String(), "mta items get audio:"+audioID) {
 			t.Fatalf("args %v: stderr must explain items get retrieval, got %q", args, stderr.String())
-		}
-		if !strings.Contains(err.Error(), "mta items get audio:"+audioID) {
-			t.Fatalf("args %v: error should mention items get, got %v", args, err)
 		}
 	}
 
@@ -295,8 +299,8 @@ func TestTranscribeTimedOutRetryWithRetainedResultEmptyStdoutAndAccessDuringRetr
 
 	// 2. Timed-out resume exits nonzero with empty stdout and explains items get retrieval on stderr.
 	for _, args := range [][]string{
-		{"--resume", "audio:" + audioID, "--timeout", "25ms", "--interval", "5ms"},
-		{"--resume", "audio:" + audioID, "--timeout", "25ms", "--interval", "5ms", "--output", "json"},
+		{"--resume", "audio:" + audioID, "--timeout", "250ms", "--interval", "1s"},
+		{"--resume", "audio:" + audioID, "--timeout", "250ms", "--interval", "1s", "--output", "json"},
 	} {
 		var stdout, stderr bytes.Buffer
 		err := runTranscribe(args, &stdout, &stderr)
@@ -306,10 +310,13 @@ func TestTranscribeTimedOutRetryWithRetainedResultEmptyStdoutAndAccessDuringRetr
 		if stdout.Len() != 0 {
 			t.Fatalf("args %v: timed-out retry must leave stdout empty, got %q", args, stdout.String())
 		}
+		if n := strings.Count(stderr.String()+err.Error(), "mta items get audio:"+audioID); n != 1 {
+			t.Fatalf("printed %d recovery instructions, want exactly one", n)
+		}
 		if !strings.Contains(stderr.String(), "mta items get audio:"+audioID) {
 			t.Fatalf("args %v: stderr must explain items get retrieval, got %q", args, stderr.String())
 		}
-		if !strings.Contains(err.Error(), "mta transcribe --resume audio:"+audioID) || !strings.Contains(err.Error(), "mta items get audio:"+audioID) {
+		if !strings.Contains(err.Error(), "mta transcribe --resume audio:"+audioID) {
 			t.Fatalf("args %v: timeout error = %v", args, err)
 		}
 	}
@@ -321,11 +328,11 @@ func TestTranscribeTimedOutWithoutRetainedResultDoesNotClaimRetained(t *testing.
 		io.WriteString(w, `{"id":"`+audioID+`","status":"processing","original_name":"Fresh.m4a"}`)
 	}))
 	var stdout, stderr bytes.Buffer
-	err := runTranscribe([]string{"--resume", "audio:" + audioID, "--timeout", "20ms", "--interval", "5ms"}, &stdout, &stderr)
+	err := runTranscribe([]string{"--resume", "audio:" + audioID, "--timeout", "250ms", "--interval", "1s"}, &stdout, &stderr)
 	if err == nil || stdout.Len() != 0 {
 		t.Fatalf("err=%v stdout=%q", err, stdout.String())
 	}
-	if strings.Contains(stderr.String(), "still retained") || strings.Contains(err.Error(), "still retained") {
+	if strings.Contains(stderr.String()+err.Error(), "mta items get") {
 		t.Fatalf("fresh processing job must not claim retained result: stderr=%q err=%v", stderr.String(), err)
 	}
 }
@@ -685,5 +692,42 @@ func TestSyncLegacyQualityWarningWithoutRangesAndMultilineWarning(t *testing.T) 
 		if !strings.Contains(text, want) {
 			t.Fatalf("legacy sync note missing %q:\n%s", want, text)
 		}
+	}
+}
+
+func TestSyncLeavesNoteIntactIfRetryStartsAfterListing(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "Original.md")
+	before := "---\nmedia_tools_id: \"audio:" + audioID + "\"\n---\n\nOriginal transcript and gap warning.\n"
+	if err := os.WriteFile(path, []byte(before), 0600); err != nil {
+		t.Fatal(err)
+	}
+	withTestAPI(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/library/items":
+			io.WriteString(w, `{"data":[{"id":"`+audioID+`","item_type":"audio","status":"completed","title":"Original"}]}`)
+		case "/api/v1/audio/transcriptions/" + audioID:
+			io.WriteString(w, `{"id":"`+audioID+`","status":"processing","original_name":"Original"}`)
+		default:
+			io.WriteString(w, `{}`)
+		}
+	}))
+	out, _, err := runCLI(t, runSync, "--all", "--dir", dir)
+	if data, readErr := os.ReadFile(path); readErr != nil || string(data) != before {
+		t.Fatalf("sync overwrote previous note during retry: %q, %v", data, readErr)
+	}
+	if err == nil || !strings.Contains(out, "failed") {
+		t.Fatalf("sync omitted retry conflict %q, %v", out, err)
+	}
+}
+
+func TestResumePartialStatusAloneWarns(t *testing.T) {
+	withTestAPI(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"id":"`+audioID+`","status":"completed","transcript_text":"Some words.","coverage":{"status":"partial"}}`)
+	}))
+	var stdout, stderr bytes.Buffer
+	err := runTranscribe([]string{"--resume", "audio:" + audioID}, &stdout, &stderr)
+	if err != nil || stdout.String() != "Some words.\n" || !strings.Contains(stderr.String(), "Warning: partial transcript") {
+		t.Fatalf("missing partial warning: stdout=%q stderr=%q err=%v", stdout.String(), stderr.String(), err)
 	}
 }

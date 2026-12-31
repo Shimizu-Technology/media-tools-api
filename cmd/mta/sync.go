@@ -298,6 +298,11 @@ func runSync(args []string, stdout, stderr io.Writer) error {
 		}
 		entry := syncEntry{Ref: summary.Ref}
 		detail, err := fetchItem(ref)
+		// The completed-only listing is a snapshot. A retry can start before
+		// the detail request, so never replace a saved note with that attempt.
+		if err == nil && ref.kind.name == "audio" && detail.Status != "completed" {
+			err = fmt.Errorf("recording is no longer complete (%s), try syncing again later", detail.Status)
+		}
 		if err != nil {
 			entry.Action, entry.Error = "failed", err.Error()
 			result.Failed++

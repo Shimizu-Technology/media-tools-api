@@ -141,6 +141,7 @@ func runTranscribe(args []string, stdout, stderr io.Writer) error {
 	}
 	if result.Coverage != nil && result.Coverage.IsPartial {
 		writePartialCoverageWarning(stderr, result.reference(), result.Coverage)
+		fmt.Fprintf(stderr, "Inspect details with: mta items get %s\n", result.reference())
 	}
 	return printTranscription(stdout, result, *output, false)
 }
@@ -290,7 +291,7 @@ func decodeTranscription(kind string, data []byte) (transcriptionResult, error) 
 		ErrorMessage:       wire.ErrorMessage,
 		retainedTranscript: strings.TrimSpace(wire.TranscriptText) != "" || strings.TrimSpace(wire.FormattedTranscript) != "",
 	}
-	if kind == "audio" || wire.Coverage != nil || result.QualityWarning != "" || len(parseOmittedAudioRanges(wire.OmittedRanges)) > 0 {
+	if kind == "audio" || wire.Coverage != nil || result.QualityWarning != "" || len(wire.OmittedRanges) > 0 {
 		cov := normalizeCoverage(wire.ID, wire.Status, wire.QualityWarning, wire.OmittedRanges, wire.Coverage)
 		result.Coverage = cov
 		if len(cov.MissingRanges) > 0 {
@@ -317,15 +318,21 @@ func fetchTranscription(ctx context.Context, ref transcriptionResult) (transcrip
 	return decodeTranscription(ref.Kind, data)
 }
 
+func reportRetainedTranscript(stderr io.Writer, result transcriptionResult) {
+	if !result.retainedTranscript {
+		return
+	}
+	writePartialCoverageWarning(stderr, result.reference(), result.Coverage)
+	fmt.Fprintf(stderr, "Retrieve the previous transcript with: mta items get %s\n", result.reference())
+}
+
 func waitForTranscription(ctx context.Context, ref transcriptionResult, interval time.Duration, stderr io.Writer) (transcriptionResult, error) {
 	lastStatus := ""
-	var lastResult transcriptionResult
-	hasLastResult := false
+	lastResult := ref
 	for {
 		result, err := fetchTranscription(ctx, ref)
 		if err == nil {
 			lastResult = result
-			hasLastResult = true
 			if result.Status != lastStatus {
 				fmt.Fprintf(stderr, "%s: %s\n", ref.reference(), result.Status)
 				lastStatus = result.Status
@@ -337,15 +344,9 @@ func waitForTranscription(ctx context.Context, ref transcriptionResult, interval
 				}
 				return result, nil
 			case "failed", "cancelled":
-				if result.retainedTranscript {
-					if result.Coverage != nil && result.Coverage.IsPartial {
-						writePartialCoverageWarning(stderr, ref.reference(), result.Coverage)
-					}
-					fmt.Fprintf(stderr, "A prior transcript for %s is still retained. Retrieve it with: mta items get %s\n", ref.reference(), ref.reference())
-					if result.ErrorMessage != "" {
-						return result, fmt.Errorf("%s %s: %s (a prior transcript is still retained; retrieve it with: mta items get %s)", ref.reference(), result.Status, result.ErrorMessage, ref.reference())
-					}
-					return result, fmt.Errorf("%s %s (a prior transcript is still retained; retrieve it with: mta items get %s)", ref.reference(), result.Status, ref.reference())
+				reportRetainedTranscript(stderr, result)
+				if result.ErrorMessage == "" {
+					return result, fmt.Errorf("%s %s", ref.reference(), result.Status)
 				}
 				return result, fmt.Errorf("%s %s: %s", ref.reference(), result.Status, result.ErrorMessage)
 			case "pending", "processing":
@@ -369,13 +370,7 @@ func waitForTranscription(ctx context.Context, ref transcriptionResult, interval
 		case <-ctx.Done():
 			timer.Stop()
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				if hasLastResult && lastResult.retainedTranscript {
-					if lastResult.Coverage != nil && lastResult.Coverage.IsPartial {
-						writePartialCoverageWarning(stderr, ref.reference(), lastResult.Coverage)
-					}
-					fmt.Fprintf(stderr, "A prior transcript for %s is still retained while processing continues. Retrieve it with: mta items get %s\n", ref.reference(), ref.reference())
-					return ref, fmt.Errorf("timed out waiting for %s; resume with mta transcribe --resume %s (a prior transcript is still retained; retrieve it with: mta items get %s)", ref.reference(), ref.reference(), ref.reference())
-				}
+				reportRetainedTranscript(stderr, lastResult)
 				return ref, fmt.Errorf("timed out waiting for %s; resume with mta transcribe --resume %s", ref.reference(), ref.reference())
 			}
 			return ref, ctx.Err()
