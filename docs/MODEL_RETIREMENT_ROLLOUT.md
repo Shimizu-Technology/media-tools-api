@@ -21,6 +21,49 @@ The API uses UTC and stops affected routes one day before the published shutdown
 
 Manual summaries reserve a usage slot atomically with the queue record. The guarded worker marks the slot spent before the first permitted attempt. Terminal failures before dispatch release the original month’s slot. An older worker cannot distinguish those two cases. Keep new API writes behind the rollout check in step 2. Usage recorded by earlier releases lacks a per-job link for manual summaries. Keep historical ledger entries intact and avoid a second charge when the legacy payload resumes.
 
+## Switching to local paragraph layout
+
+The new server consumes the same job type as the previous remote formatter.
+A rolling deployment with both consumers active can still transmit transcript
+text and charge usage. The release owner must enforce this order.
+
+1. Record the release commit and an inventory of all API instances, workers
+   and restart targets. Before merging, prevent automatic publication of new
+   client disclosures until the backend check below passes. If web publication
+   cannot be held, release the backend in a separate change first. Do not
+   release the native updates ahead of the API.
+2. Pause admission and drain processing using the approved maintenance
+   procedure. Verify zero active uploads and jobs. Stop every consumer that
+   can dispatch remote formatting, including recovery workers. Confirm in the
+   hosting control plane that old deployments are inactive and cannot restart.
+   An empty queue or a successful health check alone does not establish this.
+3. Deploy the local-only build. Verify the running revision for each instance,
+   then check `/api/v1/ready` directly and through the web proxy. Verify
+   the formatting results against the rehearsal below. A successful new
+   layout must have `formatting_model=local-deterministic` and
+   `formatting_version=local-paragraphs-v1`. Historical rows keep their
+   original metadata. Do not reprocess existing user recordings as a test.
+4. Reopen admission only on verified consumers. Release the new disclosures
+   and retry controls. Check a synthetic skipped item, pending state, raw
+   transcript and explicit retry. Record the deployed revisions and results.
+5. Set the local-only revision as the new rollback floor. If that build
+   cannot serve traffic, keep admission and processing paused until a fixed
+   local-only release is ready. Never restore the remote formatter or clear
+   historical charges.
+
+### Local layout rehearsal
+
+Use an isolated PostgreSQL test database at schema 062, synthetic speech and
+intercepted provider I/O. Seed an old priority-zero pending layout and a
+cap-skipped item before starting the new worker. Keep the old consumer stopped.
+Check that foreground work runs first, the pending layout completes locally
+and the skipped item stays unchanged until explicit retry. Verify automatic,
+manual, legacy and retried jobs preserve tokens at the monthly cap with zero
+outgoing requests and unchanged usage. A metered summary must still be capped.
+Verify failed layout leaves the original readable and that immediate retry
+cannot lose its durable job. Repeat with prepared statements. Record the
+test result separately from the production inventory and readiness checks.
+
 ## Rehearsal
 
 Use synthetic inputs, a fake clock and intercepted provider I/O. Exercise requests admitted immediately before each guard starts and dispatch them immediately after it starts. Include persisted and reclaimed jobs, explicit choices, default selections, a direct fallback, a captioned video and a captionless video, and formatting already in progress. Record both attempted model IDs and usage before and after. A permitted call made before the cutoff remains metered.

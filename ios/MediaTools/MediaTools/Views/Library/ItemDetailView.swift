@@ -990,7 +990,7 @@ struct ItemDetailView: View {
         switch transcriptViewMode {
         case .readable:
             audio?.hasDistinctReadableTranscript == true
-                ? "Paragraph layout run on our server with every spoken word preserved."
+                ? "Saved paragraph view. Choose Original to see the unformatted transcript."
                 : "Every spoken word from this recording."
         case .timestamps:
             "Tap a line to play that moment."
