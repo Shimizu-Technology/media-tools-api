@@ -848,6 +848,10 @@ func (p *Pool) runClaimedJob(workerNumber int, claimed *models.BackgroundJob) {
 	err := p.dispatchJob(job)
 	close(heartbeatDone)
 	<-heartbeatStopped
+	if errors.Is(err, database.ErrSummaryLeaseLost) {
+		leaseRecovery.stopSignaling()
+		return
+	}
 
 	if p.ctx.Err() != nil {
 		releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -994,7 +998,10 @@ func (p *Pool) processTranscript(job Job) error {
 	}
 
 	durationReserved := false
-	ctx = transcript.WithDurationGuard(ctx, func(seconds float64) error {
+	ctx = transcript.WithDurationGuard(ctx, func(ctx context.Context, seconds float64, preview bool) error {
+		if preview {
+			return p.db.CheckTranscriptionDuration(ctx, t.UserID, t.APIKeyID, t.ID, seconds, p.usageDefaults)
+		}
 		durationReserved = true
 		return p.db.ReserveTranscriptionDuration(ctx, t.UserID, t.APIKeyID, t.ID, seconds, p.usageDefaults)
 	})
@@ -1136,7 +1143,7 @@ func (p *Pool) processSummary(job Job) error {
 		opts,
 	)
 	if err != nil {
-		if isRetryableError(err) {
+		if errors.Is(err, database.ErrSummaryLeaseLost) || isRetryableError(err) {
 			return err
 		}
 		s.Status = models.StatusFailed
@@ -1262,7 +1269,7 @@ func (p *Pool) processAudioSummary(job Job) error {
 		if payload.Automatic && database.IsUsageCap(err) {
 			return p.skipCappedEnrichment(at.ID, "summary", err)
 		}
-		if isRetryableError(err) {
+		if errors.Is(err, database.ErrSummaryLeaseLost) || isRetryableError(err) {
 			return err
 		}
 		at.SummaryStatus = "failed"
@@ -1438,7 +1445,7 @@ func (p *Pool) processAudioTranscription(job Job) error {
 		log.Printf("⏱️  Audio job %s source duration: %.1fs", at.ID, sourceDuration)
 	}
 
-	dispatchCtx := modelpolicy.WithReservation(ctx, func() error {
+	dispatchCtx := modelpolicy.WithReservation(ctx, func(ctx context.Context) error {
 		err := p.db.ReserveTranscriptionDuration(ctx, at.UserID, at.APIKeyID, at.ID, sourceDuration, p.usageDefaults)
 		if database.IsUsageCap(err) {
 			if sourceDuration <= 0 {

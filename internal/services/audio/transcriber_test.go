@@ -97,8 +97,12 @@ func TestModelRetirementRechecksSpeechAfterEarlierAdmission(t *testing.T) {
 	if err := transcriber.CheckAvailability(); err != nil {
 		t.Fatal(err)
 	}
+	waiting := modelpolicy.WithReservation(context.Background(), func(context.Context) error { now = cutoff; return nil })
+	if _, err := transcriber.Transcribe(waiting, strings.NewReader("synthetic audio"), "fixture.wav"); !modelpolicy.Refused(err) {
+		t.Fatalf("quota wait error = %v", err)
+	}
 	now = cutoff
-	ctx := modelpolicy.WithReservation(context.Background(), func() error {
+	ctx := modelpolicy.WithReservation(context.Background(), func(context.Context) error {
 		t.Fatal("retired speech charged")
 		return nil
 	})

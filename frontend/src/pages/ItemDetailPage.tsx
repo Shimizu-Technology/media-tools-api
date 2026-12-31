@@ -164,6 +164,8 @@ export function ItemDetailPage() {
   const audio = type === 'audio' ? (item as AudioTranscription | null) : null;
   const complete = status === 'completed';
   const canRead = complete || Boolean(audio?.transcript_text);
+  // A successful retry replaces the segments and removes the old chat.
+  const contentKey = `${type}:${itemId}:${complete}`;
 
   useEffect(() => {
     if (complete && type === 'transcript') void loadVideoSummary();
@@ -172,11 +174,11 @@ export function ItemDetailPage() {
   useEffect(() => {
     if (!itemId || !validType || !canRead) return;
     let current = true;
-    const key = `${type}:${itemId}`;
+    const key = contentKey;
     getMediaSegments(type, itemId).then((result) => { if (current) setSegmentState({ key, list: result }); }).catch(() => { if (current) setSegmentState({ key, list: [] }); });
     return () => { current = false; };
-  }, [canRead, itemId, type, validType]);
-  const segmentsLoaded = segmentState?.key === `${type}:${itemId}`;
+  }, [canRead, contentKey, itemId, type, validType]);
+  const segmentsLoaded = segmentState?.key === contentKey;
   const segments = useMemo(() => (segmentsLoaded && segmentState ? segmentState.list : []), [segmentState, segmentsLoaded]);
   const timedSegments = useMemo(() => segments.filter((segment) => typeof segment.start_ms === 'number'), [segments]);
   // Fires a few times a second; state only changes when the line does.
@@ -522,7 +524,7 @@ export function ItemDetailPage() {
           <aside className="hidden xl:block" aria-labelledby="ask-heading">
             <div className="sticky top-8 flex h-[calc(100dvh-4rem)] flex-col rounded-lg bg-surface p-4">
               <h2 id="ask-heading" className="mb-3 text-heading">{complete ? 'Ask' : 'Conversation'}</h2>
-              <ChatPanel itemId={item.id} itemType={type} placeholder={askPlaceholder} onCitationClick={openCitation} fill readOnly={!complete} />
+              <ChatPanel key={contentKey} itemId={item.id} itemType={type} placeholder={askPlaceholder} onCitationClick={openCitation} fill readOnly={!complete} />
             </div>
           </aside>
           {/* Otherwise one button at the thumb opens it. */}
@@ -532,7 +534,7 @@ export function ItemDetailPage() {
             </button>
           </div>
           <Dialog open={dialog === 'ask'} onClose={() => setDialog(null)} title={complete ? 'Ask' : 'Conversation'} size="lg">
-            <div className="flex h-[min(70dvh,640px)] flex-col"><ChatPanel itemId={item.id} itemType={type} placeholder={askPlaceholder} onCitationClick={(citation) => { setDialog(null); openCitation(citation); }} autoFocus fill readOnly={!complete} /></div>
+            <div className="flex h-[min(70dvh,640px)] flex-col"><ChatPanel key={contentKey} itemId={item.id} itemType={type} placeholder={askPlaceholder} onCitationClick={(citation) => { setDialog(null); openCitation(citation); }} autoFocus fill readOnly={!complete} /></div>
           </Dialog>
         </>
       )}
@@ -692,7 +694,7 @@ function describe(type: ItemDetailType, item: DetailItem | null) {
   }
   if (type === 'audio') {
     const value = item as AudioTranscription;
-    const readable = value.formatted_transcript_text?.trim() ? value.formatted_transcript_text : value.transcript_text;
+    const readable = value.formatting_status === 'completed' && value.formatted_transcript_text?.trim() ? value.formatted_transcript_text : value.transcript_text;
     return {
       ...empty,
       title: displayTitle(value.original_name || '') || 'Untitled recording',

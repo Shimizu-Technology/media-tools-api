@@ -309,6 +309,7 @@ func (h *Handler) CreateSummary(c *gin.Context) {
 		return
 	}
 
+	middleware.SetActivityItem(c, "transcript", req.TranscriptID)
 	h.Worker.Wake()
 
 	c.JSON(http.StatusAccepted, gin.H{

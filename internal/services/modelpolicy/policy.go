@@ -112,20 +112,70 @@ func (p Policy) Check(operation Operation, model string) error {
 // The private empty type keeps this request-scoped key distinct from other packages.
 type reserveKey struct{}
 
-// WithReservation defers metering until the first permitted provider attempt.
-// Concurrent chunks share a reservation within each logical operation.
-func WithReservation(ctx context.Context, reserve func() error) context.Context {
-	// OnceValue shares both success and failure across all parallel chunks.
-	return context.WithValue(ctx, reserveKey{}, sync.OnceValue(reserve))
+type dispatchCheckKey struct{}
+
+type reservation struct {
+	once    sync.Once
+	reserve func(context.Context) error
+	err     error
+	undo    func(context.Context) error
 }
 
-// ReserveForDispatch charges metered requests only after policy admission.
-func ReserveForDispatch(ctx context.Context) error {
+// WithReservation shares the first attempt's charge across parallel chunks.
+// The callback receives a context with the policy for that specific route.
+func WithReservation(ctx context.Context, reserve func(context.Context) error) context.Context {
+	return context.WithValue(ctx, reserveKey{}, &reservation{reserve: reserve})
+}
+
+// CheckDispatch lets a quota transaction recheck after waiting on row locks.
+// A refusal before commit rolls back the charge along with the reservation.
+func CheckDispatch(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if reserve, ok := ctx.Value(reserveKey{}).(func() error); ok {
-		return reserve()
+	if check, ok := ctx.Value(dispatchCheckKey{}).(func() error); ok {
+		return check()
+	}
+	return nil
+}
+
+// OnRefusal records how to undo a committed reservation if the cutoff passes
+// during COMMIT. Register only inside the reservation callback, which runs once.
+// A later chunk must never undo the first chunk's permitted dispatch.
+func OnRefusal(ctx context.Context, undo func(context.Context) error) {
+	if slot, ok := ctx.Value(reserveKey{}).(*reservation); ok {
+		slot.undo = undo
+	}
+}
+
+// ReserveForDispatch checks each actual route, even a fallback or later chunk.
+// Recheck after waiting for another caller or the database before doing I/O.
+func ReserveForDispatch(ctx context.Context, check func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	if slot, ok := ctx.Value(reserveKey{}).(*reservation); ok {
+		first := false
+		slot.once.Do(func() {
+			first = true
+			slot.err = slot.reserve(context.WithValue(ctx, dispatchCheckKey{}, check))
+			if slot.err != nil {
+				return
+			}
+			slot.err = check()
+			if slot.err != nil && slot.undo != nil {
+				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				slot.err = errors.Join(slot.err, slot.undo(cleanup))
+			}
+		})
+		if first || slot.err != nil {
+			return slot.err
+		}
+		return check()
 	}
 	return nil
 }

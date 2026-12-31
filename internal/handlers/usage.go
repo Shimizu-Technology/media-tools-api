@@ -144,7 +144,7 @@ func (h *Handler) chatDispatch(c *gin.Context) context.Context {
 	if account == "" {
 		return ctx
 	}
-	return modelpolicy.WithReservation(ctx, func() error {
+	return modelpolicy.WithReservation(ctx, func(ctx context.Context) error {
 		_, err := h.DB.ReserveAIRequest(ctx, account)
 		return err
 	})

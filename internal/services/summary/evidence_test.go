@@ -492,6 +492,20 @@ func TestProviderCallTrackerSurvivesMalformedOutput(t *testing.T) {
 func TestModelRetirementRechecksEveryTextRoute(t *testing.T) {
 	cutoff := time.Date(2027, 1, 13, 0, 0, 0, 0, time.UTC)
 
+	t.Run("cutoff while waiting for quota", func(t *testing.T) {
+		now := cutoff.Add(-time.Second)
+		service := New("fixture-key", "openai/gpt-4.1-mini")
+		service.Policy.Now = func() time.Time { return now }
+		service.httpClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			t.Fatal("text sent after a quota wait crossed cutoff")
+			return nil, nil
+		})}
+		ctx := modelpolicy.WithReservation(context.Background(), func(context.Context) error { now = cutoff; return nil })
+		if _, _, err := service.ChatTranscript(ctx, "recording", "Synthetic evidence.", nil, ""); !modelpolicy.Refused(err) {
+			t.Fatalf("error = %v", err)
+		}
+	})
+
 	t.Run("queued explicit choice refused even with usable direct default", func(t *testing.T) {
 		service := New("", "fixture/summary").WithOpenAIFallback("fixture-key", "fixture-summary")
 		service.Policy.Now = func() time.Time { return cutoff }
@@ -512,7 +526,7 @@ func TestModelRetirementRechecksEveryTextRoute(t *testing.T) {
 			t.Fatal("retired direct model dispatched")
 			return nil, nil
 		})}
-		ctx := modelpolicy.WithReservation(context.Background(), func() error {
+		ctx := modelpolicy.WithReservation(context.Background(), func(context.Context) error {
 			t.Fatal("retired direct model charged")
 			return nil
 		})
@@ -534,7 +548,7 @@ func TestModelRetirementRechecksEveryTextRoute(t *testing.T) {
 			now = cutoff
 			return &http.Response{StatusCode: 503, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`))}, nil
 		})}
-		ctx := modelpolicy.WithReservation(context.Background(), func() error { charges++; return nil })
+		ctx := modelpolicy.WithReservation(context.Background(), func(context.Context) error { charges++; return nil })
 		_, _, err := service.ChatTranscript(ctx, "recording", "Synthetic evidence.", nil, "")
 		var primary *ProviderError
 		if !errors.As(err, &primary) || primary.StatusCode != http.StatusServiceUnavailable {

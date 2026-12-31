@@ -59,11 +59,16 @@ func TestModelRetirementTerminalizesResumedSpeechWithoutCharging(t *testing.T) {
 	pool := NewPool(1, 1, db, nil, nil)
 	defer pool.Stop()
 	pool.SetAudioTranscriber(transcriber)
-	claimed, err := db.ClaimBackgroundJob(ctx, pool.instanceID, time.Minute)
-	if err != nil {
+	// Other package tests may have left eligible jobs in this database.
+	// Reclaim only this fixture, without mutating their leases or priority.
+	var claimed models.BackgroundJob
+	if err := db.GetContext(ctx, &claimed, `UPDATE background_jobs SET locked_by=$2,
+		lease_expires_at=NOW()+INTERVAL '1 minute', attempts=attempts+1
+		WHERE resource_id=$1 AND job_type='audio_transcription' AND status='running'
+		AND lease_expires_at < NOW() RETURNING *`, id, pool.instanceID); err != nil {
 		t.Fatal(err)
 	}
-	if claimed == nil || claimed.ResourceID != id || claimed.Attempts != 2 {
+	if claimed.Attempts != 2 {
 		t.Fatal("expected the guarded worker to reclaim the expired audio job")
 	}
 	original := http.DefaultTransport
@@ -72,7 +77,7 @@ func TestModelRetirementTerminalizesResumedSpeechWithoutCharging(t *testing.T) {
 		return nil, context.Canceled
 	})
 	t.Cleanup(func() { http.DefaultTransport = original })
-	pool.runClaimedJob(0, claimed)
+	pool.runClaimedJob(0, &claimed)
 
 	saved, err := db.GetAudioTranscription(ctx, id)
 	if err != nil || saved.Status != "failed" || !strings.Contains(saved.ErrorMessage, "Speech transcription is unavailable") ||
@@ -139,7 +144,7 @@ func TestModelRetirementSummaryAdmissionAcrossRollout(t *testing.T) {
 		return nil, context.Canceled
 	})
 	t.Cleanup(func() { http.DefaultTransport = original })
-	for _, scenario := range []string{"legacy", "guarded", "interrupted"} {
+	for _, scenario := range []string{"legacy", "guarded", "interrupted", "lost lease"} {
 		legacy := scenario == "legacy"
 		if legacy {
 			// The original writer relied on the database trigger's bare payload.
@@ -172,6 +177,15 @@ func TestModelRetirementSummaryAdmissionAcrossRollout(t *testing.T) {
 		if err := db.GetContext(ctx, &claimed, `UPDATE background_jobs SET status='running',locked_by=$2,
 			lease_expires_at=NOW()+INTERVAL '1 minute',attempts=1 WHERE resource_id=$1 AND job_type='audio_summary' AND status='queued' RETURNING *`, id, pool.instanceID); err != nil {
 			t.Fatal(err)
+		}
+		if scenario == "lost lease" {
+			stale := NewPool(1, 1, db, nil, summary.New("synthetic", "fixture/allowed"))
+			defer stale.Stop()
+			stale.runClaimedJob(0, &claimed)
+			current, err := db.GetAudioTranscription(ctx, id)
+			if err != nil || current.SummaryStatus == "failed" {
+				t.Fatalf("stale worker ended the current attempt: %+v, %v", current, err)
+			}
 		}
 		if scenario == "interrupted" {
 			// The previous worker saved the visible refusal, then exited before

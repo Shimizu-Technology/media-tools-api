@@ -193,10 +193,7 @@ func (t *Transcriber) Transcribe(ctx context.Context, audioData io.Reader, filen
 	req.Header.Set("Content-Type", contentType)
 
 	// The admission decision can change while queued work prepares its file.
-	dispatchErr := t.CheckAvailability()
-	if dispatchErr == nil {
-		dispatchErr = modelpolicy.ReserveForDispatch(ctx)
-	}
+	dispatchErr := modelpolicy.ReserveForDispatch(ctx, t.CheckAvailability)
 	if dispatchErr != nil {
 		_ = bodyReader.CloseWithError(dispatchErr)
 		<-writeDone

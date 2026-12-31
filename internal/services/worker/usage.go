@@ -13,7 +13,7 @@ func (p *Pool) withJobUsage(ctx context.Context, job Job, userID, apiKeyID *stri
 	if key == "" {
 		key = job.ID
 	}
-	return modelpolicy.WithReservation(ctx, func() error {
+	return modelpolicy.WithReservation(ctx, func(ctx context.Context) error {
 		err := p.db.ReserveAutomaticAIRequest(ctx, userID, apiKeyID, key+":"+operation, p.usageDefaults)
 		if database.IsUsageCap(err) {
 			return fmt.Errorf("Monthly summary and chat limit reached. Try again next month: %w", database.ErrMonthlyUsageCap)
@@ -41,7 +41,7 @@ func (p *Pool) ConfigureUsage(defaults database.UsageDefaults) { p.usageDefaults
 
 // Confirm the admission reservation once across parallel evidence batches.
 func (p *Pool) withSummarySlot(ctx context.Context, job Job) context.Context {
-	return modelpolicy.WithReservation(ctx, func() error {
+	return modelpolicy.WithReservation(ctx, func(ctx context.Context) error {
 		return p.db.ConsumeSummarySlot(ctx, job.QueueID, p.instanceID)
 	})
 }

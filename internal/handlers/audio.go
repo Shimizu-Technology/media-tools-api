@@ -823,6 +823,9 @@ func (h *Handler) FormatAudioTranscript(c *gin.Context) {
 		return
 	}
 
+	if account := usageAccount(c); account != "" && !h.ensureUsage(c, account) {
+		return
+	}
 	if err := h.DB.QueueAudioTranscriptFormatting(c.Request.Context(), at.ID); err != nil {
 		if database.IsUsageCap(err) {
 			authError(c, 402, "monthly_ai_cap", "Monthly AI limit reached; try again next month")
@@ -1243,7 +1246,7 @@ func buildMarkdownExportWithSource(at *models.AudioTranscription, source string)
 }
 
 func audioTranscriptText(at *models.AudioTranscription, source string) string {
-	if source != "original" && strings.TrimSpace(at.FormattedTranscript) != "" {
+	if source != "original" && at.FormattingStatus == "completed" && strings.TrimSpace(at.FormattedTranscript) != "" {
 		return at.FormattedTranscript
 	}
 	return at.TranscriptText

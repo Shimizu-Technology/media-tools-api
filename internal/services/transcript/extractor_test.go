@@ -514,7 +514,7 @@ func (f *fakeVideoSpeech) TranscribeForYouTube(ctx context.Context, _ io.Reader,
 	if err := f.CheckAvailability(); err != nil {
 		return nil, err
 	}
-	if err := modelpolicy.ReserveForDispatch(ctx); err != nil {
+	if err := modelpolicy.ReserveForDispatch(ctx, f.CheckAvailability); err != nil {
 		return nil, err
 	}
 	f.calls++
@@ -558,7 +558,10 @@ func TestDurationGuardRejectsBeforeWhisperFallback(t *testing.T) {
 	speech := &fakeVideoSpeech{availability: func() error { return nil }}
 	extractor.SetWhisperFallback(speech)
 	calls := 0
-	ctx := WithDurationGuard(context.Background(), func(seconds float64) error {
+	ctx := WithDurationGuard(context.Background(), func(_ context.Context, seconds float64, preview bool) error {
+		if !preview {
+			t.Fatal("download reached dispatch before checking eligibility")
+		}
 		calls++
 		if seconds != 5 {
 			t.Fatalf("duration = %v, want 5", seconds)
@@ -580,7 +583,12 @@ func TestModelRetirementVideoKeepsCaptionsWithoutSpeech(t *testing.T) {
 	speech := &fakeVideoSpeech{availability: func() error { return policy.Check(modelpolicy.Speech, "whisper-1") }}
 	ctx := context.Background()
 	charges := 0
-	ctx = WithDurationGuard(ctx, func(float64) error { charges++; return nil })
+	ctx = WithDurationGuard(ctx, func(_ context.Context, _ float64, preview bool) error {
+		if !preview {
+			charges++
+		}
+		return nil
+	})
 	captionless := fakeVideoExtractor(t, false)
 	captionless.SetWhisperFallback(speech)
 	if _, err := captionless.ExtractFromURL(ctx, "https://example.invalid/video", "test"); err != nil {

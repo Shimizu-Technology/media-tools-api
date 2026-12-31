@@ -33,8 +33,22 @@ export function ChatPanel({ itemId, itemType, placeholder, onCitationClick, auto
   const draftKey = user?.id ? `media-tools:chat-draft:${user.id}:${itemType}:${itemId}` : '';
   const [draft, setDraft] = useState(() => ({ key: draftKey, text: readDraft(draftKey) }));
   const input = draft.key === draftKey ? draft.text : readDraft(draftKey);
+  // The mobile sheet and desktop panel can both be mounted in one tab.
+  // The browser's storage event only fires in other documents.
+  useEffect(() => {
+    if (!draftKey) return;
+    const sync = (event: Event) => {
+      const update = (event as CustomEvent<typeof draft>).detail;
+      if (update.key === draftKey) setDraft(update);
+    };
+    window.addEventListener('media-tools:chat-draft', sync);
+    return () => window.removeEventListener('media-tools:chat-draft', sync);
+  }, [draftKey]);
+
   const setInput = (text: string) => {
-    setDraft({ key: draftKey, text });
+    const update = { key: draftKey, text };
+    setDraft(update);
+    if (draftKey) window.dispatchEvent(new CustomEvent('media-tools:chat-draft', { detail: update }));
     try {
       if (draftKey && text) sessionStorage.setItem(draftKey, text);
       else if (draftKey) sessionStorage.removeItem(draftKey);
@@ -86,7 +100,9 @@ export function ChatPanel({ itemId, itemType, placeholder, onCitationClick, auto
     setError('');
     try {
       const response = await sendChatMessage(itemType, itemId, text);
-      setInput('');
+      // A reopened sheet may already contain the user's next question.
+      if (!draftKey || readDraft(draftKey) === input) setInput('');
+      else setDraft({ key: draftKey, text: readDraft(draftKey) });
       setMessages((previous) => [...previous, ...response.messages]);
     } catch (err) {
       setError(getErrorMessage(err));

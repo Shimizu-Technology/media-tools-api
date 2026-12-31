@@ -148,10 +148,7 @@ func (f *Formatter) formatChunk(ctx context.Context, source string) (string, str
 	req.Header.Set("Authorization", "Bearer "+f.apiKey)
 	req.Header.Set("Content-Type", "application/json")
 
-	if err := f.CheckAvailability(); err != nil {
-		return "", "", err
-	}
-	if err := modelpolicy.ReserveForDispatch(ctx); err != nil {
+	if err := modelpolicy.ReserveForDispatch(ctx, f.CheckAvailability); err != nil {
 		return "", "", err
 	}
 	resp, err := f.httpClient.Do(req)

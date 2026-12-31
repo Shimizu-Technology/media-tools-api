@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
 	"github.com/google/uuid"
 )
 
@@ -259,6 +260,23 @@ func TestSummarySlotAtomicAdmissionAndDispatch(t *testing.T) {
 	if err := db.ConsumeSummarySlot(ctx, job, "stale"); err == nil {
 		t.Fatal("stale worker consumed a reservation")
 	}
+	// If the clock crosses the cutoff during COMMIT, the marker must be
+	// recoverable by the same owner and remain unusable by a stale one.
+	expired := false
+	attempt := modelpolicy.WithReservation(ctx, func(ctx context.Context) error {
+		err := db.ConsumeSummarySlot(ctx, job, "current")
+		expired = true
+		return err
+	})
+	err := modelpolicy.ReserveForDispatch(attempt, func() error {
+		if expired {
+			return &modelpolicy.Unavailable{Operation: modelpolicy.Text}
+		}
+		return nil
+	})
+	if !modelpolicy.Refused(err) {
+		t.Fatalf("expected refusal after commit, got %v", err)
+	}
 	if err := db.ConsumeSummarySlot(ctx, job, "current"); err != nil {
 		t.Fatal(err)
 	}
@@ -268,5 +286,49 @@ func TestSummarySlotAtomicAdmissionAndDispatch(t *testing.T) {
 	usage, err := db.AccountUsage(ctx, owner)
 	if err != nil || usage.AIRequests != 1 {
 		t.Fatalf("dispatched request must stay charged: %+v %v", usage, err)
+	}
+}
+
+func TestModelRetirementQuotaWaitRollsBack(t *testing.T) {
+	db := openPostgresIntegrationDB(t)
+	ctx := context.Background()
+	owner := createPasswordTestUser(t, db)
+	if err := db.EnsureUsagePolicy(ctx, owner, 2, 3, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	id := uuid.NewString()
+	if err := db.CheckTranscriptionDuration(ctx, &owner, nil, id, 90, UsageDefaults{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CheckTranscriptionDuration(ctx, &owner, nil, id, 121, UsageDefaults{}); !IsUsageCap(err) {
+		t.Fatalf("preview should reject excessive duration: %v", err)
+	}
+	for _, reserve := range []func(context.Context) error{
+		func(ctx context.Context) error { _, err := db.ReserveAIRequest(ctx, owner); return err },
+		func(ctx context.Context) error { return db.ReserveAutomaticAIRequest(ctx, &owner, nil, id+":title") },
+		func(ctx context.Context) error { return db.ReserveTranscriptionDuration(ctx, &owner, nil, id, 90) },
+	} {
+		for _, afterCommit := range []bool{false, true} {
+			expired := false
+			attempt := modelpolicy.WithReservation(ctx, func(ctx context.Context) error {
+				expired = !afterCommit
+				err := reserve(ctx)
+				expired = true
+				return err
+			})
+			err := modelpolicy.ReserveForDispatch(attempt, func() error {
+				if expired {
+					return &modelpolicy.Unavailable{Operation: modelpolicy.Text}
+				}
+				return nil
+			})
+			if !modelpolicy.Refused(err) {
+				t.Fatalf("refusal = %v", err)
+			}
+			usage, err := db.AccountUsage(ctx, owner)
+			if err != nil || usage.AIRequests != 0 || usage.TranscriptionSeconds != 0 {
+				t.Fatalf("unexpected charge afterCommit=%v: %+v %v", afterCommit, usage, err)
+			}
+		}
 	}
 }

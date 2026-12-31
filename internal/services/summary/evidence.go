@@ -456,15 +456,15 @@ func (s *Service) sendProviderCompletion(
 		req.Header.Set("X-Title", "Media Tools API")
 	}
 
-	if selected, _ := ctx.Value(selectedModelKey{}).(string); selected != "" {
-		if err := s.Policy.Check(modelpolicy.Text, selected); err != nil {
-			return completionResult{}, 0, nil, &modelpolicy.Unavailable{Operation: modelpolicy.Text, ExplicitSelection: true}
+	check := func() error {
+		if selected, _ := ctx.Value(selectedModelKey{}).(string); selected != "" {
+			if err := s.Policy.Check(modelpolicy.Text, selected); err != nil {
+				return &modelpolicy.Unavailable{Operation: modelpolicy.Text, ExplicitSelection: true}
+			}
 		}
+		return s.Policy.Check(modelpolicy.Text, reqBody.Model)
 	}
-	if err := s.Policy.Check(modelpolicy.Text, reqBody.Model); err != nil {
-		return completionResult{}, 0, nil, err
-	}
-	if err := modelpolicy.ReserveForDispatch(ctx); err != nil {
+	if err := modelpolicy.ReserveForDispatch(ctx, check); err != nil {
 		return completionResult{}, 0, nil, err
 	}
 	markProviderCall(ctx)

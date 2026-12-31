@@ -147,10 +147,9 @@ type subtitle struct {
 
 type durationGuardKey struct{}
 
-// WithDurationGuard lets the account layer reserve video minutes once captions
-// are available or immediately before a permitted speech dispatch. Keeping it in context preserves
-// the small Extractor interface used by existing implementations and tests.
-func WithDurationGuard(ctx context.Context, guard func(float64) error) context.Context {
+// WithDurationGuard separates early eligibility from actual billing. The
+// extractor never downloads fallback audio for an already over-limit account.
+func WithDurationGuard(ctx context.Context, guard func(context.Context, float64, bool) error) context.Context {
 	return context.WithValue(ctx, durationGuardKey{}, guard)
 }
 
@@ -160,13 +159,13 @@ func (e *YtDlpExtractor) ExtractFromURL(ctx context.Context, videoURL, videoID s
 	// Step 1: Get video metadata (title, channel, duration, available subtitles)
 	log.Printf("🎬 Extracting metadata for video: %s", videoURL)
 	metadata, metadataErr := e.getMetadata(ctx, videoURL)
-	reserveDuration := func() error {
-		if guard, ok := ctx.Value(durationGuardKey{}).(func(float64) error); ok {
+	durationGuard := func(ctx context.Context, preview bool) error {
+		if guard, ok := ctx.Value(durationGuardKey{}).(func(context.Context, float64, bool) error); ok {
 			duration := 0.0
 			if metadata != nil {
 				duration = metadata.Duration
 			}
-			return guard(duration)
+			return guard(ctx, duration, preview)
 		}
 		return nil
 	}
@@ -176,7 +175,7 @@ func (e *YtDlpExtractor) ExtractFromURL(ctx context.Context, videoURL, videoID s
 		log.Printf("📝 Extracting transcript for: %s", metadata.Title)
 		segments, lang, err := e.getTranscript(ctx, videoURL)
 		if err == nil {
-			if err := reserveDuration(); err != nil {
+			if err := durationGuard(ctx, false); err != nil {
 				return nil, err
 			}
 			cleaned := transcriptFromSegments(segments)
@@ -202,6 +201,10 @@ func (e *YtDlpExtractor) ExtractFromURL(ctx context.Context, videoURL, videoID s
 		if err := e.whisper.CheckAvailability(); err != nil {
 			return nil, err
 		}
+		if err := durationGuard(ctx, true); err != nil {
+			return nil, err
+		}
+		reserveDuration := func(ctx context.Context) error { return durationGuard(ctx, false) }
 		log.Printf("🎤 Falling back to Whisper transcription for: %s", videoURL)
 		return e.extractWithWhisper(modelpolicy.WithReservation(ctx, reserveDuration), videoURL, videoID, metadata)
 	}

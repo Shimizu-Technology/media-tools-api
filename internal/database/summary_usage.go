@@ -2,11 +2,14 @@ package database
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
 	"github.com/jmoiron/sqlx"
 )
 
@@ -41,23 +44,48 @@ func reserveSummarySlot(ctx context.Context, tx *sqlx.Tx, account string, payloa
 	return json.Marshal(fields)
 }
 
+// ErrSummaryLeaseLost means the worker may no longer modify this summary.
+var ErrSummaryLeaseLost = errors.New("summary dispatch lost its reservation or lease")
+
 // ConsumeSummarySlot marks dispatch durably. An interrupted worker might have
 // reached the provider, so retries must not refund or reserve a second slot.
 func (db *DB) ConsumeSummarySlot(ctx context.Context, jobID, workerID string) error {
-	result, err := db.ExecContext(ctx, `UPDATE background_jobs SET payload=payload-'pending_usage'
-		WHERE id=$1 AND status='running' AND locked_by=$2 AND lease_expires_at>NOW()
-		AND job_type IN ('summary_generation','audio_summary') AND payload ? 'pending_usage'`, jobID, workerID)
+	tx, err := db.BeginTxx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	n, err := result.RowsAffected()
+	defer tx.Rollback()
+	var marker string
+	err = tx.GetContext(ctx, &marker, `WITH owned AS (
+        SELECT id,payload->'pending_usage' AS slot FROM background_jobs
+        WHERE id=$1 AND status='running' AND locked_by=$2 AND lease_expires_at>clock_timestamp()
+        AND job_type IN ('summary_generation','audio_summary') AND payload ? 'pending_usage' FOR UPDATE)
+        UPDATE background_jobs j SET payload=j.payload-'pending_usage' FROM owned
+        WHERE j.id=owned.id RETURNING owned.slot::text`, jobID, workerID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrSummaryLeaseLost
+	}
 	if err != nil {
 		return err
 	}
-	if n != 1 {
-		return fmt.Errorf("summary dispatch lost its reservation or lease")
-	}
-	return nil
+	// Restore the marker only for the same lease. Normal terminal failure
+	// then returns the slot exactly once, in the queue transaction.
+	modelpolicy.OnRefusal(ctx, func(cleanup context.Context) error {
+		result, err := db.ExecContext(cleanup, `UPDATE background_jobs SET payload=jsonb_set(payload,'{pending_usage}',$3::jsonb)
+            WHERE id=$1 AND status='running' AND locked_by=$2`, jobID, workerID, marker)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return ErrSummaryLeaseLost
+		}
+		return nil
+	})
+	return commitUsage(ctx, tx)
 }
 
 // Run only inside the transaction that changed a running job to failed.
