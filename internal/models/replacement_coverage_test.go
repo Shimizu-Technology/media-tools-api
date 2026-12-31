@@ -369,6 +369,33 @@ func TestEvaluateSpeechRetention(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		longPhraseLoop = append(longPhraseLoop, textSeg(60+float64(i*10), 70+float64(i*10), "Thank you so much for watching this video."))
 	}
+	// Earlier speech 0:00–1:00 and 1:10–5:00 at 2 words per second. The retry
+	// repairs the 1:00–1:10 gap but drops 1:10–1:20 without declaring it.
+	gapped := append(steadyRun(6, 10, 20), []MediaSegment{}...)
+	for i := 7; i < 30; i++ {
+		gapped = append(gapped, textSeg(float64(i*10), float64(i*10+10), words(20)))
+	}
+	repairedButLost := append(append([]MediaSegment{}, gapped[:6]...), textSeg(60, 70, words(20)))
+	repairedButLost = append(repairedButLost, gapped[7:]...)
+	// Five minutes of 10s segments; the retry hears a 2s pause in each and
+	// 23 of every 25 words (8% fewer). The pauses must not each claim the
+	// same few missing words.
+	pausedRetry := make([]MediaSegment, 0, 30)
+	for i := 0; i < 30; i++ {
+		pausedRetry = append(pausedRetry, textSeg(float64(i*10), float64(i*10+8), words(23)))
+	}
+	// Five minutes of Japanese in 3s segments, retried as 12s segments
+	// holding the same four sentences each. Stored word counts split on
+	// spaces (100 versus 25), so only counted units are fair.
+	japaneseFive := japanese[:100]
+	regrouped := make([]MediaSegment, 0, 25)
+	for i := 0; i < 25; i++ {
+		text := ""
+		for _, seg := range japaneseFive[i*4 : i*4+4] {
+			text += seg.Text
+		}
+		regrouped = append(regrouped, textSeg(float64(i*12), float64(i*12+12), text))
+	}
 	for _, tc := range []struct {
 		name       string
 		priorWords int
@@ -390,9 +417,20 @@ func TestEvaluateSpeechRetention(t *testing.T) {
 		{"filler over full segments keeps the time but not the words", 750, fiveMinutes, filler, 458, false, "2:30–4:30"},
 		{"retry fixes an earlier stored loop", 310, storedLoop, firstMinute, 150, true, ""},
 		{"speech dropped a few seconds at a time", 200, twoHundred, fragmented, 122, false, "left out speech"},
+		{"a repaired gap does not hide nearby lost speech", 580, gapped, repairedButLost, 580, false, "1:10–1:20"},
+		{"short pauses in a retry do not each claim the same words", 750, fiveSteady, pausedRetry, 690, true, ""},
 		{"one lost span in a long recording", 750, fiveSteady, oneSpanLost, 725, false, "1:40–1:50"},
 		{"short losses add up", 300, twelves, halfEach, 150, false, "left out speech"},
 		{"a split-out pause keeps every word", 190, splitPrior, splitRetry, 190, true, ""},
+		// The same split pause, plus a 6s loss 23s later: too small to reject
+		// on its own, and the kept pause must not take the blame for it.
+		// A 6s loss only 7s before the kept pause: still too small to reject,
+		// and the pause's own check must leave the loss's words out.
+		{"a kept split pause is not blamed for a loss right beside it", 190, []MediaSegment{textSeg(0, 20, words(50)), textSeg(20, 30, words(25)), textSeg(30, 55, words(40)), textSeg(55, 85, words(75))}, []MediaSegment{textSeg(0, 20, words(50)), textSeg(26, 30, words(10)), textSeg(30, 38, words(20)), textSeg(47, 55, words(20)), textSeg(55, 85, words(75))}, 175, true, ""},
+		{"unspaced script regrouped into longer segments", 100, japaneseFive, regrouped, 25, true, ""},
+		{"unspaced script collapsing to one word in a short recording", 1, []MediaSegment{textSeg(0, 20, strings.Repeat("今日は会議の議題について話します", 4))}, []MediaSegment{textSeg(0, 20, "はい")}, 1, false, "words where your earlier transcript had"},
+		{"short speech after leading silence", 60, []MediaSegment{textSeg(10, 35, words(60))}, []MediaSegment{textSeg(10, 110, words(60))}, 60, true, ""},
+		{"a kept split pause is not blamed for a small loss nearby", 190, splitPrior, []MediaSegment{textSeg(0, 30, words(75)), textSeg(30, 38, words(20)), textSeg(47, 55, words(20)), textSeg(55, 70, words(38)), textSeg(76, 85, words(22))}, 175, true, ""},
 		{"short memo with a stretched retry segment", 20, []MediaSegment{textSeg(0, 8, words(20))}, []MediaSegment{textSeg(0, 29.98, words(20))}, 20, true, ""},
 		// Under one window of earlier speech, a retry whose last segment runs
 		// on through trailing silence keeps every word.
@@ -424,5 +462,39 @@ func TestEvaluateSpeechRetention(t *testing.T) {
 	}
 	if got := EvaluateSpeechRetention(4, nil, 1, nil); !got.Accepted {
 		t.Fatalf("tiny earlier transcript rejected: %s", got.Reason)
+	}
+}
+
+func TestSegmentWordUnits(t *testing.T) {
+	for text, want := range map[string]float64{
+		"don't stop.":       2,
+		"Hello, world — ok": 3,
+		"コーヒー":              2,
+		"コーヒー。":             2,
+		"今日は 会議":            2.5,
+		"   ":               0,
+		"。。。":               0,
+		"♪ ♪":               0,
+	} {
+		if got := segmentWordUnits(text); got != want {
+			t.Errorf("segmentWordUnits(%q) = %v, want %v", text, got, want)
+		}
+	}
+}
+
+func TestSegmentKeyWordsKeepsCombiningMarks(t *testing.T) {
+	if got := segmentKeyWords("សួស្តីថ្ងៃនេះយើងនឹងប្រជុំគ្នា"); len(got) != 1 {
+		t.Fatalf("Khmer phrase split into %d tokens: %q", len(got), got)
+	}
+}
+
+func TestFormatOmittedRangesSummaryCapsList(t *testing.T) {
+	ranges := make([]OmittedAudioRange, 0, 7)
+	for i := 0; i < 7; i++ {
+		ranges = append(ranges, OmittedAudioRange{Start: float64(i * 10), End: float64(i*10 + 5)})
+	}
+	got := FormatOmittedRangesSummary(ranges)
+	if !strings.HasSuffix(got, "and 2 more") || strings.Count(got, "–") != 5 {
+		t.Fatalf("summary = %q, want five ranges and \"and 2 more\"", got)
 	}
 }

@@ -135,9 +135,14 @@ func FormatOmittedRangesSummary(ranges []OmittedAudioRange) string {
 	if len(ranges) == 0 {
 		return "an unspecified section"
 	}
-	parts := make([]string, 0, len(ranges))
-	for _, r := range ranges {
+	// List a few ranges so a stored error message stays readable.
+	const shown = 5
+	parts := make([]string, 0, min(len(ranges), shown)+1)
+	for _, r := range ranges[:min(len(ranges), shown)] {
 		parts = append(parts, fmt.Sprintf("%s–%s", FormatRangeClock(r.Start), FormatRangeClock(r.End)))
+	}
+	if len(ranges) > shown {
+		parts = append(parts, fmt.Sprintf("and %d more", len(ranges)-shown))
 	}
 	return strings.Join(parts, ", ")
 }
@@ -278,8 +283,8 @@ const (
 	// example a filler phrase over a full 30s segment. Sliding windows compare
 	// earlier and new words over the same stretch of time: a window with
 	// steady earlier speech collapses when the retry keeps under 30% of it.
-	// Recordings with under one window of speech skip this rule; their word
-	// totals and uncovered spans already decide.
+	// Recordings whose earlier speech spans under one window skip this rule
+	// (leading silence aside); their word totals and uncovered spans decide.
 	speechWindowSeconds           = 30.0
 	speechWindowStepSeconds       = 10.0
 	minWindowSpeechWordsPerSecond = 1.0
@@ -303,7 +308,10 @@ const (
 // counts alone, so a correct retry of an untimed stored loop can still be
 // rejected; filler over less than about 20s of steady speech can pass; and
 // stored loops shorter than storedRepeatRunMin, or inside one segment, still
-// count as speech.
+// count as speech; sparse speech just above minLostSpeechWordsPerSecond next
+// to a long pause can be rejected when a retry re-segments it; and speech
+// that moves into an earlier pause of speechPauseBridgeSeconds or more does
+// not count as kept.
 func EvaluateSpeechRetention(priorWords int, priorSegments []MediaSegment, candidateWords int, candidateSegments []MediaSegment) ReplacementCoverageDecision {
 	// Compare against the earlier transcript without any stored loop, so a
 	// retry that correctly drops a hallucination is not "losing speech".
@@ -325,8 +333,8 @@ func EvaluateSpeechRetention(priorWords int, priorSegments []MediaSegment, candi
 		prior := newTimedWordIndex(priorSegments)
 		candidate := newTimedWordIndex(candidateSegments)
 		reject := lostSpeechSpans(prior, candidate, priorSpeech, candidateSpeech)
-		if len(reject) == 0 && priorSpeech[len(priorSpeech)-1].End >= speechWindowSeconds {
-			reject = collapsedSpeechWindows(prior, candidate, priorSpeech[len(priorSpeech)-1].End)
+		if len(reject) == 0 && priorSpeech[len(priorSpeech)-1].End-priorSpeech[0].Start >= speechWindowSeconds {
+			reject = collapsedSpeechWindows(prior, candidate, priorSpeech, priorSpeech[len(priorSpeech)-1].End)
 		}
 		if len(reject) > 0 {
 			return ReplacementCoverageDecision{
@@ -338,6 +346,12 @@ func EvaluateSpeechRetention(priorWords int, priorSegments []MediaSegment, candi
 				),
 			}
 		}
+	}
+	// With timestamps, compare the counted word units, which handle scripts
+	// written without spaces; stored word counts only split on spaces.
+	if len(priorSpeech) > 0 {
+		priorWords = int(math.Round(newTimedWordIndex(priorSegments).total))
+		candidateWords = int(math.Round(newTimedWordIndex(candidateSegments).total))
 	}
 	if priorWords-candidateWords >= minLostWords && candidateWords*2 < priorWords {
 		return ReplacementCoverageDecision{
@@ -355,27 +369,68 @@ func EvaluateSpeechRetention(priorWords int, priorSegments []MediaSegment, candi
 // cover and did not make up nearby: one such span of minLostSpeechSeconds,
 // or all of them once together they held maxLostSpeechShare of the earlier
 // words.
+//
+// Two guards keep the word comparison honest. Candidate words only count
+// where the earlier transcript had speech: words in a gap the retry
+// repaired are new speech, not a replacement for speech it lost nearby. And
+// spans whose context windows overlap share one shortfall, so a handful of
+// missing words is not counted once per pause around them; each span's own
+// shortfall also leaves out the words other uncovered spans nearby lost.
 func lostSpeechSpans(prior, candidate timedWordIndex, priorSpeech, candidateSpeech []OmittedAudioRange) []OmittedAudioRange {
-	var single, counted []OmittedAudioRange
-	lostWords, lostSeconds := 0.0, 0.0
-	for _, span := range subtractOmittedRanges(priorSpeech, candidateSpeech, coverageIntervalEpsilon) {
+	type lostSpan struct {
+		span           OmittedAudioRange
+		words, context float64
+		lost           float64
+	}
+	var spans []lostSpan
+	uncovered := subtractOmittedRanges(priorSpeech, candidateSpeech, coverageIntervalEpsilon)
+	for k, span := range uncovered {
 		duration := span.End - span.Start
 		words := prior.within(span.Start, span.End)
 		if words < minLostSpeechWordsPerSecond*duration {
 			continue
 		}
 		from, to := span.Start-lostSpeechContextSeconds, span.End+lostSpeechContextSeconds
-		shortfall := prior.within(from, to) - candidate.within(from, to)
+		shortfall := prior.within(from, to) - candidate.withinRanges(priorSpeech, from, to)
+		// Words missing from other uncovered spans nearby are their loss, not
+		// this span's: a kept pause next to a real drop is not blamed for it.
+		// uncovered is sorted and disjoint, so only neighbours can overlap.
+		for m := k - 1; m >= 0 && uncovered[m].End > from; m-- {
+			shortfall -= prior.within(math.Max(from, uncovered[m].Start), uncovered[m].End)
+		}
+		for m := k + 1; m < len(uncovered) && uncovered[m].Start < to; m++ {
+			shortfall -= prior.within(uncovered[m].Start, math.Min(to, uncovered[m].End))
+		}
 		if shortfall < minLostSpeechShortfallPct*words {
 			continue
 		}
-		lost := math.Min(words, shortfall)
-		counted = append(counted, OmittedAudioRange{Start: span.Start, End: span.End})
-		lostWords += lost
-		lostSeconds += duration
-		if duration >= minLostSpeechSeconds && lost >= minLostWords {
-			single = append(single, OmittedAudioRange{Start: span.Start, End: span.End})
+		spans = append(spans, lostSpan{span: span, words: words, lost: math.Min(words, shortfall)})
+	}
+	var single, counted []OmittedAudioRange
+	lostWords, lostSeconds := 0.0, 0.0
+	// Spans come back in time order, so overlapping contexts are adjacent.
+	for i := 0; i < len(spans); {
+		from, to := spans[i].span.Start-lostSpeechContextSeconds, spans[i].span.End+lostSpeechContextSeconds
+		j := i + 1
+		for j < len(spans) && spans[j].span.Start-lostSpeechContextSeconds <= to {
+			to = spans[j].span.End + lostSpeechContextSeconds
+			j++
 		}
+		net := math.Max(prior.within(from, to)-candidate.withinRanges(priorSpeech, from, to), 0)
+		groupLost := 0.0
+		for _, s := range spans[i:j] {
+			groupLost += s.lost
+		}
+		groupLost = math.Min(groupLost, net)
+		lostWords += groupLost
+		for _, s := range spans[i:j] {
+			counted = append(counted, s.span)
+			lostSeconds += s.span.End - s.span.Start
+			if s.span.End-s.span.Start >= minLostSpeechSeconds && math.Min(s.lost, net) >= minLostWords {
+				single = append(single, s.span)
+			}
+		}
+		i = j
 	}
 	if len(single) > 0 {
 		return single
@@ -388,8 +443,10 @@ func lostSpeechSpans(prior, candidate timedWordIndex, priorSpeech, candidateSpee
 
 // collapsedSpeechWindows returns the stretches where the earlier transcript
 // had steady speech and the candidate kept under minWindowKeptShare of its
-// words, merged into ranges. speechEnd is at least speechWindowSeconds.
-func collapsedSpeechWindows(prior, candidate timedWordIndex, speechEnd float64) []OmittedAudioRange {
+// words, merged into ranges. Candidate words count only within the earlier
+// speaking time, as in lostSpeechSpans. speechEnd is at least
+// speechWindowSeconds.
+func collapsedSpeechWindows(prior, candidate timedWordIndex, priorSpeech []OmittedAudioRange, speechEnd float64) []OmittedAudioRange {
 	starts := []float64{}
 	for start := 0.0; start+speechWindowSeconds < speechEnd; start += speechWindowStepSeconds {
 		starts = append(starts, start)
@@ -402,7 +459,7 @@ func collapsedSpeechWindows(prior, candidate timedWordIndex, speechEnd float64) 
 		if earlier < minLostWords || earlier < minWindowSpeechWordsPerSecond*speechWindowSeconds {
 			continue
 		}
-		if candidate.within(start, end) < minWindowKeptShare*earlier {
+		if candidate.withinRanges(priorSpeech, start, end) < minWindowKeptShare*earlier {
 			collapsed = append(collapsed, OmittedAudioRange{Start: start, End: end})
 		}
 	}
@@ -457,6 +514,22 @@ func (index timedWordIndex) within(from, to float64) float64 {
 	return total
 }
 
+// withinRanges counts words between from and to that also fall inside one
+// of ranges, which are sorted and do not overlap.
+func (index timedWordIndex) withinRanges(ranges []OmittedAudioRange, from, to float64) float64 {
+	total := 0.0
+	for _, r := range ranges {
+		if r.End <= from {
+			continue
+		}
+		if r.Start >= to {
+			break
+		}
+		total += index.within(math.Max(from, r.Start), math.Min(to, r.End))
+	}
+	return total
+}
+
 // segmentWordUnits counts words, treating each unspacedRunesPerWord
 // characters of a script written without spaces as one word.
 func segmentWordUnits(text string) float64 {
@@ -470,6 +543,9 @@ func segmentWordUnits(text string) float64 {
 			inWord = false
 		case unicode.IsSpace(r):
 			inWord = false
+		case unicode.IsPunct(r) || unicode.IsSymbol(r):
+			// Punctuation and symbols neither start nor end a word, so
+			// "don't" is one word and "。。。" or "♪" adds none.
 		default:
 			if !inWord {
 				words++
@@ -481,7 +557,9 @@ func segmentWordUnits(text string) float64 {
 }
 
 func isUnspacedScript(r rune) bool {
-	return unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Thai, unicode.Lao, unicode.Khmer, unicode.Myanmar)
+	// The Katakana prolonged sound mark (as in コーヒー) is in Unicode's
+	// Common script but is part of the word.
+	return r == 'ー' || unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Thai, unicode.Lao, unicode.Khmer, unicode.Myanmar)
 }
 
 // dropStoredRepeatLoops removes each long run of a repeated short phrase and
@@ -510,10 +588,11 @@ func dropStoredRepeatLoops(segments []MediaSegment) ([]MediaSegment, int) {
 }
 
 // segmentKeyWords lowercases text and drops punctuation so "Thank you." and
-// "thank you" compare equal.
+// "thank you" compare equal. Combining marks stay with their letters, so a
+// Thai or Khmer phrase is not split into many short tokens.
 func segmentKeyWords(text string) []string {
 	return strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
-		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '\''
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && !unicode.IsMark(r) && r != '\''
 	})
 }
 
