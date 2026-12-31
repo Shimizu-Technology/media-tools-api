@@ -215,6 +215,7 @@ type Pool struct {
 	leaseDuration          time.Duration
 	db                     *database.DB
 	enqueueBackgroundJob   func(context.Context, string, string, []byte) (bool, error)
+	ensureBackgroundJob    func(context.Context, string, string, []byte) (bool, error)
 	claimBackgroundJob     func(context.Context, string, time.Duration) (*models.BackgroundJob, error)
 	nextBackgroundJobWake  func(context.Context) (*time.Time, error)
 	claimRetryInitialDelay time.Duration
@@ -351,6 +352,7 @@ func NewPool(workers, queueSize int, db *database.DB, ext transcript.Extractor, 
 	}
 	if db != nil {
 		pool.enqueueBackgroundJob = db.EnqueueBackgroundJob
+		pool.ensureBackgroundJob = db.EnsureBackgroundJob
 		pool.claimBackgroundJob = db.ClaimBackgroundJob
 		pool.nextBackgroundJobWake = db.NextBackgroundJobWake
 	}
@@ -406,10 +408,12 @@ func (p *Pool) Submit(job Job) error {
 	defer cancel()
 	inserted, err := p.enqueueDurableJob(ctx, job)
 	// Database triggers persist the queue row in the same transaction as the
-	// resource state change. Wake a worker even when the idempotent payload
-	// refresh fails so it can recover that already-committed row as soon as the
-	// database is reachable again.
-	p.signalWorkers()
+	// resource state change. Wake a worker when a job was inserted/refreshed or
+	// when the refresh fails so it can recover an already-committed row as soon
+	// as the database is reachable again.
+	if inserted || err != nil {
+		p.signalWorkers()
+	}
 	if err != nil {
 		return err
 	}
@@ -429,7 +433,9 @@ func (p *Pool) SubmitBlocking(ctx context.Context, job Job) error {
 		return fmt.Errorf("worker pool is stopping")
 	}
 	inserted, err := p.enqueueDurableJob(ctx, job)
-	p.signalWorkers()
+	if inserted || err != nil {
+		p.signalWorkers()
+	}
 	if err != nil {
 		return err
 	}
@@ -455,6 +461,17 @@ func (p *Pool) enqueueDurableJob(ctx context.Context, job Job) (bool, error) {
 		}
 	}
 	return p.enqueueBackgroundJob(ctx, string(job.Type), job.ID, job.Payload)
+}
+
+func (p *Pool) ensureDurableJob(ctx context.Context, job Job) (bool, error) {
+	if p.ensureBackgroundJob == nil {
+		return false, errors.New("background job persistence is not configured")
+	}
+	payload := job.Payload
+	if len(payload) == 0 {
+		payload = []byte(`{}`)
+	}
+	return p.ensureBackgroundJob(ctx, string(job.Type), job.ID, payload)
 }
 
 func (p *Pool) signalWorkers() {
@@ -505,13 +522,16 @@ func (p *Pool) RecoverTranscriptJobs(ctx context.Context, limit int) (int, error
 		job := Job{
 			ID:        t.ID,
 			Type:      JobTranscriptExtraction,
+			Payload:   []byte(`{}`),
 			CreatedAt: time.Now(),
 		}
-		if err := p.SubmitBlocking(ctx, job); err == nil {
-			requeued++
-		} else {
+		created, err := p.ensureDurableJob(ctx, job)
+		if err != nil {
 			recoveryErrs = append(recoveryErrs, fmt.Sprintf("requeue %s: %v", t.ID, err))
 			log.Printf("⚠️  Failed to requeue transcript %s during recovery: %v", t.ID, err)
+		} else if created {
+			p.Wake()
+			requeued++
 		}
 	}
 
@@ -554,7 +574,7 @@ func (p *Pool) RecoverAudioJobs(ctx context.Context, limit int) (int, error) {
 			Payload:   payloadJSON,
 			CreatedAt: time.Now(),
 		}
-		created, err := p.db.EnsureBackgroundJob(ctx, string(job.Type), job.ID, job.Payload)
+		created, err := p.ensureDurableJob(ctx, job)
 		if err != nil {
 			recoveryErrs = append(recoveryErrs, fmt.Sprintf("requeue %s: %v", at.ID, err))
 			log.Printf("Failed to requeue audio transcription %s during recovery: %v", at.ID, err)
@@ -595,7 +615,12 @@ func (p *Pool) RecoverSummaryJobs(ctx context.Context, limit int) (int, error) {
 			recoveryErrs = append(recoveryErrs, fmt.Sprintf("marshal %s: %v", s.ID, err))
 			continue
 		}
-		created, err := p.db.EnsureBackgroundJob(ctx, string(JobSummaryGeneration), s.ID, payload)
+		created, err := p.ensureDurableJob(ctx, Job{
+			ID:        s.ID,
+			Type:      JobSummaryGeneration,
+			Payload:   payload,
+			CreatedAt: time.Now(),
+		})
 		if err != nil {
 			recoveryErrs = append(recoveryErrs, fmt.Sprintf("requeue %s: %v", s.ID, err))
 		} else if created {
@@ -625,7 +650,12 @@ func (p *Pool) RecoverAudioSummaryJobs(ctx context.Context, limit int) (int, err
 			recoveryErrs = append(recoveryErrs, fmt.Sprintf("marshal %s: %v", at.ID, err))
 			continue
 		}
-		created, err := p.db.EnsureBackgroundJob(ctx, string(JobAudioSummary), at.ID, payload)
+		created, err := p.ensureDurableJob(ctx, Job{
+			ID:        at.ID,
+			Type:      JobAudioSummary,
+			Payload:   payload,
+			CreatedAt: time.Now(),
+		})
 		if err != nil {
 			recoveryErrs = append(recoveryErrs, fmt.Sprintf("requeue %s: %v", at.ID, err))
 			continue
@@ -652,12 +682,27 @@ func (p *Pool) RecoverAudioTranscriptFormattingJobs(ctx context.Context, limit i
 	requeued := 0
 	var recoveryErrs []string
 	for _, at := range rows {
-		if err := p.SubmitBlocking(ctx, Job{
-			ID: at.ID, Type: JobAudioTranscriptFormat, CreatedAt: time.Now(),
-		}); err != nil {
+		payload, err := json.Marshal(struct {
+			AudioID string `json:"audio_id"`
+		}{AudioID: at.ID})
+		if err != nil {
+			recoveryErrs = append(recoveryErrs, fmt.Sprintf("marshal %s: %v", at.ID, err))
+			continue
+		}
+		created, err := p.ensureDurableJob(ctx, Job{
+			ID:        at.ID,
+			Type:      JobAudioTranscriptFormat,
+			Payload:   payload,
+			CreatedAt: time.Now(),
+		})
+		if err != nil {
 			recoveryErrs = append(recoveryErrs, fmt.Sprintf("requeue %s: %v", at.ID, err))
 			continue
 		}
+		if !created {
+			continue
+		}
+		p.Wake()
 		requeued++
 	}
 	if len(recoveryErrs) > 0 {

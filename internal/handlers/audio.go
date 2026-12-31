@@ -253,7 +253,6 @@ func (h *Handler) TranscribeAudio(c *gin.Context) {
 		if quotaCreationError(c, err) {
 			return
 		}
-		os.Remove(tempFilePath) // Clean up temp file on error
 		log.Printf("Failed to create audio transcription record: %v", err)
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
 			Error:   "database_error",
@@ -264,38 +263,11 @@ func (h *Handler) TranscribeAudio(c *gin.Context) {
 	}
 	timings.RecordAccepted(at.ID, acceptedAt, diagnostics.Int64Ptr(header.Size))
 
-	// Create the job payload
-	payload := worker.AudioPayload{
-		AudioID:      at.ID,
-		TempFilePath: tempFilePath,
-		AudioS3Key:   at.AudioS3Key,
-		OriginalName: header.Filename,
-	}
-
-	payloadJSON, err := json.Marshal(payload)
-	if err != nil {
-		os.Remove(tempFilePath)
-		log.Printf("Failed to marshal audio payload: %v", err)
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
-			Error:   "server_error",
-			Message: "Failed to queue transcription job",
-			Code:    http.StatusInternalServerError,
-		})
-		return
-	}
-
-	job := worker.Job{
-		ID:        at.ID,
-		Type:      worker.JobAudioTranscription,
-		Payload:   payloadJSON,
-		CreatedAt: time.Now().UTC(),
-	}
-
-	if err := h.Worker.Submit(job); err != nil {
-		// The transactional queue row contains the durable S3 recovery payload.
-		// Submit still emits a local wake signal after this richer temporary-path
-		// refresh fails, allowing a worker to claim the row after DB recovery.
-		log.Printf("Audio transcription %s queued durably; payload refresh failed and recovery was signaled: %v", at.ID, err)
+	// CreateAudioTranscriptionWithJob already persisted the exact durable job
+	// payload in the same transaction. Wake only signals workers so a post-commit
+	// Submit cannot recreate a job after a concurrent Stop or Delete.
+	if h.Worker != nil {
+		h.Worker.Wake()
 	}
 
 	if at.AudioS3Key != "" {
@@ -565,33 +537,11 @@ func (h *Handler) CompleteAudioUpload(c *gin.Context) {
 	}
 	timings.RecordAccepted(at.ID, acceptedAt, diagnostics.Int64Ptr(at.AudioS3Size))
 
-	payload := worker.AudioPayload{
-		AudioID:      at.ID,
-		AudioS3Key:   req.ObjectKey,
-		OriginalName: req.OriginalName,
-	}
-	payloadJSON, err := json.Marshal(payload)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
-			Error:   "server_error",
-			Message: "Failed to queue transcription job",
-			Code:    http.StatusInternalServerError,
-		})
-		return
-	}
-
-	job := worker.Job{
-		ID:        at.ID,
-		Type:      worker.JobAudioTranscription,
-		Payload:   payloadJSON,
-		CreatedAt: time.Now().UTC(),
-	}
-
-	if err := h.Worker.Submit(job); err != nil {
-		// Completing the upload session and inserting the audio row also commits
-		// its durable job. Submit only refreshes the payload and wakes this
-		// process; the trigger payload already contains the S3 recovery key.
-		log.Printf("Direct audio upload %s queued durably; payload refresh failed and recovery was signaled: %v", at.ID, err)
+	// Completing the upload session and inserting the audio row commits the
+	// durable job via trigger. Wake only signals workers so a post-commit Submit
+	// cannot recreate a job after a concurrent Stop or Delete.
+	if h.Worker != nil {
+		h.Worker.Wake()
 	}
 
 	middleware.SetActivityItem(c, "audio", at.ID)
@@ -738,31 +688,6 @@ func (h *Handler) RetryAudioTranscription(c *gin.Context) {
 		return
 	}
 
-	tempFilePath := "" // The durable worker downloads and retries storage failures.
-
-	payload := worker.AudioPayload{
-		AudioID:      at.ID,
-		TempFilePath: tempFilePath,
-		AudioS3Key:   at.AudioS3Key,
-		OriginalName: at.OriginalName,
-	}
-	payloadJSON, err := json.Marshal(payload)
-	if err != nil {
-		os.Remove(tempFilePath)
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
-			Error:   "server_error",
-			Message: "Failed to queue retry job",
-			Code:    http.StatusInternalServerError,
-		})
-		return
-	}
-	job := worker.Job{
-		ID:        at.ID,
-		Type:      worker.JobAudioTranscription,
-		Payload:   payloadJSON,
-		CreatedAt: time.Now(),
-	}
-
 	at.Status = "pending"
 	at.ErrorMessage = ""
 	at.ProcessingStage = "queued"
@@ -775,7 +700,6 @@ func (h *Handler) RetryAudioTranscription(c *gin.Context) {
 	enqueueStarted := timings.Now()
 	_, prepared, err := h.DB.PrepareAudioRetranscriptionForActor(c.Request.Context(), at, actor.UserID, actor.APIKeyID)
 	if err != nil {
-		os.Remove(tempFilePath)
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
 			Error:   "database_error",
 			Message: "Failed to prepare re-transcription. Please refresh before trying again.",
@@ -784,7 +708,6 @@ func (h *Handler) RetryAudioTranscription(c *gin.Context) {
 		return
 	}
 	if !prepared {
-		os.Remove(tempFilePath)
 		c.JSON(http.StatusConflict, models.ErrorResponse{
 			Error:   "already_processing",
 			Message: "A transcription or summary is in progress. Wait for it to finish before retrying.",
@@ -793,12 +716,11 @@ func (h *Handler) RetryAudioTranscription(c *gin.Context) {
 		return
 	}
 	timings.RecordQueued(at.ID, diagnostics.AttemptTranscription, enqueueStarted)
-	if err := h.Worker.Submit(job); err != nil {
-		// The pending state and an S3-backed recovery payload were committed by
-		// one UPDATE transaction. If the richer temporary-path refresh fails,
-		// discard that local copy; the signaled worker can download from S3.
-		os.Remove(tempFilePath)
-		log.Printf("Audio retry %s queued durably; payload refresh failed and recovery was signaled: %v", at.ID, err)
+	// The pending transition and durable S3-backed job committed in one UPDATE
+	// transaction. Wake only signals workers so a post-commit Submit cannot
+	// recreate a job after a concurrent Stop or Delete.
+	if h.Worker != nil {
+		h.Worker.Wake()
 	}
 
 	c.JSON(http.StatusAccepted, at)
@@ -852,10 +774,11 @@ func (h *Handler) FormatAudioTranscript(c *gin.Context) {
 		})
 		return
 	}
-	if err := h.Worker.Submit(worker.Job{ID: at.ID, Type: worker.JobAudioTranscriptFormat, CreatedAt: time.Now()}); err != nil {
-		// The job is already durable. A worker will recover it even if this
-		// best-effort wake refresh loses its database connection.
-		log.Printf("Transcript formatting %s queued durably; wake refresh failed: %v", at.ID, err)
+	// QueueAudioTranscriptFormatting already committed the durable job in the
+	// same transaction. Wake only signals workers so a post-commit Submit cannot
+	// recreate a job after a concurrent Delete.
+	if h.Worker != nil {
+		h.Worker.Wake()
 	}
 	updated, err := h.DB.GetAudioTranscriptionForActor(c.Request.Context(), id, actor.UserID, actor.APIKeyID)
 	if err != nil {

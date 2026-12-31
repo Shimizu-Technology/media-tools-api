@@ -1195,18 +1195,37 @@ func (db *DB) DeleteAudioTranscription(ctx context.Context, id string) error {
 		  AND job_type IN ('audio_transcription', 'audio_summary', 'audio_transcript_formatting', 'audio_waveform')`, id); err != nil {
 		return fmt.Errorf("revoke audio jobs on delete: %w", err)
 	}
-	result, err := tx.ExecContext(ctx, `DELETE FROM audio_transcriptions WHERE id = $1`, id)
+	var deleted struct {
+		Filename   string `db:"filename"`
+		AudioS3Key string `db:"audio_s3_key"`
+	}
+	err = tx.GetContext(ctx, &deleted, `
+		DELETE FROM audio_transcriptions
+		WHERE id = $1
+		RETURNING filename, COALESCE(audio_s3_key, '') AS audio_s3_key`,
+		id,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("audio transcription not found")
+	}
 	if err != nil {
 		return fmt.Errorf("failed to delete audio transcription: %w", err)
 	}
-	rows, _ := result.RowsAffected()
-	if rows == 0 {
-		return fmt.Errorf("audio transcription not found")
+	var localSources []string
+	if deleted.AudioS3Key == "" {
+		localSources, err = collectLocalAudioSourcesForDelete(ctx, tx, id, deleted.Filename)
+		if err != nil {
+			return fmt.Errorf("collect local audio sources on delete: %w", err)
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM media_segments WHERE item_type = 'audio' AND item_id = $1`, id); err != nil {
 		return fmt.Errorf("delete audio media segments: %w", err)
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	cleanupTrustedLocalAudioSources(localSources)
+	return nil
 }
 
 // --- PDF Extraction Operations (MTA-17) ---

@@ -108,20 +108,44 @@ func revokeSourceJobs(ctx context.Context, tx *sqlx.Tx, source, predicate, messa
 
 // EnqueueBackgroundJob persists work before waking an in-process worker.
 // An active partial unique index makes repeated recovery/submission idempotent.
+// Parent existence and active state are checked under a share lock in the same
+// transaction so late submits cannot recreate jobs after Stop or Delete.
 // If a database trigger already created a queued outbox row, this call refreshes
-// its payload (notably with a local upload path) instead of creating a duplicate.
+// its payload while preserving an existing local upload temp_file_path when the
+// incoming payload omits it.
 func (db *DB) EnqueueBackgroundJob(ctx context.Context, jobType, resourceID string, payload []byte) (bool, error) {
 	if len(payload) == 0 {
 		payload = []byte(`{}`)
 	}
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("begin enqueue background job: %w", err)
+	}
+	defer tx.Rollback()
+
+	active, err := lockActiveJobParent(ctx, tx, jobType, resourceID, payload, false)
+	if err != nil {
+		return false, fmt.Errorf("verify background job parent: %w", err)
+	}
+	if !active {
+		return false, nil
+	}
+
 	var id string
-	err := db.QueryRowContext(ctx, `
+	err = tx.QueryRowContext(ctx, `
 		INSERT INTO background_jobs (job_type, resource_id, payload)
-		VALUES ($1, $2, $3::jsonb)
+		VALUES ($1::text, $2::uuid, $3::jsonb)
 		ON CONFLICT (job_type, resource_id)
 			WHERE status IN ('queued', 'running')
 		DO UPDATE SET
-			payload = EXCLUDED.payload,
+			payload = CASE
+				WHEN background_jobs.job_type = 'audio_transcription'
+				 AND COALESCE(EXCLUDED.payload->>'audio_s3_key', '') = ''
+				 AND COALESCE(EXCLUDED.payload->>'temp_file_path', '') = ''
+				 AND COALESCE(background_jobs.payload->>'temp_file_path', '') <> ''
+				THEN EXCLUDED.payload || jsonb_build_object('temp_file_path', background_jobs.payload->'temp_file_path')
+				ELSE EXCLUDED.payload
+			END,
 			updated_at = NOW()
 		WHERE background_jobs.status = 'queued'
 		RETURNING id`,
@@ -135,19 +159,53 @@ func (db *DB) EnqueueBackgroundJob(ctx context.Context, jobType, resourceID stri
 	if err != nil {
 		return false, fmt.Errorf("enqueue background job: %w", err)
 	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit enqueue background job: %w", err)
+	}
 	return true, nil
 }
 
 // EnsureBackgroundJob is recovery's insert-only counterpart to submission.
 // A queued/running job already owns its settings; startup must not replace them.
+// Parent existence and active state are checked under a share lock in the same
+// transaction so stale recovery snapshots cannot recreate jobs after Stop or Delete.
 func (db *DB) EnsureBackgroundJob(ctx context.Context, kind, id string, payload []byte) (bool, error) {
-	result, err := db.ExecContext(ctx, `INSERT INTO background_jobs(job_type,resource_id,payload)
- VALUES($1::text,$2::uuid,$3::jsonb) ON CONFLICT(job_type,resource_id) WHERE status IN ('queued','running') DO NOTHING`, kind, id, string(payload))
+	if len(payload) == 0 {
+		payload = []byte(`{}`)
+	}
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("begin ensure background job: %w", err)
+	}
+	defer tx.Rollback()
+
+	active, err := lockActiveJobParent(ctx, tx, kind, id, payload, true)
+	if err != nil {
+		return false, fmt.Errorf("verify background job parent: %w", err)
+	}
+	if !active {
+		return false, nil
+	}
+
+	result, err := tx.ExecContext(ctx, `
+		INSERT INTO background_jobs (job_type, resource_id, payload)
+		VALUES ($1::text, $2::uuid, $3::jsonb)
+		ON CONFLICT (job_type, resource_id)
+			WHERE status IN ('queued', 'running')
+		DO NOTHING`,
+		kind, id, string(payload),
+	)
 	if err != nil {
 		return false, err
 	}
 	n, err := result.RowsAffected()
-	return n > 0, err
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit ensure background job: %w", err)
+	}
+	return n > 0, nil
 }
 
 // QueueAudioSummary stores the requested model/length payload in the same

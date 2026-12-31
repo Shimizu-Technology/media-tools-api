@@ -6,7 +6,6 @@ import (
 	"log"
 	"math"
 	"net/http"
-	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -114,20 +113,11 @@ func (h *Handler) CreateTranscript(c *gin.Context) {
 		return
 	}
 
-	// Submit extraction job to the worker pool
-	// Go Pattern: We respond immediately with the pending record and process
-	// in the background. This is the async job pattern — the client can poll
-	// GET /transcripts/:id to check status.
-	job := worker.Job{
-		ID:        t.ID,
-		Type:      worker.JobTranscriptExtraction,
-		CreatedAt: time.Now(),
-	}
-
-	if err := h.Worker.Submit(job); err != nil {
-		// The transcript insert and outbox row committed together. Submit signals
-		// a worker even if its idempotent payload refresh cannot reach PostgreSQL.
-		log.Printf("Transcript %s queued durably; payload refresh failed and recovery was signaled: %v", t.ID, err)
+	// The transcript insert and outbox row committed together via trigger.
+	// Wake only signals workers so a post-commit Submit cannot recreate a job
+	// after a concurrent Delete.
+	if h.Worker != nil {
+		h.Worker.Wake()
 	}
 
 	middleware.SetActivityItem(c, "transcript", t.ID)

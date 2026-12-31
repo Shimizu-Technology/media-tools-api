@@ -125,24 +125,39 @@ func (db *DB) DeleteAudioTranscriptionForActor(ctx context.Context, id string, u
 		  )`, id, userID, apiKeyID); err != nil {
 		return fmt.Errorf("revoke audio jobs on delete: %w", err)
 	}
-	result, err := tx.ExecContext(ctx, `
+	var deleted struct {
+		Filename   string `db:"filename"`
+		AudioS3Key string `db:"audio_s3_key"`
+	}
+	err = tx.GetContext(ctx, &deleted, `
 		DELETE FROM audio_transcriptions
 		WHERE id = $1
 		  AND (($2::uuid IS NOT NULL AND user_id = $2)
-		    OR ($3::uuid IS NOT NULL AND api_key_id = $3))`,
+		    OR ($3::uuid IS NOT NULL AND api_key_id = $3))
+		RETURNING filename, COALESCE(audio_s3_key, '') AS audio_s3_key`,
 		id, userID, apiKeyID,
 	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("audio transcription not found")
+	}
 	if err != nil {
 		return fmt.Errorf("failed to delete audio transcription: %w", err)
 	}
-	rows, _ := result.RowsAffected()
-	if rows == 0 {
-		return fmt.Errorf("audio transcription not found")
+	var localSources []string
+	if deleted.AudioS3Key == "" {
+		localSources, err = collectLocalAudioSourcesForDelete(ctx, tx, id, deleted.Filename)
+		if err != nil {
+			return fmt.Errorf("collect local audio sources on delete: %w", err)
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM media_segments WHERE item_type = 'audio' AND item_id = $1`, id); err != nil {
 		return fmt.Errorf("delete audio media segments: %w", err)
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	cleanupTrustedLocalAudioSources(localSources)
+	return nil
 }
 
 func (db *DB) RenameAudioTranscriptionForActor(ctx context.Context, id string, userID, apiKeyID *string, name string) (*models.AudioTranscription, error) {
