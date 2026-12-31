@@ -1,6 +1,7 @@
 package benchmark
 
 import (
+	"cmp"
 	"math"
 	"slices"
 	"sort"
@@ -256,10 +257,10 @@ func excerptCoverage(ex Excerpt, segSpans []Span, words int, gaps []Span, tolera
 }
 
 type speechUnit struct {
-	start, end float64
-	span       Span
-	words      int
-	wordTimed  bool
+	start, end    float64
+	span          Span
+	token, phrase string
+	wordTimed     bool
 }
 
 func hasCompleteWords(seg Segment, segToks []string) bool {
@@ -301,27 +302,26 @@ func extractSpeechUnits(h Hypothesis) []speechUnit {
 			continue
 		}
 		segSpan := Span{Start: seg.Start, End: seg.End}
+		// Keep the phrase to distinguish overlapping speakers, including
+		// turns split across multiple segments or sharing common words.
+		phrase := " " + strings.Join(segToks, " ") + " "
 		if hasCompleteWords(seg, segToks) {
 			for _, w := range seg.Words {
-				toks := normalize(w.W)
-				if len(toks) == 0 {
-					continue
+				for _, token := range normalize(w.W) {
+					units = append(units, speechUnit{
+						start: w.Start, end: max(w.Start, w.End), span: segSpan,
+						token: token, phrase: phrase, wordTimed: true,
+					})
 				}
-				end := w.End
-				if end < w.Start {
-					end = w.Start
-				}
-				units = append(units, speechUnit{
-					start: w.Start, end: end, span: segSpan,
-					words: len(toks), wordTimed: true,
-				})
 			}
 			continue
 		}
-		units = append(units, speechUnit{
-			start: seg.Start, end: seg.End, span: segSpan,
-			words: len(segToks),
-		})
+		for _, token := range segToks {
+			units = append(units, speechUnit{
+				start: seg.Start, end: seg.End, span: segSpan,
+				token: token, phrase: phrase,
+			})
+		}
 	}
 	return units
 }
@@ -352,17 +352,25 @@ func allocateCoverage(excerpts []Excerpt, units []speechUnit, gaps []Span) (word
 	}
 
 	need := make([]int, nEx)
+	phrases := make([]string, nEx)
+	vocab := make([]map[string]bool, nEx)
 	for i, ex := range excerpts {
 		if ex.Inaudible {
 			continue
 		}
 		duration := ex.End - ex.Start
 		gapSeconds := unionDuration(ex, slices.Clone(gaps))
-		refWords := float64(len(normalize(ex.Text)))
+		tokens := normalize(ex.Text)
+		phrases[i] = " " + strings.Join(tokens, " ") + " "
+		vocab[i] = make(map[string]bool, len(tokens))
+		for _, token := range tokens {
+			vocab[i][token] = true
+		}
+		refWords := float64(len(tokens))
 		need[i] = max(0, int(math.Round(refWords*(duration-gapSeconds)/duration)))
 	}
 
-	// A source edge gives each speech unit its word count. A sink edge
+	// Each source edge represents one word. A sink edge
 	// caps the words assigned to an excerpt at its expected count.
 	type edge struct{ to, rev, cap int }
 	sink := 1 + nU + nEx
@@ -383,8 +391,8 @@ func allocateCoverage(excerpts []Excerpt, units []speechUnit, gaps []Span) (word
 	// previously assigned speech can overlap the next segment. Prefer
 	// turns gaining the most checked time, then the closest timing match.
 	type match struct {
-		excerpt, edge int
-		gain, overlap float64
+		excerpt, edge, affinity int
+		gain, overlap           float64
 	}
 	lastEnd := make([]float64, nEx)
 	toSink := make([]int, nEx)
@@ -401,25 +409,59 @@ func allocateCoverage(excerpts []Excerpt, units []speechUnit, gaps []Span) (word
 			}
 			if ok, ov := unitMatchesExcerpt(u, ex); ok {
 				gain := overlaps(u.span.Start, u.span.End, lastEnd[j], ex.End)
-				matches[i] = append(matches[i], match{excerpt: j, gain: gain, overlap: ov})
+				affinity := 0
+				if vocab[j][u.token] {
+					affinity = 1
+					if u.phrase == phrases[j] {
+						affinity = 3
+					} else if strings.Contains(phrases[j], u.phrase) {
+						affinity = 2
+					}
+				}
+				matches[i] = append(matches[i], match{excerpt: j, gain: gain, overlap: ov, affinity: affinity})
 			}
 		}
 		if len(matches[i]) == 0 {
 			continue
 		}
-		sort.SliceStable(matches[i], func(a, b int) bool {
-			x, y := matches[i][a], matches[i][b]
-			if x.gain != y.gain {
-				return x.gain > y.gain
+		// Do not let flow reassign a word to a simultaneous turn with
+		// no matching text simply to fill that turn's quota. Adjacent
+		// windows remain eligible when a segment crosses a boundary.
+		eligible := matches[i][:0]
+		for _, m := range matches[i] {
+			x := excerpts[m.excerpt]
+			weaker := false
+			for _, other := range matches[i] {
+				y := excerpts[other.excerpt]
+				if m.affinity == 0 && other.affinity > 0 && overlaps(x.Start, x.End, y.Start, y.End) > 0 {
+					weaker = true
+					break
+				}
 			}
-			return x.overlap > y.overlap
+			if !weaker {
+				eligible = append(eligible, m)
+			}
+		}
+		matches[i] = eligible
+		// Prefer an exact turn, then a phrase, then a matching word.
+		// Break timing ties independently of reference input order.
+		slices.SortFunc(matches[i], func(x, y match) int {
+			j, k := x.excerpt, y.excerpt
+			return cmp.Or(
+				cmp.Compare(y.affinity, x.affinity), cmp.Compare(y.gain, x.gain),
+				cmp.Compare(y.overlap, x.overlap), cmp.Compare(need[k], need[j]),
+				cmp.Compare(excerpts[j].Start, excerpts[k].Start),
+				cmp.Compare(excerpts[j].End, excerpts[k].End),
+				strings.Compare(phrases[j], phrases[k]),
+				strings.Compare(excerpts[j].Speaker, excerpts[k].Speaker),
+			)
 		})
-		fromSource[i] = addEdge(0, 1+i, u.words)
+		fromSource[i] = addEdge(0, 1+i, 1)
 		for k := range matches[i] {
 			m := &matches[i][k]
 			j := m.excerpt
 			node := 1 + nU + j
-			m.edge = addEdge(1+i, node, u.words)
+			m.edge = addEdge(1+i, node, 1)
 			n := min(adj[0][fromSource[i]].cap, adj[node][toSink[j]].cap)
 			if n == 0 {
 				continue
@@ -463,7 +505,7 @@ func allocateCoverage(excerpts []Excerpt, units []speechUnit, gaps []Span) (word
 			continue
 		}
 		for k, m := range matches[i] {
-			used := u.words - adj[1+i][m.edge].cap
+			used := 1 - adj[1+i][m.edge].cap
 			// Extra words still count for timing, but only on one turn.
 			if k == 0 {
 				used += adj[0][fromSource[i]].cap

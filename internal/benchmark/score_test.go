@@ -480,6 +480,7 @@ func TestSpeechCrossingControls(t *testing.T) {
 			{"boundary", Segment{End: 36, Text: real + " pay", Words: []Word{aligned[0], {W: "pay", Start: 20}}}, true},
 			{"touching", Segment{End: 20, Text: real}, false},
 			{"trailing padding", Segment{End: 36, Text: real, Words: aligned[:1]}, false},
+			{"midpoint in padding", Segment{Start: 15, End: 35, Text: real, Words: []Word{{W: real, Start: 15, End: 19}}}, false},
 		} {
 			t.Run(control+"/"+tc.name, func(t *testing.T) {
 				s := ScoreSample(ref, Hypothesis{Segments: []Segment{tc.seg}}, Capabilities{}, testScoring)
@@ -508,11 +509,53 @@ func TestInvalidAlignmentCannotInventTimingAnchor(t *testing.T) {
 	if !math.IsInf(nearestAnchor(h, Anchor{Word: "invented", Time: 1}), 1) {
 		t.Fatal("credited timing for word absent from transcript")
 	}
+	if got := nearestAnchor(h, Anchor{Word: "two", Time: 5}); got != 5 {
+		t.Fatalf("invalid alignment hid existing word, got %v", got)
+	}
 }
 
 func TestSpeechRequiresNonzeroSegment(t *testing.T) {
 	s := ScoreSample(twoSpeakerRef(), Hypothesis{Segments: []Segment{{Start: 63, End: 63, Text: "ghost"}}}, Capabilities{}, testScoring)
 	if !strings.Contains(strings.Join(s.Disqualify, " "), "broken citation") {
 		t.Fatal(s)
+	}
+}
+
+func TestAsymmetricOverlapCoverage(t *testing.T) {
+	a := Excerpt{Start: 0, End: 10, Speaker: "A", Text: "one two three four"}
+	b := Excerpt{Start: 0, End: 10, Speaker: "B", Text: "alpha beta gamma delta epsilon zeta eta theta iota kappa"}
+	for _, reverse := range []bool{false, true} {
+		ref := Reference{DurationSec: 10, Speakers: 2, Excerpts: []Excerpt{a, b}}
+		if reverse {
+			ref.Excerpts[0], ref.Excerpts[1] = ref.Excerpts[1], ref.Excerpts[0]
+		}
+		for _, timed := range []bool{false, true} {
+			for name, segs := range map[string][]Segment{
+				"long only":  {{End: 10, Speaker: "x", Text: b.Text}},
+				"short only": {{End: 10, Speaker: "y", Text: a.Text}},
+				"combined":   {{End: 10, Text: b.Text + " " + a.Text}},
+				"interleaved": {
+					{End: 5, Speaker: "x", Text: "alpha beta gamma delta epsilon"},
+					{End: 5, Speaker: "y", Text: "one two"},
+					{Start: 5, End: 10, Speaker: "y", Text: "three four"},
+					{Start: 5, End: 10, Speaker: "x", Text: "zeta eta theta iota kappa"},
+				},
+			} {
+				if timed {
+					for i, seg := range segs {
+						tokens := strings.Fields(seg.Text)
+						for j, word := range tokens {
+							at := seg.Start + (seg.End-seg.Start)*float64(j)/float64(len(tokens))
+							segs[i].Words = append(segs[i].Words, Word{W: word, Start: at})
+						}
+					}
+				}
+				s := ScoreSample(ref, Hypothesis{Segments: segs}, Capabilities{Speakers: true}, testScoring)
+				missing := strings.HasSuffix(name, "only")
+				if (s.HiddenOmission > 0) != missing || (len(s.Disqualify) > 0) != missing || (missing && s.Categories[CatReliable] != 50) || (!missing && s.Categories[CatReliable] != 100) {
+					t.Errorf("%s reversed=%v timed=%v hidden=%d reliability=%v reasons=%v", name, reverse, timed, s.HiddenOmission, s.Categories[CatReliable], s.Disqualify)
+				}
+			}
+		}
 	}
 }

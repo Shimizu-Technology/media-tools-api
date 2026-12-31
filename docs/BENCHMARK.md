@@ -84,8 +84,11 @@ scores accept it while inspection keeps the verbatim reference. A standalone
 
 Each output word contributes once to WER/entity scoring when it falls inside
 any audible checked excerpt, and each word can support at most one audible
-reference excerpt for coverage. Across exact or partial overlapping speaker
-turns, a single speaker's words cannot satisfy both speakers' coverage.
+reference excerpt for coverage. For simultaneous turns, a word matching
+one speaker's reference cannot fill a turn that lacks that word. The scorer
+prefers a matching full turn, then a phrase, then a token. Shared words and
+recognition errors can be ambiguous. Inspect overlapping turns manually,
+especially if speakers repeat each other or labels are missing.
 
 When complete word-level timestamps are present on a segment, words are
 assigned to the checked windows they fall in. When word-level timestamps are
