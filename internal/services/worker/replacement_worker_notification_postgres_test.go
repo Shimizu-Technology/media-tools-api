@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -287,23 +288,32 @@ func TestWorkerRetryNotificationsFollowReplacementDecision(t *testing.T) {
 	if len(payloads) != 2 {
 		t.Fatalf("delivery payloads = %d, want 2", len(payloads))
 	}
-	for i, want := range []struct {
+	// Deliveries are dispatched asynchronously, so match by revision rather
+	// than by delivery order. Sorting keeps a missing or duplicated
+	// publication visible.
+	type published struct {
 		text     string
 		revision int64
-	}{{first, 1}, {replacement, 2}} {
+	}
+	gotPayloads := make([]published, 0, len(payloads))
+	for i, payload := range payloads {
 		var envelope struct {
 			Data struct {
 				TranscriptText string `json:"transcript_text"`
 				SourceRevision int64  `json:"source_revision"`
 			} `json:"data"`
 		}
-		if err := json.Unmarshal([]byte(payloads[i]), &envelope); err != nil {
+		if err := json.Unmarshal([]byte(payload), &envelope); err != nil {
 			t.Fatalf("decode payload %d: %v", i, err)
 		}
-		// The committed row carries the advanced revision; the worker's
-		// in-memory copy would not.
-		if envelope.Data.TranscriptText != want.text || envelope.Data.SourceRevision != want.revision {
-			t.Fatalf("payload %d = text %q revision %d, want %q revision %d", i, envelope.Data.TranscriptText, envelope.Data.SourceRevision, want.text, want.revision)
+		gotPayloads = append(gotPayloads, published{envelope.Data.TranscriptText, envelope.Data.SourceRevision})
+	}
+	sort.Slice(gotPayloads, func(i, j int) bool { return gotPayloads[i].revision < gotPayloads[j].revision })
+	// The committed row carries the advanced revision; the worker's
+	// in-memory copy would not.
+	for i, want := range []published{{first, 1}, {replacement, 2}} {
+		if gotPayloads[i] != want {
+			t.Fatalf("payloads = %+v, want one each of %+v and %+v", gotPayloads, published{first, 1}, published{replacement, 2})
 		}
 	}
 }

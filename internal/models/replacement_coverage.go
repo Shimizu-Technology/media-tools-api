@@ -248,31 +248,38 @@ func (a *AudioTranscription) HasUsableTranscript() bool {
 	return a.Status == "completed" || a.Status == "failed"
 }
 
-// Speech retention thresholds. Whisper's segment timestamps and pause
-// boundaries shift between runs, so short pauses are bridged and only a
-// sizeable uncovered span counts as lost speech. A span only counts when the
-// earlier segments put real speech in it: an earlier segment stretched over
-// silence, or a hallucination such as "Thank you." over music, spreads few
-// words across many seconds, and a retry that drops it is not losing speech.
-// Word counts catch losses on recordings without timestamps.
+// Speech retention. A retry can look complete while dropping speech the
+// earlier transcript held: repeat cleanup removes segments without declaring
+// a gap, and Whisper can put filler over real speech. Timestamps and pause
+// boundaries also shift between runs, so every rule is judged by the earlier
+// words a stretch held and whether the retry kept them nearby, not by time
+// alone.
 const (
+	// Earlier pauses shorter than this count as speaking time.
 	speechPauseBridgeSeconds = 5.0
-	// One uncovered span this long, with real earlier speech in it, rejects.
+	// One uncovered span this long, holding real earlier words the retry
+	// did not keep nearby, rejects.
 	minLostSpeechSeconds = 8.0
-	// Uncovered slivers shorter than this are timestamp jitter, not loss.
-	minCountedLostSeconds = 2.0
 	// Earlier words per second inside an uncovered span for it to count as
 	// speech. Conversational speech runs at roughly two to three; a segment
 	// stretched over silence or a "Thank you." hallucination runs well under one.
 	minLostSpeechWordsPerSecond = 0.75
-	// Many shorter uncovered spans together reject once they held this share
-	// of the earlier transcript's timed words.
+	// Words that leave an uncovered span may reappear in the retry a few
+	// seconds away (a pause split out of a long segment, shifted boundaries).
+	// Only a shortfall of words over the span plus this much context on each
+	// side counts as loss, and it must be at least half the span's words.
+	lostSpeechContextSeconds  = 15.0
+	minLostSpeechShortfallPct = 0.5
+	// Many shorter losses together reject once they held this share of the
+	// earlier transcript's timed words.
 	maxLostSpeechShare = 0.15
 	minLostWords       = 5
 	// A retry can also keep the time covered while losing the words, for
 	// example a filler phrase over a full 30s segment. Sliding windows compare
 	// earlier and new words over the same stretch of time: a window with
 	// steady earlier speech collapses when the retry keeps under 30% of it.
+	// Recordings with under one window of speech skip this rule; their word
+	// totals and uncovered spans already decide.
 	speechWindowSeconds           = 30.0
 	speechWindowStepSeconds       = 10.0
 	minWindowSpeechWordsPerSecond = 1.0
@@ -283,22 +290,29 @@ const (
 	// row is a loop, not speech a retry must keep.
 	storedRepeatRunMin          = 16
 	storedRepeatPhraseWordLimit = 8
+	// Scripts written without spaces count this many characters as a word,
+	// so Japanese, Chinese or Thai speech is not mistaken for silence.
+	unspacedRunesPerWord = 2.0
 )
 
 // EvaluateSpeechRetention rejects a retry that dropped earlier speech without
-// declaring a gap (#150). The worker removes repeated or hallucinated segments
-// without recording a missing range, so a candidate can look complete while
-// covering only a fraction of the earlier speaking time. It compares the time
-// spans the earlier and new segments cover, weighted by the earlier words in
-// each uncovered span, and the word counts. Call it only when an earlier
-// usable transcript exists.
+// declaring a gap (#150). Call it only when an earlier usable transcript
+// exists. priorWords and candidateWords are the stored word counts.
+//
+// Known limits: an earlier transcript without timestamps is judged by word
+// counts alone, so a correct retry of an untimed stored loop can still be
+// rejected; filler over less than about 20s of steady speech can pass; and
+// stored loops shorter than storedRepeatRunMin, or inside one segment, still
+// count as speech.
 func EvaluateSpeechRetention(priorWords int, priorSegments []MediaSegment, candidateWords int, candidateSegments []MediaSegment) ReplacementCoverageDecision {
 	// Compare against the earlier transcript without any stored loop, so a
 	// retry that correctly drops a hallucination is not "losing speech".
 	priorSegments, loopWords := dropStoredRepeatLoops(priorSegments)
 	priorWords = max(priorWords-loopWords, 0)
 	priorSpeech := speechIntervals(priorSegments)
-	candidateSpeech := speechIntervals(candidateSegments)
+	// Only the earlier speech is bridged. Bridging the candidate too would
+	// fill its short gaps and hide speech it dropped a few seconds at a time.
+	candidateSpeech := timedIntervals(candidateSegments)
 	if len(priorSpeech) > 0 && len(candidateSpeech) == 0 {
 		// Replacing timed segments with untimed text would silently remove
 		// seeking and timestamped citations.
@@ -308,38 +322,11 @@ func EvaluateSpeechRetention(priorWords int, priorSegments []MediaSegment, candi
 		}
 	}
 	if len(priorSpeech) > 0 {
-		priorTimedWords := 0
-		for _, segment := range priorSegments {
-			if _, _, ok := segmentSeconds(segment); ok {
-				priorTimedWords += len(strings.Fields(segment.Text))
-			}
-		}
-		var single, counted []OmittedAudioRange
-		lostWords, lostSeconds := 0.0, 0.0
-		for _, span := range subtractOmittedRanges(priorSpeech, candidateSpeech, coverageIntervalEpsilon) {
-			duration := span.End - span.Start
-			if duration < minCountedLostSeconds {
-				continue
-			}
-			words := priorWordsWithin(priorSegments, span)
-			if words < minLostSpeechWordsPerSecond*duration {
-				continue
-			}
-			lost := OmittedAudioRange{Start: span.Start, End: span.End}
-			counted = append(counted, lost)
-			lostWords += words
-			lostSeconds += duration
-			if duration >= minLostSpeechSeconds && words >= minLostWords {
-				single = append(single, lost)
-			}
-		}
-		reject := single
-		if len(reject) == 0 && lostSeconds >= minLostSpeechSeconds && lostWords >= minLostWords &&
-			lostWords >= maxLostSpeechShare*float64(priorTimedWords) {
-			reject = counted
-		}
-		if len(reject) == 0 {
-			reject = collapsedSpeechWindows(priorSegments, priorSpeech[len(priorSpeech)-1].End, candidateSegments)
+		prior := newTimedWordIndex(priorSegments)
+		candidate := newTimedWordIndex(candidateSegments)
+		reject := lostSpeechSpans(prior, candidate, priorSpeech, candidateSpeech)
+		if len(reject) == 0 && priorSpeech[len(priorSpeech)-1].End >= speechWindowSeconds {
+			reject = collapsedSpeechWindows(prior, candidate, priorSpeech[len(priorSpeech)-1].End)
 		}
 		if len(reject) > 0 {
 			return ReplacementCoverageDecision{
@@ -364,35 +351,143 @@ func EvaluateSpeechRetention(priorWords int, priorSegments []MediaSegment, candi
 	return ReplacementCoverageDecision{Accepted: true}
 }
 
-// collapsedSpeechWindows returns the stretches where the earlier transcript
-// had steady speech and the candidate kept under minWindowKeptShare of its
-// words, merged into ranges.
-func collapsedSpeechWindows(priorSegments []MediaSegment, speechEnd float64, candidateSegments []MediaSegment) []OmittedAudioRange {
-	var starts []float64
-	if speechEnd <= speechWindowSeconds {
-		starts = []float64{0}
-	} else {
-		for start := 0.0; start+speechWindowSeconds < speechEnd; start += speechWindowStepSeconds {
-			starts = append(starts, start)
-		}
-		starts = append(starts, speechEnd-speechWindowSeconds)
-	}
-	var collapsed []OmittedAudioRange
-	for _, start := range starts {
-		window := OmittedAudioRange{Start: start, End: math.Min(start+speechWindowSeconds, speechEnd)}
-		earlier := priorWordsWithin(priorSegments, window)
-		if earlier < minLostWords || earlier < minWindowSpeechWordsPerSecond*(window.End-window.Start) {
+// lostSpeechSpans returns the earlier speaking time the candidate does not
+// cover and did not make up nearby: one such span of minLostSpeechSeconds,
+// or all of them once together they held maxLostSpeechShare of the earlier
+// words.
+func lostSpeechSpans(prior, candidate timedWordIndex, priorSpeech, candidateSpeech []OmittedAudioRange) []OmittedAudioRange {
+	var single, counted []OmittedAudioRange
+	lostWords, lostSeconds := 0.0, 0.0
+	for _, span := range subtractOmittedRanges(priorSpeech, candidateSpeech, coverageIntervalEpsilon) {
+		duration := span.End - span.Start
+		words := prior.within(span.Start, span.End)
+		if words < minLostSpeechWordsPerSecond*duration {
 			continue
 		}
-		if priorWordsWithin(candidateSegments, window) < minWindowKeptShare*earlier {
-			collapsed = append(collapsed, window)
+		from, to := span.Start-lostSpeechContextSeconds, span.End+lostSpeechContextSeconds
+		shortfall := prior.within(from, to) - candidate.within(from, to)
+		if shortfall < minLostSpeechShortfallPct*words {
+			continue
+		}
+		lost := math.Min(words, shortfall)
+		counted = append(counted, OmittedAudioRange{Start: span.Start, End: span.End})
+		lostWords += lost
+		lostSeconds += duration
+		if duration >= minLostSpeechSeconds && lost >= minLostWords {
+			single = append(single, OmittedAudioRange{Start: span.Start, End: span.End})
+		}
+	}
+	if len(single) > 0 {
+		return single
+	}
+	if lostSeconds >= minLostSpeechSeconds && lostWords >= minLostWords && lostWords >= maxLostSpeechShare*prior.total {
+		return counted
+	}
+	return nil
+}
+
+// collapsedSpeechWindows returns the stretches where the earlier transcript
+// had steady speech and the candidate kept under minWindowKeptShare of its
+// words, merged into ranges. speechEnd is at least speechWindowSeconds.
+func collapsedSpeechWindows(prior, candidate timedWordIndex, speechEnd float64) []OmittedAudioRange {
+	starts := []float64{}
+	for start := 0.0; start+speechWindowSeconds < speechEnd; start += speechWindowStepSeconds {
+		starts = append(starts, start)
+	}
+	starts = append(starts, speechEnd-speechWindowSeconds)
+	var collapsed []OmittedAudioRange
+	for _, start := range starts {
+		end := start + speechWindowSeconds
+		earlier := prior.within(start, end)
+		if earlier < minLostWords || earlier < minWindowSpeechWordsPerSecond*speechWindowSeconds {
+			continue
+		}
+		if candidate.within(start, end) < minWindowKeptShare*earlier {
+			collapsed = append(collapsed, OmittedAudioRange{Start: start, End: end})
 		}
 	}
 	return mergeOmittedRanges(collapsed)
 }
 
-// dropStoredRepeatLoops keeps one copy of each long run of a repeated short
-// phrase and reports how many words the dropped copies held.
+// timedWords is one timed segment's span and estimated word count.
+type timedWords struct {
+	start, end, words float64
+}
+
+// timedWordIndex answers "how many words fall between two times" for a set
+// of timed segments, giving each segment's words to the range in proportion
+// to their overlap. Segments are sorted by start once, so each query only
+// visits segments that can overlap it.
+type timedWordIndex struct {
+	segments    []timedWords
+	maxDuration float64
+	total       float64
+}
+
+func newTimedWordIndex(segments []MediaSegment) timedWordIndex {
+	index := timedWordIndex{segments: make([]timedWords, 0, len(segments))}
+	for _, segment := range segments {
+		start, end, ok := segmentSeconds(segment)
+		if !ok {
+			continue
+		}
+		words := segmentWordUnits(segment.Text)
+		index.segments = append(index.segments, timedWords{start: start, end: end, words: words})
+		index.maxDuration = math.Max(index.maxDuration, end-start)
+		index.total += words
+	}
+	sort.Slice(index.segments, func(i, j int) bool { return index.segments[i].start < index.segments[j].start })
+	return index
+}
+
+func (index timedWordIndex) within(from, to float64) float64 {
+	first := sort.Search(len(index.segments), func(i int) bool {
+		return index.segments[i].start >= from-index.maxDuration
+	})
+	total := 0.0
+	for _, segment := range index.segments[first:] {
+		if segment.start >= to {
+			break
+		}
+		overlap := math.Min(segment.end, to) - math.Max(segment.start, from)
+		if overlap > 0 {
+			total += segment.words * overlap / (segment.end - segment.start)
+		}
+	}
+	return total
+}
+
+// segmentWordUnits counts words, treating each unspacedRunesPerWord
+// characters of a script written without spaces as one word.
+func segmentWordUnits(text string) float64 {
+	unspaced := 0
+	words := 0
+	inWord := false
+	for _, r := range text {
+		switch {
+		case isUnspacedScript(r):
+			unspaced++
+			inWord = false
+		case unicode.IsSpace(r):
+			inWord = false
+		default:
+			if !inWord {
+				words++
+				inWord = true
+			}
+		}
+	}
+	return float64(words) + float64(unspaced)/unspacedRunesPerWord
+}
+
+func isUnspacedScript(r rune) bool {
+	return unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Thai, unicode.Lao, unicode.Khmer, unicode.Myanmar)
+}
+
+// dropStoredRepeatLoops removes each long run of a repeated short phrase and
+// reports how many stored words (as word_count counts them) the run held.
+// The whole run goes: keeping one copy would leave a stretch of hallucinated
+// text the retry is then blamed for dropping.
 func dropStoredRepeatLoops(segments []MediaSegment) ([]MediaSegment, int) {
 	kept := make([]MediaSegment, 0, len(segments))
 	dropped := 0
@@ -403,8 +498,7 @@ func dropStoredRepeatLoops(segments []MediaSegment) ([]MediaSegment, int) {
 			j++
 		}
 		if key != "" && j-i >= storedRepeatRunMin && len(strings.Fields(key)) <= storedRepeatPhraseWordLimit {
-			kept = append(kept, segments[i])
-			for _, segment := range segments[i+1 : j] {
+			for _, segment := range segments[i:j] {
 				dropped += len(strings.Fields(segment.Text))
 			}
 		} else {
@@ -423,24 +517,6 @@ func segmentKeyWords(text string) []string {
 	})
 }
 
-// priorWordsWithin estimates how many earlier words fall inside span, giving
-// each timed segment's words to the span in proportion to their overlap.
-func priorWordsWithin(segments []MediaSegment, span OmittedAudioRange) float64 {
-	total := 0.0
-	for _, segment := range segments {
-		start, end, ok := segmentSeconds(segment)
-		if !ok {
-			continue
-		}
-		overlap := math.Min(end, span.End) - math.Max(start, span.Start)
-		if overlap <= 0 {
-			continue
-		}
-		total += float64(len(strings.Fields(segment.Text))) * overlap / (end - start)
-	}
-	return total
-}
-
 // segmentSeconds returns a segment's span in seconds when its timestamps are
 // usable.
 func segmentSeconds(segment MediaSegment) (float64, float64, bool) {
@@ -450,10 +526,10 @@ func segmentSeconds(segment MediaSegment) (float64, float64, bool) {
 	return float64(*segment.StartMS) / 1000, float64(*segment.EndMS) / 1000, true
 }
 
-// speechIntervals merges timestamped segments into speaking spans in seconds,
-// bridging pauses shorter than speechPauseBridgeSeconds. Segments without
-// usable timestamps are ignored.
-func speechIntervals(segments []MediaSegment) []OmittedAudioRange {
+// timedIntervals merges overlapping timestamped segments into spans in
+// seconds without bridging pauses. Segments without usable timestamps are
+// ignored.
+func timedIntervals(segments []MediaSegment) []OmittedAudioRange {
 	spans := make([]OmittedAudioRange, 0, len(segments))
 	for _, segment := range segments {
 		start, end, ok := segmentSeconds(segment)
@@ -462,7 +538,13 @@ func speechIntervals(segments []MediaSegment) []OmittedAudioRange {
 		}
 		spans = append(spans, OmittedAudioRange{Start: start, End: end})
 	}
-	merged := mergeOmittedRanges(spans)
+	return mergeOmittedRanges(spans)
+}
+
+// speechIntervals merges timestamped segments into speaking spans in seconds,
+// bridging pauses shorter than speechPauseBridgeSeconds.
+func speechIntervals(segments []MediaSegment) []OmittedAudioRange {
+	merged := timedIntervals(segments)
 	if len(merged) == 0 {
 		return nil
 	}

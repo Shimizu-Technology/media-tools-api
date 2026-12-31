@@ -329,7 +329,8 @@ func (db *DB) CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome(
 		var priorSegments []models.MediaSegment
 		if err := tx.SelectContext(ctx, &priorSegments, `
 			SELECT start_ms, end_ms, text FROM media_segments
-			WHERE item_type = 'audio' AND item_id = $1`, audio.ID); err != nil {
+			WHERE item_type = 'audio' AND item_id = $1
+			ORDER BY ordinal`, audio.ID); err != nil {
 			return AudioCompletionOutcome{}, fmt.Errorf("load prior audio segments: %w", err)
 		}
 		retention := models.EvaluateSpeechRetention(prior.WordCount, priorSegments, audio.WordCount, segments)

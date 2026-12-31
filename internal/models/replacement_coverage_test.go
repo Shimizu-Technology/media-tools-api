@@ -321,6 +321,54 @@ func TestEvaluateSpeechRetention(t *testing.T) {
 		storedLoop = append(storedLoop, textSeg(60+float64(i*3), 63+float64(i*3), "Thank you for watching."))
 	}
 	firstMinute := storedLoop[:6]
+	// 100s of speech at 2 words per second, and a retry that keeps 6s of
+	// every 10s: each 4s gap is short enough to look like a pause.
+	twoHundred := make([]MediaSegment, 0, 10)
+	fragmented := make([]MediaSegment, 0, 11)
+	for i := 0; i < 10; i++ {
+		twoHundred = append(twoHundred, textSeg(float64(i*10), float64(i*10+10), words(20)))
+		fragmented = append(fragmented, textSeg(float64(i*10), float64(i*10+6), words(12)))
+	}
+	fragmented = append(fragmented, textSeg(99, 100, words(2)))
+	// steadyRun builds n contiguous segments of length seconds holding w words.
+	steadyRun := func(n int, length float64, w int) []MediaSegment {
+		out := make([]MediaSegment, 0, n)
+		for i := 0; i < n; i++ {
+			out = append(out, textSeg(float64(i)*length, float64(i+1)*length, words(w)))
+		}
+		return out
+	}
+	// Five minutes at 2.5 words per second; the retry drops one 10s segment.
+	// Under 15% of the words and every window keeps over 30%, so only the
+	// single-span rule can catch it.
+	fiveSteady := steadyRun(30, 10, 25)
+	oneSpanLost := append(append([]MediaSegment{}, fiveSteady[:10]...), fiveSteady[11:]...)
+	// Two minutes in 12s segments of 30 words; the retry keeps the first 6s
+	// and 15 words of each. No span reaches 8s, every window keeps over 30%
+	// and half the words remain, so only the cumulative rule can catch it.
+	twelves := steadyRun(10, 12, 30)
+	halfEach := make([]MediaSegment, 0, 10)
+	for i := 0; i < 10; i++ {
+		halfEach = append(halfEach, textSeg(float64(i*12), float64(i*12+6), words(15)))
+	}
+	// A retry splits a 9s pause out of one long earlier segment and keeps
+	// every word: the words left the gap but stayed nearby.
+	splitPrior := []MediaSegment{textSeg(0, 30, words(75)), textSeg(30, 55, words(40)), textSeg(55, 85, words(75))}
+	splitRetry := []MediaSegment{textSeg(0, 30, words(75)), textSeg(30, 38, words(20)), textSeg(47, 55, words(20)), textSeg(55, 85, words(75))}
+	// Ten minutes of Japanese in 3s segments (16 characters each, no spaces);
+	// the retry keeps only the first 315s.
+	japanese := make([]MediaSegment, 0, 200)
+	sentences := []string{"今日は会議の議題について話します", "来週までに予算の案をまとめます"}
+	for i := 0; i < 200; i++ {
+		// Alternating sentences, so no run looks like a stored loop.
+		japanese = append(japanese, textSeg(float64(i*3), float64(i*3+3), sentences[i%2]))
+	}
+	// A minute of speech, then a stored loop of an 8-word phrase in 10s
+	// segments; the retry keeps only the minute.
+	longPhraseLoop := append([]MediaSegment{}, storedLoop[:6]...)
+	for i := 0; i < 20; i++ {
+		longPhraseLoop = append(longPhraseLoop, textSeg(60+float64(i*10), 70+float64(i*10), "Thank you so much for watching this video."))
+	}
 	for _, tc := range []struct {
 		name       string
 		priorWords int
@@ -341,6 +389,18 @@ func TestEvaluateSpeechRetention(t *testing.T) {
 		{"untimed candidate replacing timed segments", 78, prior, nil, 70, false, "without timestamps"},
 		{"filler over full segments keeps the time but not the words", 750, fiveMinutes, filler, 458, false, "2:30–4:30"},
 		{"retry fixes an earlier stored loop", 310, storedLoop, firstMinute, 150, true, ""},
+		{"speech dropped a few seconds at a time", 200, twoHundred, fragmented, 122, false, "left out speech"},
+		{"one lost span in a long recording", 750, fiveSteady, oneSpanLost, 725, false, "1:40–1:50"},
+		{"short losses add up", 300, twelves, halfEach, 150, false, "left out speech"},
+		{"a split-out pause keeps every word", 190, splitPrior, splitRetry, 190, true, ""},
+		{"short memo with a stretched retry segment", 20, []MediaSegment{textSeg(0, 8, words(20))}, []MediaSegment{textSeg(0, 29.98, words(20))}, 20, true, ""},
+		// Under one window of earlier speech, a retry whose last segment runs
+		// on through trailing silence keeps every word.
+		{"short recording with retry stretched over trailing silence", 60, []MediaSegment{textSeg(0, 25, words(60))}, []MediaSegment{textSeg(0, 100, words(60))}, 60, true, ""},
+		{"short memo shifted past leading silence", 6, []MediaSegment{textSeg(0, 2.5, words(6))}, []MediaSegment{textSeg(2.6, 5, words(6))}, 6, true, ""},
+		{"unspaced script losing most of a recording", 200, japanese, japanese[:105], 105, false, "left out speech"},
+		{"retry drops a whole stored loop of a long phrase", 310, longPhraseLoop, firstMinute, 150, true, ""},
+		{"pauses both runs heard are not loss", 45, []MediaSegment{textSeg(0, 10, words(15)), textSeg(14, 24, words(15)), textSeg(28, 38, words(15))}, []MediaSegment{textSeg(0, 9.5, words(15)), textSeg(14.5, 24, words(15)), textSeg(28, 37.5, words(15))}, 45, true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := EvaluateSpeechRetention(tc.priorWords, tc.prior, tc.words, tc.segments)
