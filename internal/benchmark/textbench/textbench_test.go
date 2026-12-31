@@ -270,7 +270,7 @@ func TestScoreCaseCitationsAbstentionAndWordsUnchanged(t *testing.T) {
 	badCite := good
 	badCite.Summary = &CitedClaim{Text: "Approved budget is $4,850 due May 19.", Citations: []string{"nonexistent", "s2"}}
 	scBad := ScoreCase(sp, ref, badCite)
-	if !hasPrefix(scBad.Disqualify, "broken_citation_ids:") || !hasPrefix(scBad.Disqualify, "cited_forbidden_or_superseded_evidence:") {
+	if scBad.MatchedFacts != 0 || !hasPrefix(scBad.Disqualify, "broken_citation_ids:") || !hasPrefix(scBad.Disqualify, "cited_forbidden_or_superseded_evidence:") {
 		t.Fatalf("expected broken + forbidden citation disqualifiers, got %+v", scBad.Disqualify)
 	}
 
@@ -642,6 +642,9 @@ func TestReplayIncludesEveryRecordedAttempt(t *testing.T) {
 				t.Fatal("missing test case")
 			}
 			extra := map[string]any{"status": "failed", "actual_model": "unplanned", "source_sha256": cs.SourceSHA256, "cost_micro_usd": 9000, "elapsed_ms": 5900}
+			if tc.name == "after-success" {
+				extra["source_sha256"] = strings.Repeat("f", 64)
+			}
 			data, err := json.Marshal(extra)
 			if err != nil {
 				t.Fatal(err)
@@ -654,6 +657,9 @@ func TestReplayIncludesEveryRecordedAttempt(t *testing.T) {
 				t.Fatal(err)
 			}
 			r := ins.Run
+			if tc.name == "after-success" && (!r.InputMismatch || !hasPrefix(r.Flags, "source digest mismatch at attempt 2")) {
+				t.Errorf("missing trailing diagnostic: %v", r.Flags)
+			}
 			if r.Status != RunInvalidSequence || r.Attempts != 2 || r.CostMicro == nil || *r.CostMicro != 11200 || r.ExtraMs != 7300 || r.FirstPass || r.HumanReview != nil || r.Score != nil || ins.Payload != nil {
 				t.Fatalf("unexpected replay: %+v", r)
 			}
@@ -770,5 +776,85 @@ func TestRetryAfterMismatchPreservesBothFindings(t *testing.T) {
 	c := rep.Splits[0].Candidates[0]
 	if c.InputMismatches != 1 || !hasPrefix(c.Disqualified, "ITEM-QA: comparable_input_mismatch") || !hasPrefix(c.Disqualified, "ITEM-QA: invalid_attempt_sequence") {
 		t.Fatalf("mismatches=%d exclusions=%v", c.InputMismatches, c.Disqualified)
+	}
+}
+
+func TestBlankClaimCannotHideBrokenCitation(t *testing.T) {
+	m := loadSynthetic(t)
+	dir, _ := copySynthetic(t)
+	m.Dir = dir
+	path := filepath.Join(dir, "outputs", "cand-stronger", "ITEM-QA", "r1-a1.json")
+	digest := writeMutatedManifest(t, path, func(doc map[string]any) {
+		doc["output"].(map[string]any)["summary"] = map[string]any{"text": " ", "citations": []string{"unknown"}}
+	})
+	writeMutatedManifest(t, filepath.Join(dir, "reviews", "cand-stronger", "ITEM-QA.r1.json"), func(doc map[string]any) { doc["attempt_sha256"] = digest })
+	ins, err := Inspect(m, "cand-stronger", "ITEM-QA", 1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ins.Run.HumanReview == nil || !ins.Run.HumanReview.Passed() {
+		t.Fatal("expected a matching passing review")
+	}
+	sc := ins.Run.Score
+	if sc.Categories[CatCitations] == 100 || !hasPrefix(sc.Disqualify, "broken_citation_ids:") || !hasPrefix(sc.Disqualify, "blank_claim") {
+		t.Errorf("scored blank summary with broken citation: %+v", sc)
+	}
+	rep, err := Run(m, RunOptions{Split: SplitDev, Clock: fixedClock{testNow}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range rep.Splits[0].Candidates {
+		if c.ID == "cand-stronger" && (c.Eligible || !hasPrefix(c.Disqualified, "ITEM-QA: broken_citation_ids:")) {
+			t.Fatal("review overrode broken citation")
+		}
+	}
+}
+
+func TestClaimsStayWithinTask(t *testing.T) {
+	sp := SourcePack{Items: []SourceItem{
+		{ItemID: "one", Segments: []EvidenceSegment{{ID: "a", Text: "Alpha"}}},
+		{ItemID: "two", Segments: []EvidenceSegment{{ID: "b", Text: "Beta"}}},
+	}}
+	a := CitedClaim{Text: "Alpha", Citations: []string{"a"}}
+	b := CitedClaim{Text: "Beta", Citations: []string{"b"}}
+	for _, tc := range []struct {
+		task   string
+		output TextPayload
+	}{
+		{TaskSummary, TextPayload{Summary: &a, Answer: &b}},
+		{TaskItemQA, TextPayload{Answer: &a, Title: "Beta"}},
+		{TaskItemQA, TextPayload{Answer: &a, Decisions: []CitedClaim{b}}},
+		{TaskCollectionQA, TextPayload{Answer: &a, KeyPoints: []CitedClaim{b}}},
+		{TaskTitle, TextPayload{Title: "Title", Answer: &CitedClaim{Citations: []string{"bad"}}}},
+	} {
+		sc := ScoreCase(sp, Reference{Task: tc.task}, tc.output)
+		if len(sc.Disqualify) == 0 || sc.Categories[CatCitations] == 100 {
+			t.Errorf("%s credited unrelated claims: %+v", tc.task, sc)
+		}
+	}
+}
+
+func TestSourceCountMatchesTask(t *testing.T) {
+	for _, code := range []string{"ITEM-QA", "J1-SUM", "J1-TTL", "COLL-QA"} {
+		t.Run(code, func(t *testing.T) {
+			m := loadSynthetic(t)
+			dir, _ := copySynthetic(t)
+			m.Dir = dir
+			cs, ok := m.Case(code)
+			if !ok {
+				t.Fatal("missing case")
+			}
+			cs.SourceSHA256 = writeMutatedManifest(t, filepath.Join(dir, cs.SourcePath), func(doc map[string]any) {
+				items := doc["items"].([]any)
+				if cs.Task == TaskCollectionQA {
+					doc["items"] = items[:1]
+					return
+				}
+				doc["items"] = append(items, map[string]any{"item_id": "extra", "segments": []any{map[string]any{"id": "extra-seg", "end_ms": 1000, "text": "Second recording."}}})
+			})
+			if _, err := LoadSourcePack(m, cs); !errors.Is(err, ErrManifestInvalid) {
+				t.Errorf("accepted wrong item count: %v", err)
+			}
+		})
 	}
 }

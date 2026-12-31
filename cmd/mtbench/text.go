@@ -218,6 +218,9 @@ func cmdTextShow(args []string, out io.Writer) error {
 		fmt.Fprintf(out, "\nautomated screening: citations=%.1f facts=%.1f (%d/%d) abstention=%.1f\n",
 			r.Score.Categories[textbench.CatCitations], r.Score.Categories[textbench.CatFacts],
 			r.Score.MatchedFacts, r.Score.TotalFacts, r.Score.Categories[textbench.CatAbstention])
+		if r.Score.AbstentionPending {
+			fmt.Fprintln(out, "  Abstention credit pending human review.")
+		}
 		for _, phrase := range r.Score.ReviewPhrases {
 			fmt.Fprintf(out, "  Check whether the response denies %q. A pass requires confirmed_denial=true.\n", phrase)
 		}

@@ -43,6 +43,11 @@ go run ./internal/benchmark/textbench/testdata/synthetic/gen.go
   the route. Held-out verification, scoring and inspection reject shared item IDs,
   identical meeting text and identical whole segments of six or more words across
   splits. The match is case and punctuation sensitive. Check partial overlaps and paraphrases manually.
+- **Evidence scope** requires exactly one item for a summary, title or item
+  question and at least two distinct items for a collection question.
+  Titles belong only in title results. Only the answer can supply evidence for Q&A. Summary claims belong in
+  the summary, key points, decisions and action items. An empty claim
+  with a citation still fails screening.
 - **Citations and abstention:** Material claims in summaries and Q&A must cite
   valid supplied evidence segment IDs. Broken IDs, uncited material claims,
   forbidden/superseded citations, leaked partial-status prefixes in titles,

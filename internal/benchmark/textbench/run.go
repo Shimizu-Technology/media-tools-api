@@ -277,7 +277,10 @@ func runFixture(m *Manifest, c *Candidate, cs *CaseSpec, repeat int) (runWork, e
 
 		// Invalid sequences still contribute all recorded time and cost.
 		// They cannot supply a scoreable response or reuse a prior review.
-		rw.InputMismatch = rw.InputMismatch || out.SourceSHA256 != cs.SourceSHA256
+		if out.SourceSHA256 != cs.SourceSHA256 {
+			rw.InputMismatch = true
+			rw.Flags = append(rw.Flags, fmt.Sprintf("source digest mismatch at attempt %d", attempt))
+		}
 		if terminal || attempt != i+1 || attempt > m.MaxAttempts {
 			rw.Flags = append(rw.Flags, fmt.Sprintf("invalid attempt sequence at attempt %d", attempt))
 			rw.Status = RunInvalidSequence
@@ -294,7 +297,6 @@ func runFixture(m *Manifest, c *Candidate, cs *CaseSpec, repeat int) (runWork, e
 		if rw.InputMismatch {
 			rw.Status = RunInputMismatch
 			rw.Failures = append(rw.Failures, AttemptFailure{attempt, "source_digest_mismatch", out.ActualModel, out.ActualVersion})
-			rw.Flags = append(rw.Flags, "comparable input violation: recorded source_sha256 does not match pinned case input")
 			continue
 		}
 

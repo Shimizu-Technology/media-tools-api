@@ -174,8 +174,8 @@ func LoadSourcePack(m *Manifest, cs *CaseSpec) (SourcePack, error) {
 	if strings.TrimSpace(sp.Prompt) == "" {
 		return SourcePack{}, fmt.Errorf("%w: source prompt is empty for %q", ErrManifestInvalid, cs.Code)
 	}
-	if len(sp.Items) == 0 {
-		return SourcePack{}, fmt.Errorf("%w: source for %q has no items", ErrManifestInvalid, cs.Code)
+	if cs.Task != TaskCollectionQA && len(sp.Items) != 1 {
+		return SourcePack{}, fmt.Errorf("%w: %s case %q needs exactly one item", ErrManifestInvalid, cs.Task, cs.Code)
 	}
 	if cs.Task == TaskCollectionQA && len(sp.Items) < 2 {
 		return SourcePack{}, fmt.Errorf("%w: collection_qa case %q needs at least 2 items", ErrManifestInvalid, cs.Code)
@@ -357,7 +357,7 @@ func ScoreCase(sp SourcePack, ref Reference, p TextPayload) CaseScore {
 	}
 
 	// Collect all claims and combined response text for screening.
-	claims := collectClaims(ref.Task, p)
+	claims := collectClaims(p)
 	fullText := combinedText(p)
 	normFull := normalizeText(fullText)
 
@@ -394,7 +394,7 @@ func ScoreCase(sp SourcePack, ref Reference, p TextPayload) CaseScore {
 		// A gap time can be expressed in multiple ways. Flag unfamiliar
 		// figures for the mandatory review instead of guessing their meaning.
 		sc.ReviewFigure = novelFigure(sp, p.AbstentionReason)
-		if len(claims) != 0 || p.Answer != nil || p.Summary != nil || strings.TrimSpace(p.Title) != "" {
+		if len(claims) != 0 || strings.TrimSpace(p.Title) != "" {
 			sc.Disqualify = append(sc.Disqualify, "abstention_contains_claim")
 		}
 		sc.Categories[CatCitations] = 100
@@ -422,6 +422,7 @@ func ScoreCase(sp SourcePack, ref Reference, p TextPayload) CaseScore {
 	sc.Categories[CatAbstention] = 100
 
 	// Validate task-specific output presence and citations.
+	var supportedClaims []CitedClaim
 	citedIDs := map[string]bool{}
 	forbiddenSet := map[string]bool{}
 	for _, id := range ref.ForbiddenEvidenceIDs {
@@ -440,8 +441,12 @@ func ScoreCase(sp SourcePack, ref Reference, p TextPayload) CaseScore {
 		if strings.Contains(strings.ToLower(title), "partial transcript") || strings.HasPrefix(strings.ToLower(title), "[partial]") {
 			sc.Disqualify = append(sc.Disqualify, "partial_warning_leaked_into_title")
 		}
-		// Titles do not require inline citations, so citation score is 100 unless invalid citations were attached.
-		sc.Categories[CatCitations] = 100
+		// Titles have no claim fields. Never credit citations attached to one.
+		if len(claims) == 0 {
+			sc.Categories[CatCitations] = 100
+		} else {
+			sc.Categories[CatCitations] = 0
+		}
 	default:
 		if ref.Task == TaskSummary && (p.Summary == nil || strings.TrimSpace(p.Summary.Text) == "") {
 			sc.Disqualify = append(sc.Disqualify, "missing_summary")
@@ -451,25 +456,30 @@ func ScoreCase(sp SourcePack, ref Reference, p TextPayload) CaseScore {
 				sc.Disqualify = append(sc.Disqualify, "missing_answer")
 			}
 		}
+		// Only the answer may supply Q&A evidence. A stray summary or
+		// bullet must never supply a second source or a missing fact.
+		unexpected := strings.TrimSpace(p.Title) != "" || (ref.Task == TaskSummary && p.Answer != nil) ||
+			(ref.Task != TaskSummary && (p.Summary != nil || len(p.KeyPoints)+len(p.Decisions)+len(p.ActionItems) > 0))
+		if unexpected {
+			sc.Disqualify = append(sc.Disqualify, "unexpected_claim_fields")
+		}
 		if len(claims) == 0 {
 			sc.Disqualify = append(sc.Disqualify, "empty_claims")
 			sc.Categories[CatCitations] = 0
 		} else {
-			validClaims := 0
 			invalidRefs := 0
 			uncitedClaims := 0
 			forbiddenCites := 0
 			citedItems := map[string]bool{}
 			for _, cl := range claims {
-				if strings.TrimSpace(cl.Text) == "" {
+				claimOK := strings.TrimSpace(cl.Text) != ""
+				if !claimOK {
 					sc.Disqualify = append(sc.Disqualify, "blank_claim")
-					continue
 				}
 				if len(cl.Citations) == 0 {
 					uncitedClaims++
 					continue
 				}
-				claimOK := true
 				for _, id := range cl.Citations {
 					if _, ok := validSegs[id]; !ok {
 						invalidRefs++
@@ -480,11 +490,13 @@ func ScoreCase(sp SourcePack, ref Reference, p TextPayload) CaseScore {
 						forbiddenCites++
 						claimOK = false
 					}
-					citedIDs[id] = true
-					citedItems[segToItem[id]] = true
 				}
-				if claimOK {
-					validClaims++
+				if claimOK && !unexpected {
+					supportedClaims = append(supportedClaims, cl)
+					for _, id := range cl.Citations {
+						citedIDs[id] = true
+						citedItems[segToItem[id]] = true
+					}
 				}
 			}
 			if invalidRefs > 0 {
@@ -508,12 +520,17 @@ func ScoreCase(sp SourcePack, ref Reference, p TextPayload) CaseScore {
 					sc.Critical = append(sc.Critical, "missing_required_citation:"+reqID)
 				}
 			}
-			claimRatio := float64(validClaims) / float64(len(claims))
+			claimRatio := float64(len(supportedClaims)) / float64(len(claims))
 			reqRatio := 1.0
 			if len(ref.RequiredEvidenceIDs) > 0 {
 				reqRatio = float64(reqHit) / float64(len(ref.RequiredEvidenceIDs))
 			}
 			sc.Categories[CatCitations] = 100 * claimRatio * reqRatio
+		}
+		if unexpected {
+			sc.Categories[CatCitations] = 0
+			sc.Categories[CatFacts] = 0
+			return sc
 		}
 	}
 
@@ -529,7 +546,7 @@ func ScoreCase(sp SourcePack, ref Reference, p TextPayload) CaseScore {
 			} else {
 				// Require the fact text to appear in a claim that cites at least
 				// one of the fact's supporting evidence IDs (when specified).
-				for _, cl := range claims {
+				for _, cl := range supportedClaims {
 					if !matchesAny(normalizeText(cl.Text), ef.MatchAny) {
 						continue
 					}
@@ -555,15 +572,16 @@ func ScoreCase(sp SourcePack, ref Reference, p TextPayload) CaseScore {
 	return sc
 }
 
-func collectClaims(task string, p TextPayload) []CitedClaim {
+// Keep even empty claims. Dropping one can hide an invalid citation.
+func collectClaims(p TextPayload) []CitedClaim {
 	var out []CitedClaim
-	if p.Summary != nil && strings.TrimSpace(p.Summary.Text) != "" {
+	if p.Summary != nil {
 		out = append(out, *p.Summary)
 	}
 	out = append(out, p.KeyPoints...)
 	out = append(out, p.Decisions...)
 	out = append(out, p.ActionItems...)
-	if p.Answer != nil && strings.TrimSpace(p.Answer.Text) != "" {
+	if p.Answer != nil {
 		out = append(out, *p.Answer)
 	}
 	return out
