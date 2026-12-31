@@ -304,18 +304,24 @@ const (
 // declaring a gap (#150). Call it only when an earlier usable transcript
 // exists. priorWords and candidateWords are the stored word counts.
 //
-// Known limits: an earlier transcript without timestamps is judged by word
-// counts alone, so a correct retry of an untimed stored loop can still be
-// rejected; filler over less than about 20s of steady speech can pass; and
-// stored loops shorter than storedRepeatRunMin, or inside one segment, still
-// count as speech; sparse speech just above minLostSpeechWordsPerSecond next
-// to a long pause can be rejected when a retry re-segments it; and speech
-// that moves into an earlier pause of speechPauseBridgeSeconds or more does
-// not count as kept, so a uniform shift of about a second around long pauses
-// can reject a retry that kept every word; and a small loss right beside a
-// kept split-out pause can reject a retry. Each of these fails safe: the
-// earlier transcript is kept. Segments without usable timestamps do not
-// count toward a timed retry's words.
+// Known limits. Each fails safe (the earlier transcript is kept) unless noted:
+//   - An earlier transcript without timestamps is judged by word counts
+//     alone, so a correct retry of an untimed stored loop can be rejected.
+//   - Filler over less than about 20s of steady speech can pass (not safe:
+//     the retry is accepted).
+//   - Stored loops shorter than storedRepeatRunMin, or inside one segment,
+//     still count as speech.
+//   - Sparse speech just above minLostSpeechWordsPerSecond next to a long
+//     pause can be rejected when a retry re-segments it.
+//   - Speech that moves into an earlier pause of speechPauseBridgeSeconds or
+//     more does not count as kept, so a uniform shift of about a second
+//     around long pauses can reject a retry that kept every word.
+//   - A small loss right beside a kept split-out pause rejects the retry.
+//   - An earlier transcript whose segments stretch over long silences
+//     (beyond about 8s) after most stretches of speech can reject a retry
+//     that times those silences properly.
+//   - Segments without usable timestamps do not count toward a timed
+//     retry's words.
 func EvaluateSpeechRetention(priorWords int, priorSegments []MediaSegment, candidateWords int, candidateSegments []MediaSegment) ReplacementCoverageDecision {
 	// Compare against the earlier transcript without any stored loop, so a
 	// retry that correctly drops a hallucination is not "losing speech".
@@ -396,8 +402,6 @@ func lostSpeechSpans(prior, candidate timedWordIndex, priorSpeech, candidateSpee
 		}
 		from, to := span.Start-lostSpeechContextSeconds, span.End+lostSpeechContextSeconds
 		shortfall := prior.within(from, to) - candidate.withinRanges(priorSpeech, from, to)
-		// Words missing from other uncovered spans nearby are their loss, not
-		// this span's: a kept pause next to a real drop is not blamed for it.
 		if shortfall < minLostSpeechShortfallPct*words {
 			continue
 		}
