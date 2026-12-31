@@ -16,12 +16,16 @@ import (
 func TestBusyProcessingControlIsRetryable(t *testing.T) {
 	db := reviewHandlerDB(t)
 	h := &Handler{DB: db}
+	setup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	owner := uuid.NewString()
-	if _, err := db.Exec("INSERT INTO users(id,email,password_hash) VALUES ($1,$2,'unused')", owner, owner+"@example.invalid"); err != nil {
+	if _, err := db.ExecContext(setup, "INSERT INTO users(id,email,password_hash) VALUES ($1,$2,'unused')", owner, owner+"@example.invalid"); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if _, err := db.Exec("DELETE FROM users WHERE id=$1", owner); err != nil {
+		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := db.ExecContext(cleanup, "DELETE FROM users WHERE id=$1", owner); err != nil {
 			t.Error(err)
 		}
 	})
@@ -59,8 +63,10 @@ func TestBusyProcessingControlIsRetryable(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() {
+				cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
 				for _, q := range []string{"DELETE FROM background_jobs WHERE resource_id=$1", "DELETE FROM " + tc.table + " WHERE id=$1"} {
-					if _, err := db.Exec(q, id); err != nil {
+					if _, err := db.ExecContext(cleanup, q, id); err != nil {
 						t.Error(err)
 					}
 				}

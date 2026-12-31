@@ -19,6 +19,13 @@ import (
 	"github.com/google/uuid"
 )
 
+type uploadWakeSpy struct {
+	*worker.Pool
+	wakes int
+}
+
+func (s *uploadWakeSpy) Wake() { s.wakes++ }
+
 func TestTransactionalHandlersWakeWithoutPostCommitSubmit(t *testing.T) {
 	databaseURL := os.Getenv("TEST_DATABASE_URL")
 	if databaseURL == "" {
@@ -59,9 +66,9 @@ func TestTransactionalHandlersWakeWithoutPostCommitSubmit(t *testing.T) {
 				}
 			})
 
-			// Pool with db=nil has no enqueueBackgroundJob; if any handler still
-			// called Submit instead of Wake, Submit would fail instead of waking cleanly.
-			pool := worker.NewPool(1, 1, nil, nil, nil)
+			// The handler interface excludes Submit at compile time. Observe
+			// Wake directly so removing the signal also fails this test.
+			pool := &uploadWakeSpy{Pool: worker.NewPool(1, 1, nil, nil, nil)}
 			t.Cleanup(pool.Stop)
 			h := &Handler{
 				DB:                  db,
@@ -101,6 +108,9 @@ func TestTransactionalHandlersWakeWithoutPostCommitSubmit(t *testing.T) {
 				t.Fatalf("POST /audio/transcribe = %d %s", rec.Code, rec.Body.String())
 			}
 
+			if pool.wakes != 1 {
+				t.Fatalf("accepted upload signalled workers %d times, want once", pool.wakes)
+			}
 			var created models.AudioTranscription
 			if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
 				t.Fatal(err)

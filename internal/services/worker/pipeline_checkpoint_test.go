@@ -12,7 +12,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type checkpointTransport func(*http.Request) (*http.Response, error)
@@ -140,4 +142,65 @@ func (p *Pool) transcribeChunksWithTimings(
 	sourceDuration float64,
 ) ([]chunkTranscription, chunkTimingStats, error) {
 	return p.transcribeChunksWithLeaseAndTimings(ctx, database.JobLease{}, audioID, originalName, paths, chunkSeconds, sourceDuration)
+}
+
+// Simulate two responses crossing in flight. One chunk fails, cancelling
+// further sends, just as the other provider response becomes available.
+func TestSiblingFailureKeepsSuccessfulCheckpoint(t *testing.T) {
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("TEST_DATABASE_URL required")
+	}
+	db, err := database.NewWithSimpleProtocol(url, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.RunMigrations("../../../migrations"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	id := uuid.NewString()
+	if _, err := db.ExecContext(ctx, `INSERT INTO audio_transcriptions(id,filename,original_name,status) VALUES($1,'synthetic.mp3','test.mp3','pending')`, id); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		for _, q := range []string{"DELETE FROM background_jobs WHERE resource_id=$1", "DELETE FROM audio_transcriptions WHERE id=$1"} {
+			if _, err := db.ExecContext(ctx, q, id); err != nil {
+				t.Error(err)
+			}
+		}
+	}()
+	lease, err := claimFixtureAudio(ctx, db, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewPool(1, 1, db, nil, nil)
+	defer p.Stop()
+	p.SetTranscriptionConcurrency(2, 2)
+	p.SetAudioTranscriber(audio.NewTranscriberWithOptions("fixture", audio.TranscriberOptions{Model: "fixture-speech"}))
+	paths := []string{filepath.Join(t.TempDir(), "first.mp3"), filepath.Join(t.TempDir(), "next.mp3")}
+	for _, path := range paths {
+		if err := os.WriteFile(path, []byte(filepath.Base(path)), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var calls atomic.Int32
+	original := http.DefaultTransport
+	defer func() { http.DefaultTransport = original }()
+	http.DefaultTransport = checkpointTransport(func(r *http.Request) (*http.Response, error) {
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			return nil, err
+		}
+		if calls.Add(1) == 1 {
+			<-r.Context().Done()
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"text":"Keep these words.","duration":60,"language":"en"}`))}, nil
+		}
+		return &http.Response{StatusCode: 400, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"message":"fixture error"}}`))}, nil
+	})
+	_, stats, err := p.transcribeChunksWithLeaseAndTimings(ctx, lease, id, "test.mp3", paths, 60, 120)
+	if err == nil || ctx.Err() != nil || stats.checkpointWrites != 1 || calls.Load() != 2 {
+		t.Fatalf("calls=%d stats=%+v err=%v job=%v", calls.Load(), stats, err, ctx.Err())
+	}
 }

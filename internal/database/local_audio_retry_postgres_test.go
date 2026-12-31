@@ -380,6 +380,33 @@ func TestTerminalLocalAudioSourceCleanupSerializationPostgres(t *testing.T) {
 			}
 		}
 
+		t.Run("cancel_before_remove_preserves_input", func(t *testing.T) {
+			at, path := createLocalAudio(t, "cancel.wav", "accepted")
+			job, lease := claimQueuedJob(t, at.ID, "cancel-cleanup")
+			commitTerminal(t, lease, at, "complete")
+			cleanupCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			testHookBeforeTerminalLocalRemove = func(tx *sqlx.Tx, _, _ string) {
+				cancel()
+				// Cancellation must not asynchronously release the lock between
+				// the final cancellation check and the filesystem operation.
+				var held int
+				if err := tx.GetContext(ctx, &held, "SELECT 1"); err != nil {
+					t.Errorf("cleanup transaction already lost: %v", err)
+				}
+			}
+			defer func() { testHookBeforeTerminalLocalRemove = nil }()
+			if removed, err := db.CleanupTerminalLocalAudioSource(cleanupCtx, at.ID, job.ID); removed || !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancelled cleanup: removed=%t, err=%v", removed, err)
+			}
+			if _, err := os.Stat(path); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok, err := db.PrepareLocalAudioRetranscriptionForActor(ctx, retryReqFor(at.ID), &ownerID, nil); !ok || err != nil {
+				t.Fatalf("retry after cleanup cancellation: prepared=%t, err=%v", ok, err)
+			}
+		})
+
 		// 1. Serialization A: Retry acquires the parent FOR UPDATE lock first while
 		// former worker's Cleanup waits. Former worker must preserve accepted bytes,
 		// including after a replacement reaches its own terminal state.

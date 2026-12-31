@@ -35,6 +35,17 @@ type readinessChecker interface {
 	HealthCheck(context.Context) error
 }
 
+// Handlers commit jobs with their resources. They can wake workers, but
+// cannot enqueue a second job after a concurrent Stop or Delete.
+type handlerWorkers interface {
+	Wake()
+	QueueSize() int
+	WorkerCount() int
+	AudioTimingTracker() *diagnostics.AudioTimingTracker
+	RunBackfill(context.Context, string, string, bool) (database.BackfillResult, error)
+	NotifyWebhook(string, *string, *string, any)
+}
+
 // Handler holds shared dependencies for all HTTP handlers.
 // Go Pattern: Dependency injection via struct fields. Instead of global
 // variables or service locators, we pass dependencies explicitly.
@@ -49,7 +60,7 @@ type Handler struct {
 	PublicSignupEnabled    bool
 	lastAuthPurge          atomic.Int64
 	DB                     *database.DB
-	Worker                 *worker.Pool
+	Worker                 handlerWorkers
 	AudioTranscriber       *audio.Transcriber              // MTA-16: Whisper API transcriber
 	AudioStorage           *storage.S3                     // Raw audio storage + playback URLs
 	AudioTimings           *diagnostics.AudioTimingTracker // Bounded server timing diagnostics
@@ -71,9 +82,8 @@ type Handler struct {
 
 // NewHandler creates a new handler with all dependencies.
 func NewHandler(db *database.DB, wp *worker.Pool, at *audio.Transcriber, as *storage.S3, ws *webhookservice.Service, sum *summary.Service, jwtSecret, adminAPIKey, ownerKeyID, ownerKeyPrefix string, ytDlpCookiesConfigured bool) *Handler {
-	return &Handler{
+	h := &Handler{
 		DB:                     db,
-		Worker:                 wp,
 		AudioTranscriber:       at,
 		AudioStorage:           as,
 		WebhookService:         ws,
@@ -85,6 +95,10 @@ func NewHandler(db *database.DB, wp *worker.Pool, at *audio.Transcriber, as *sto
 		YtDlpCookiesConfigured: ytDlpCookiesConfigured,
 		readinessChecker:       db,
 	}
+	if wp != nil {
+		h.Worker = wp
+	}
+	return h
 }
 
 // HealthCheck is a process-only liveness probe. It deliberately avoids the

@@ -159,7 +159,15 @@ func (db *DB) CleanupTerminalLocalAudioSource(ctx context.Context, audioID, jobI
 		return false, nil
 	}
 
-	tx, err := db.BeginTxx(ctx, nil)
+	// database/sql rolls back automatically when the Begin context ends.
+	// Let the caller cancel pool acquisition and each query, but keep the
+	// row lock until the filesystem operation finishes, even if the deadline
+	// expires between the last check and Remove.
+	txCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	stop := context.AfterFunc(ctx, cancel)
+	tx, err := db.BeginTxx(txCtx, nil)
+	stop()
 	if err != nil {
 		return false, fmt.Errorf("begin terminal local audio cleanup: %w", err)
 	}
@@ -272,6 +280,9 @@ func (db *DB) CleanupTerminalLocalAudioSource(ctx context.Context, audioID, jobI
 		hook(tx, audioID, jobID)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	if err := os.Remove(trustedPath); err != nil {
 		if os.IsNotExist(err) {
 			return false, nil

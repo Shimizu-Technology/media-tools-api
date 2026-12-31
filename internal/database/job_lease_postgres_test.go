@@ -175,17 +175,19 @@ func (n *sqlNullString) Scan(value any) error {
 // expired claim by changing its run time along with the expiry.
 func deferOtherFixtureJobs(t *testing.T, db *DB) {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	var baseline []models.BackgroundJob
-	if err := db.Select(&baseline, `SELECT `+backgroundJobColumns+` FROM background_jobs WHERE status IN ('queued','running')`); err != nil {
+	if err := db.SelectContext(ctx, &baseline, `SELECT `+backgroundJobColumns+` FROM background_jobs WHERE status IN ('queued','running')`); err != nil {
 		t.Fatal(err)
 	}
-	reschedule := func(restore bool) error {
-		tx, err := db.Beginx()
+	reschedule := func(ctx context.Context, restore bool) error {
+		tx, err := db.BeginTxx(ctx, nil)
 		if err != nil {
 			return err
 		}
 		defer tx.Rollback()
-		if _, err := tx.Exec(`SELECT set_config('app.job_control','expire_exhausted',true)`); err != nil {
+		if _, err := tx.ExecContext(ctx, `SELECT set_config('app.job_control','expire_exhausted',true)`); err != nil {
 			return err
 		}
 		for _, job := range baseline {
@@ -194,17 +196,19 @@ func deferOtherFixtureJobs(t *testing.T, db *DB) {
 				runAt = time.Now().Add(24 * time.Hour)
 				expires = &runAt
 			}
-			if _, err := tx.Exec(`UPDATE background_jobs SET run_at=$2,lease_expires_at=$3 WHERE id=$1`, job.ID, runAt, expires); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE background_jobs SET run_at=$2,lease_expires_at=$3 WHERE id=$1`, job.ID, runAt, expires); err != nil {
 				return err
 			}
 		}
 		return tx.Commit()
 	}
-	if err := reschedule(false); err != nil {
+	if err := reschedule(ctx, false); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if err := reschedule(true); err != nil {
+		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := reschedule(cleanup, true); err != nil {
 			t.Error(err)
 		}
 	})

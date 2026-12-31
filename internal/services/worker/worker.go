@@ -2034,11 +2034,6 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 		return errAudioStopped
 	}
 	job.markClosed()
-	if workspace.hasSharedLocalSource() {
-		postCommit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		p.cleanupTerminalLocalAudioSource(postCommit, at.ID, job.QueueID)
-		cancel()
-	}
 	// Stop at commit, before wake-up and webhook work.
 	published = true
 	attempt.Finish(diagnostics.AttemptUpdate{
@@ -2050,6 +2045,11 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 	// without calling Submit so a concurrent delete cannot be undone.
 	p.Wake()
 	p.NotifyWebhook("audio.completed", at.UserID, at.APIKeyID, at)
+	if workspace.hasSharedLocalSource() {
+		postCommit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		p.cleanupTerminalLocalAudioSource(postCommit, at.ID, job.QueueID)
+		cancel()
+	}
 	log.Printf("✅ Audio transcription completed: %s (%s, %.0fs, %d words)",
 		"[recording]", language, duration, at.WordCount)
 
@@ -2193,7 +2193,10 @@ func (p *Pool) transcribeChunksWithLeaseAndTimings(
 						if encodeErr != nil {
 							err = &checkpointError{encodeErr}
 						} else {
-							saveErr := p.db.SaveAudioChunkCheckpointWithLease(chunkCtx, lease, audioID, hash, encoded)
+							// A sibling may have stopped new requests while this
+							// successful result was in flight. Keep it for retry.
+							// The job context and lease still enforce revocation.
+							saveErr := p.db.SaveAudioChunkCheckpointWithLease(ctx, lease, audioID, hash, encoded)
 							if saveErr == nil {
 								checkpointWrites.Add(1)
 							} else if isLeaseLostError(saveErr) {
