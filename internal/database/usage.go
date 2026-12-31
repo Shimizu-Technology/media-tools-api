@@ -178,9 +178,13 @@ func (db *DB) applyDuration(ctx context.Context, userID, apiKeyID *string, resou
 		), anchor AS (
 			SELECT * FROM ledger
 			WHERE CASE
+				-- A saved operation month always wins, including after refund.
 				WHEN $3::date IS NOT NULL THEN month=$3::date
+				-- Only pre-upgrade recoveries may reuse earlier paid months.
 				WHEN paid THEN month>=COALESCE($4::date,date_trunc('month',NOW() AT TIME ZONE 'UTC')::date)
-				ELSE NOT EXISTS(SELECT 1 FROM ledger WHERE paid)
+				-- A provisional hold belongs to the admission transaction.
+				ELSE month=COALESCE($5::date,date_trunc('month',NOW() AT TIME ZONE 'UTC')::date)
+					AND NOT EXISTS(SELECT 1 FROM ledger WHERE paid)
 			END
 			ORDER BY month LIMIT 1
 		), period AS (
@@ -189,7 +193,7 @@ func (db *DB) applyDuration(ctx context.Context, userID, apiKeyID *string, resou
 		SELECT p.month, COALESCE(a.seconds,0), COALESCE(a.paid,FALSE), COALESCE(m.transcription_seconds,0)
 		FROM period p LEFT JOIN anchor a USING(month)
 		LEFT JOIN account_monthly_usage m ON m.user_id=$1 AND m.month=p.month`,
-		account, resourceID, period.month, period.started).Scan(&month, &previous, &paid, &used)
+		account, resourceID, period.month, period.legacyStart, period.admission).Scan(&month, &previous, &paid, &used)
 	if err != nil {
 		return err
 	}

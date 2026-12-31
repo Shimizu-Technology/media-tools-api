@@ -89,7 +89,7 @@ func TestWorkerRestartMonthEndUsageSingleCharge(t *testing.T) {
 	var audioJobID, tokenA string
 	if err := db.QueryRowContext(ctx, `
 		UPDATE background_jobs
-		SET status = 'running', attempts = 1, locked_by = $2, locked_at = NOW(),
+		SET created_at=now()-interval '1 month', status = 'running', attempts = 1, locked_by = $2, locked_at = NOW(),
 		    lease_expires_at = clock_timestamp() + INTERVAL '1 minute'
 		WHERE job_type = 'audio_transcription' AND resource_id = $1
 		RETURNING id, lease_token::text`, audio.ID, poolA.instanceID).Scan(&audioJobID, &tokenA); err != nil {
@@ -177,9 +177,9 @@ func TestWorkerRestartMonthEndUsageSingleCharge(t *testing.T) {
 	}
 
 	// Move the job's durable period markers along with the artificial ledger dates.
-	if _, err := db.ExecContext(ctx, `UPDATE background_jobs SET payload=jsonb_set(payload,'{usage_months}',
+	if _, err := db.ExecContext(ctx, `UPDATE background_jobs SET usage_months=
 		(SELECT jsonb_object_agg(k,to_char(`+workerPrevUTCMonthSQL+`,'YYYY-MM-DD'))
-		 FROM jsonb_object_keys(payload->'usage_months') k)) WHERE id=$1`, summaryJobID); err != nil {
+		 FROM jsonb_object_keys(usage_months) k) WHERE id=$1`, summaryJobID); err != nil {
 		t.Fatal(err)
 	}
 	// Pool A crashes; Pool B reclaims the same durable audio_summary job in the new UTC month.

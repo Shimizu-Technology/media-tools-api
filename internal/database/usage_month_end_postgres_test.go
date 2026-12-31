@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"math"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -49,6 +51,15 @@ func claimQueuedUsageJob(t *testing.T, db *DB, jobType, resourceID, owner string
 		t.Fatalf("claim queued %s job for %s: %v", jobType, resourceID, err)
 	}
 	return lease
+}
+
+// Move the queue row with the admission hold. Both originate in one transaction.
+func priorAdmission(t *testing.T, db *DB, id string) {
+	t.Helper()
+	if _, err := db.ExecContext(t.Context(), `UPDATE background_jobs SET created_at=now()-interval '1 month'
+    WHERE resource_id=$1 AND job_type='audio_transcription'`, id); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestAudioUsageStaysInOriginalMonthAcrossMonthEndRestartAndConcurrentRecovery(t *testing.T) {
@@ -105,6 +116,7 @@ func TestAudioUsageStaysInOriginalMonthAcrossMonthEndRestartAndConcurrentRecover
 		}
 
 		// Worker 1 resumes in the new UTC month.
+		priorAdmission(t, db, audioA.ID)
 		lease1 := claimQueuedUsageJob(t, db, "audio_transcription", audioA.ID, "worker/restart-1")
 		ctx1 := WithUsageClaimLease(ctx, lease1)
 
@@ -220,6 +232,7 @@ func TestAudioUsageStaysInOriginalMonthAcrossMonthEndRestartAndConcurrentRecover
 		}
 
 		// Failing before dispatch releases the previous month's provisional reservation to 0.
+		priorAdmission(t, db, audio.ID)
 		failQueuedUsageAudio(t, db, audio.ID)
 		prevSec, _ := monthlyUsageForOffset(t, db, owner, prevUTCMonthSQL)
 		currSec, _ := monthlyUsageForOffset(t, db, owner, currUTCMonthSQL)
@@ -282,6 +295,7 @@ func TestAudioUsageStaysInOriginalMonthAcrossMonthEndRestartAndConcurrentRecover
 			t.Fatal(err)
 		}
 
+		priorAdmission(t, db, audio.ID)
 		leaseA := claimQueuedUsageJob(t, db, "audio_transcription", audio.ID, "worker/refuse-a")
 		reserve := func(c context.Context) error {
 			return db.ReserveTranscriptionDuration(c, &owner, nil, audio.ID, 120)
@@ -473,8 +487,8 @@ func TestMonthEndPaidRetryCannotRewriteHistory(t *testing.T) {
 	// A pre-upgrade job lacks a saved usage month. Its first start provides
 	// the lower bound for recovering an existing paid reservation.
 	lease := JobLease{Owner: "old-job"}
-	if err := db.QueryRowContext(ctx, `INSERT INTO background_jobs(job_type,resource_id,status,attempts,locked_by,lease_expires_at,started_at)
-	VALUES ('audio_transcription',$1,'running',2,$2,clock_timestamp()+INTERVAL '1 minute',`+prevUTCMonthSQL+`)
+	if err := db.QueryRowContext(ctx, `INSERT INTO background_jobs(job_type,resource_id,status,attempts,locked_by,lease_expires_at,started_at,usage_months)
+	VALUES ('audio_transcription',$1,'running',2,$2,clock_timestamp()+INTERVAL '1 minute',`+prevUTCMonthSQL+`,NULL)
 	RETURNING id,lease_token`, id, lease.Owner).Scan(&lease.JobID, &lease.Token); err != nil {
 		t.Fatal(err)
 	}
@@ -547,6 +561,7 @@ func TestMonthEndRefundBeforeReclaimPreservesPeriod(t *testing.T) {
 		t.Fatal(err)
 	}
 	cleanupMonthEndJob(t, db, at.ID)
+	priorAdmission(t, db, at.ID)
 	lease := claimQueuedUsageJob(t, db, "audio_transcription", at.ID, "before-refund")
 	var next JobLease
 	reserve := func(c context.Context) error { return db.ReserveTranscriptionDuration(c, &owner, nil, at.ID, 120) }
@@ -569,6 +584,12 @@ func TestMonthEndRefundBeforeReclaimPreservesPeriod(t *testing.T) {
 }
 
 func TestMonthEndFreshRetranscriptionUsesCurrentCap(t *testing.T) {
+	for _, mode := range []string{"ordinary", "claimed-before-midnight", "failed", "orphan-hold"} {
+		t.Run(mode, func(t *testing.T) { checkFreshMonthEndRun(t, mode) })
+	}
+}
+
+func checkFreshMonthEndRun(t *testing.T, mode string) {
 	db := openPostgresIntegrationDB(t)
 	ctx := t.Context()
 	owner := createPasswordTestUser(t, db)
@@ -583,9 +604,11 @@ func TestMonthEndFreshRetranscriptionUsesCurrentCap(t *testing.T) {
  VALUES ($1,`+prevUTCMonthSQL+`,120),($1,`+currUTCMonthSQL+`,90)`, owner); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO account_transcription_usage(user_id,resource_id,month,seconds,provisional)
+	if mode != "orphan-hold" {
+		if _, err := db.ExecContext(ctx, `INSERT INTO account_transcription_usage(user_id,resource_id,month,seconds,provisional)
  VALUES ($1,$2,`+prevUTCMonthSQL+`,120,FALSE)`, owner, at.ID); err != nil {
-		t.Fatal(err)
+			t.Fatal(err)
+		}
 	}
 	// An earlier release could leave an older provisional hold next to
 	// the paid row. A new operation must not repurpose either of them.
@@ -602,9 +625,25 @@ func TestMonthEndFreshRetranscriptionUsesCurrentCap(t *testing.T) {
 	}
 	cleanupMonthEndJob(t, db, at.ID)
 	lease := claimQueuedUsageJob(t, db, "audio_transcription", at.ID, "new-run")
+	if mode == "claimed-before-midnight" {
+		// Only the first claim predates midnight. This job has not reserved yet.
+		if _, err := db.ExecContext(ctx, `UPDATE background_jobs SET
+          created_at=now()-interval '1 month',started_at=now()-interval '1 month' WHERE id=$1`, lease.JobID); err != nil {
+			t.Fatal(err)
+		}
+	}
 	job := WithUsageClaimLease(ctx, lease)
 	if err := db.ReserveTranscriptionDuration(job, &owner, nil, at.ID, 120); !IsUsageCap(err) {
 		t.Fatalf("old payment bypassed current cap: %v", err)
+	}
+	if mode == "failed" {
+		if changed, err := db.FailBackgroundJobWithLease(ctx, lease, "monthly cap"); err != nil || !changed {
+			t.Fatalf("worker failure did not commit: changed=%t err=%v", changed, err)
+		}
+		if older, _ := monthlyUsageForOffset(t, db, owner, olderMonth); older != 60 {
+			t.Fatalf("worker failure released a historical hold: %d", older)
+		}
+		return
 	}
 	if err := db.ReserveTranscriptionDuration(job, &owner, nil, at.ID, 90); err != nil {
 		t.Fatal(err)
@@ -667,9 +706,9 @@ func TestMonthEndAIRefundBeforeReplacementReserves(t *testing.T) {
 			}
 			// Simulate the UTC boundary by moving only the marker that survived the
 			// refund. The current month is already full from another operation.
-			res, err := db.ExecContext(ctx, `UPDATE background_jobs SET payload=jsonb_set(payload,
- ARRAY['usage_months',$2::text],to_jsonb(to_char(`+prevUTCMonthSQL+`,'YYYY-MM-DD')),false)
- WHERE id=$1 AND payload->'usage_months'->>($2::text)=to_char(`+currUTCMonthSQL+`,'YYYY-MM-DD')
+			res, err := db.ExecContext(ctx, `UPDATE background_jobs SET usage_months=jsonb_set(usage_months,
+ ARRAY[$2::text],to_jsonb(to_char(`+prevUTCMonthSQL+`,'YYYY-MM-DD')),false)
+ WHERE id=$1 AND usage_months->>($2::text)=to_char(`+currUTCMonthSQL+`,'YYYY-MM-DD')
  AND payload->>'automatic'='true'`, a.JobID, "automatic:"+key)
 			if err != nil {
 				t.Fatal(err)
@@ -677,6 +716,16 @@ func TestMonthEndAIRefundBeforeReplacementReserves(t *testing.T) {
 			if n, err := res.RowsAffected(); err != nil || n != 1 {
 				t.Fatalf("missing period after refund: rows=%d err=%v", n, err)
 			}
+			// A late Submit can replace the entire queued payload. The month
+			// survives even when an explicit retry also resets the attempt count.
+			if err := db.RequeueBackgroundJobWithLease(ctx, b, "backoff", 0, true); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE background_jobs SET payload='{"automatic":true,"length":"short"}'
+              WHERE id=$1 AND status='queued'`, b.JobID); err != nil {
+				t.Fatal(err)
+			}
+			b = claim("after-refresh")
 			if _, err := db.ReserveAIRequest(ctx, owner); err != nil {
 				t.Fatal(err)
 			}
@@ -692,5 +741,51 @@ func TestMonthEndAIRefundBeforeReplacementReserves(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+// Exercise rollback inside a transaction so no other test loses the column
+// or sees the old failure trigger, even if an assertion fails midway.
+func TestMonthEndMigration062RollbackAndReapply(t *testing.T) {
+	db := openPostgresIntegrationDB(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	apply := func(direction string) {
+		t.Helper()
+		script, err := os.ReadFile(filepath.Join("..", "..", "migrations", "062_job_usage_months."+direction+".sql"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(ctx, string(script)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply("down")
+	var exists bool
+	if err := tx.GetContext(ctx, &exists, `SELECT EXISTS(SELECT FROM information_schema.columns
+       WHERE table_name='background_jobs' AND column_name='usage_months')`); err != nil || exists {
+		t.Fatalf("rollback column still present=%t err=%v", exists, err)
+	}
+	newJob := func() string {
+		t.Helper()
+		var id string
+		if err := tx.GetContext(ctx, &id, `INSERT INTO background_jobs(job_type,resource_id)
+           VALUES('audio_transcription',gen_random_uuid()) RETURNING id`); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	legacy := newJob()
+	apply("up")
+	fresh := newJob()
+	var valid bool
+	if err := tx.GetContext(ctx, &valid, `SELECT a.usage_months IS NULL AND b.usage_months='{}'::jsonb
+      FROM background_jobs a,background_jobs b WHERE a.id=$1 AND b.id=$2`, legacy, fresh); err != nil || !valid {
+		t.Fatalf("migration did not distinguish existing and new jobs: valid=%t err=%v", valid, err)
 	}
 }

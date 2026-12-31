@@ -30,8 +30,8 @@ func WithUsageClaimLease(ctx context.Context, lease JobLease) context.Context {
 // the job a replacement worker is about to recover. Keep that month on the
 // durable queue record, separate for each operation (e.g. summary and title).
 type usagePeriod struct {
-	jobID, operation string
-	month, started   *time.Time
+	jobID, operation              string
+	month, legacyStart, admission *time.Time
 }
 
 func lockUsageClaim(ctx context.Context, tx *sqlx.Tx) error {
@@ -53,11 +53,12 @@ func lockUsagePeriod(ctx context.Context, tx *sqlx.Tx, operation string) (usageP
 	period.jobID, period.operation = claim.jobID, operation
 	var active bool
 	err := tx.QueryRowContext(ctx, `SELECT COALESCE(lease_expires_at>clock_timestamp(),false),
-		(payload->'usage_months'->>($4::text))::date,
-		date_trunc('month',COALESCE(started_at,created_at) AT TIME ZONE 'UTC')::date
+		(usage_months->>($4::text))::date,
+		CASE WHEN usage_months IS NULL THEN date_trunc('month',started_at AT TIME ZONE 'UTC')::date END,
+		date_trunc('month',created_at AT TIME ZONE 'UTC')::date
 		FROM background_jobs WHERE id=$1 AND status='running' AND locked_by=$2
 		AND ($3::text='' OR lease_token=NULLIF($3::text,'')::uuid)
-		FOR UPDATE`, claim.jobID, claim.owner, claim.token, operation).Scan(&active, &period.month, &period.started)
+		FOR UPDATE`, claim.jobID, claim.owner, claim.token, operation).Scan(&active, &period.month, &period.legacyStart, &period.admission)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && !active) {
 		return period, ErrUsageClaimLost
 	}
@@ -69,8 +70,8 @@ func lockUsagePeriod(ctx context.Context, tx *sqlx.Tx, operation string) (usageP
 // run immediately before the marker and the reservation commit together.
 func (p usagePeriod) commit(ctx context.Context, tx *sqlx.Tx, month time.Time) error {
 	if p.jobID != "" && p.month == nil {
-		if _, err := tx.ExecContext(ctx, `UPDATE background_jobs SET payload=jsonb_set(payload,'{usage_months}',
-			COALESCE(payload->'usage_months','{}'::jsonb) || jsonb_build_object($2::text,$3::text))
+		if _, err := tx.ExecContext(ctx, `UPDATE background_jobs SET usage_months=
+			COALESCE(usage_months,'{}'::jsonb) || jsonb_build_object($2::text,$3::text)
 			WHERE id=$1`, p.jobID, p.operation, month.Format(time.DateOnly)); err != nil {
 			return err
 		}
