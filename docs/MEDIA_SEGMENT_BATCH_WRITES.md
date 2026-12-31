@@ -49,6 +49,8 @@ Use isolated checkouts of `75887257675d047e15be28566afa3cd22c81510c` (before) an
 git show 356e4ddf2db0f9f1b788e8eedb7d10d736de67a2:internal/database/media_segments_bench_test.go > internal/database/media_segments_bench_test.go
 ```
 
+The current regression test wraps the connection that pgx opens and checks the measured turns. This also covers Unix sockets. The table above used the TCP proxy at the pinned revisions, so use TCP to reproduce it.
+
 Use a fresh, disposable Media Tools test database on local PostgreSQL 16 for each run. Verify the target before running the command below in each checkout. The harness applies migrations and creates synthetic records.
 
 ```bash

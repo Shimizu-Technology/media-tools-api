@@ -29,7 +29,7 @@ func openPostgresProtocolDB(t *testing.T, simple bool) *DB {
 	if simple {
 		mode = pgx.QueryExecModeSimpleProtocol
 	}
-	db, _ := openTracedPostgresDB(t, databaseURL, mode)
+	db, _ := openTracedPostgresDB(t, databaseURL, mode, 0)
 	if err := db.RunMigrations(filepath.Join("..", "..", "migrations")); err != nil {
 		t.Fatalf("run migrations: %v", err)
 	}
@@ -450,7 +450,7 @@ func checkBatchRollbackPreservesPriorResult(t *testing.T, db *DB) {
 // must wait on the claim, while an independent reader sees only v1.
 func TestMediaSegmentsConcurrentReplacement(t *testing.T) {
 	reader := openPostgresProtocolDB(t, false)
-	writer, tracer := openTracedPostgresDB(t, os.Getenv("TEST_DATABASE_URL"), pgx.QueryExecModeCacheStatement)
+	writer, tracer := openTracedPostgresDB(t, os.Getenv("TEST_DATABASE_URL"), pgx.QueryExecModeCacheStatement, 0)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	var workers sync.WaitGroup
 	defer func() { cancel(); workers.Wait() }()
@@ -652,16 +652,12 @@ func TestMediaSegmentsBatchFinalizationUnderLatency(t *testing.T) {
 		t.Skip("TEST_DATABASE_URL is not set")
 	}
 
-	openPostgresProtocolDB(t, true) // Migrate before introducing proxy latency.
-
-	_, origHostPort := rewriteDatabaseURLHost(t, databaseURL, "127.0.0.1:0")
+	openPostgresProtocolDB(t, true) // Migrate before introducing connection latency.
 	const rtt = 20 * time.Millisecond
-	proxy := startLatencyProxy(t, origHostPort, rtt)
-	proxiedURL, _ := rewriteDatabaseURLHost(t, databaseURL, proxy.Addr())
 
 	for _, proto := range segmentProtocols {
 		t.Run(proto.name, func(t *testing.T) {
-			db, tracer := openTracedPostgresDB(t, proxiedURL, proto.mode)
+			db, tracer := openTracedPostgresDB(t, databaseURL, proto.mode, rtt)
 			ctx := context.Background()
 			if err := db.PingContext(ctx); err != nil {
 				t.Fatalf("warm ping: %v", err)
@@ -678,12 +674,17 @@ func TestMediaSegmentsBatchFinalizationUnderLatency(t *testing.T) {
 			audio := completedSegmentAudio(audioID, fullText, rows)
 
 			qBefore := tracer.queries.Load()
+			turnsBefore := tracer.turns.Load()
 			start := time.Now()
 			updated, err := db.CompleteAudioTranscriptionWithSegmentsWithLease(ctx, lease, audio, segments)
 			elapsed := time.Since(start)
 			qDelta := tracer.queries.Load() - qBefore
 			if err != nil || !updated {
 				t.Fatalf("complete 3000 rows (%s): updated=%t err=%v", proto.name, updated, err)
+			}
+			turns := tracer.turns.Load() - turnsBefore
+			if turns == 0 || elapsed < time.Duration(turns)*rtt {
+				t.Fatalf("latency injection missing: %d turns, %v elapsed", turns, elapsed)
 			}
 			if elapsed >= 15*time.Second {
 				t.Fatalf("3000-row finalization under %v RTT took %v, want < 15s", rtt, elapsed)
@@ -694,7 +695,7 @@ func TestMediaSegmentsBatchFinalizationUnderLatency(t *testing.T) {
 			if segments[0].ID == "" || segments[rows-1].ID == "" {
 				t.Fatalf("expected early and late segment IDs to be populated")
 			}
-			t.Logf("%s 3000-row finalization under %v RTT: %v (%d SQL queries)", proto.name, rtt, elapsed, qDelta)
+			t.Logf("%s 3000-row finalization under %v RTT: %v (%d SQL queries, %d connection turns)", proto.name, rtt, elapsed, qDelta, turns)
 		})
 	}
 }

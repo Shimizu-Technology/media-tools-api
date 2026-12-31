@@ -4,13 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -39,6 +36,7 @@ func completedSegmentAudio(id, text string, n int) *models.AudioTranscription {
 
 type queryCountTracer struct {
 	queries     atomic.Int64
+	turns       atomic.Int64
 	beforeQuery func(context.Context, *pgx.Conn, string)
 }
 
@@ -52,114 +50,33 @@ func (q *queryCountTracer) TraceQueryStart(ctx context.Context, conn *pgx.Conn, 
 
 func (q *queryCountTracer) TraceQueryEnd(_ context.Context, _ *pgx.Conn, _ pgx.TraceQueryEndData) {}
 
-// latencyProxy forwards TCP traffic to a local PostgreSQL server while adding
-// a fixed RTT delay once per client->server request turn (direction change),
-// avoiding artificial per-chunk delays on large batched SQL statements.
-type latencyProxy struct {
-	listener net.Listener
-	target   string
-	rtt      time.Duration
-	turns    atomic.Int64
-	wg       sync.WaitGroup
+// Wrap the connection pgx actually dials, including Unix sockets and
+// fallback addresses. Rewriting the URL host can leave ?host= in control.
+// Charge one round trip per change of direction, not per buffer in a batch.
+type segmentLatencyConn struct {
+	net.Conn
+	rtt     time.Duration
+	writing atomic.Bool
+	turns   *atomic.Int64
 }
 
-func startLatencyProxy(t *testing.T, targetHostPort string, rtt time.Duration) *latencyProxy {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen latency proxy: %v", err)
+func (c *segmentLatencyConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.writing.Store(false)
 	}
-	p := &latencyProxy{
-		listener: ln,
-		target:   targetHostPort,
-		rtt:      rtt,
-	}
-	p.wg.Add(1)
-	go func() {
-		defer p.wg.Done()
-		for {
-			clientConn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			p.wg.Add(1)
-			go func(c net.Conn) {
-				defer p.wg.Done()
-				p.handle(c)
-			}(clientConn)
-		}
-	}()
-	t.Cleanup(func() {
-		_ = ln.Close()
-		p.wg.Wait()
-	})
-	return p
+	return n, err
 }
 
-func (p *latencyProxy) Addr() string {
-	return p.listener.Addr().String()
+func (c *segmentLatencyConn) Write(p []byte) (int, error) {
+	if len(p) > 0 && !c.writing.Swap(true) {
+		c.turns.Add(1)
+		time.Sleep(c.rtt)
+	}
+	return c.Conn.Write(p)
 }
 
-func (p *latencyProxy) handle(client net.Conn) {
-	defer client.Close()
-	server, err := net.Dial("tcp", p.target)
-	if err != nil {
-		return
-	}
-	defer server.Close()
-
-	// lastDir: 0 = init, 1 = client->server, 2 = server->client
-	var lastDir atomic.Int32
-	done := make(chan struct{}, 2)
-
-	forward := func(dst, src net.Conn, dir int32) {
-		buf := make([]byte, 32*1024)
-		for {
-			n, rerr := src.Read(buf)
-			if n > 0 {
-				if prev := lastDir.Swap(dir); prev != dir && dir == 1 {
-					p.turns.Add(1)
-					if p.rtt > 0 {
-						time.Sleep(p.rtt)
-					}
-				}
-				if _, werr := dst.Write(buf[:n]); werr != nil {
-					break
-				}
-			}
-			if rerr != nil {
-				if rerr != io.EOF {
-					_ = dst.Close()
-				}
-				break
-			}
-		}
-		done <- struct{}{}
-	}
-
-	go forward(server, client, 1)
-	go forward(client, server, 2)
-	<-done
-	_ = client.Close()
-	_ = server.Close()
-	<-done
-}
-
-func rewriteDatabaseURLHost(t *testing.T, rawURL, newHostPort string) (string, string) {
-	t.Helper()
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		t.Fatalf("parse TEST_DATABASE_URL: %v", err)
-	}
-	origHost := u.Host
-	if !strings.Contains(origHost, ":") {
-		origHost += ":5432"
-	}
-	u.Host = newHostPort
-	return u.String(), origHost
-}
-
-func openTracedPostgresDB(t *testing.T, databaseURL string, mode pgx.QueryExecMode) (*DB, *queryCountTracer) {
+func openTracedPostgresDB(t *testing.T, databaseURL string, mode pgx.QueryExecMode, rtt time.Duration) (*DB, *queryCountTracer) {
 	t.Helper()
 	cfg, err := pgx.ParseConfig(databaseURL)
 	if err != nil {
@@ -168,6 +85,14 @@ func openTracedPostgresDB(t *testing.T, databaseURL string, mode pgx.QueryExecMo
 	tracer := &queryCountTracer{}
 	cfg.DefaultQueryExecMode = mode
 	cfg.Tracer = tracer
+	dial := cfg.DialFunc
+	cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return &segmentLatencyConn{Conn: conn, rtt: rtt, turns: &tracer.turns}, nil
+	}
 	sqlDB := stdlib.OpenDB(*cfg)
 	db := sqlx.NewDb(sqlDB, "pgx")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -253,17 +178,13 @@ func TestMeasureMediaSegmentFinalization(t *testing.T) {
 	}
 	migrator.Close()
 
-	_, origHostPort := rewriteDatabaseURLHost(t, databaseURL, "127.0.0.1:0")
-
 	latencies := []time.Duration{0, 20 * time.Millisecond}
 	sizes := []int{100, 1000, 3000}
 
 	ctx := context.Background()
 	for _, proto := range segmentProtocols {
 		for _, rtt := range latencies {
-			proxy := startLatencyProxy(t, origHostPort, rtt)
-			proxiedURL, _ := rewriteDatabaseURLHost(t, databaseURL, proxy.Addr())
-			db, tracer := openTracedPostgresDB(t, proxiedURL, proto.mode)
+			db, tracer := openTracedPostgresDB(t, databaseURL, proto.mode, rtt)
 			// Warm pool connection before timing.
 			if err := db.PingContext(ctx); err != nil {
 				t.Fatalf("warm ping: %v", err)
@@ -283,19 +204,22 @@ func TestMeasureMediaSegmentFinalization(t *testing.T) {
 				audio := completedSegmentAudio(audioID, fullText, n)
 
 				qBefore := tracer.queries.Load()
-				tBefore := proxy.turns.Load()
+				tBefore := tracer.turns.Load()
 				start := time.Now()
 				updated, err := db.CompleteAudioTranscriptionWithSegmentsWithLease(ctx, lease, audio, segments)
 				elapsed := time.Since(start)
 				qDelta := tracer.queries.Load() - qBefore
-				tDelta := proxy.turns.Load() - tBefore
+				tDelta := tracer.turns.Load() - tBefore
 				if err != nil || !updated {
 					t.Fatalf("complete (%s, rtt=%v, n=%d): updated=%t err=%v", proto.name, rtt, n, updated, err)
+				}
+				if tDelta == 0 {
+					t.Fatal("no connection turns observed during measured transaction")
 				}
 				if segments[0].ID == "" || segments[n-1].ID == "" {
 					t.Fatalf("expected first and last segment IDs to be populated")
 				}
-				t.Logf("BENCH protocol=%-15s rtt=%-5s rows=%-4d elapsed=%8.1fms sql_queries=%-4d tcp_turns=%-4d",
+				t.Logf("BENCH protocol=%-15s rtt=%-5s rows=%-4d elapsed=%8.1fms sql_queries=%-4d connection_turns=%-4d",
 					proto.name, rtt, n, float64(elapsed.Microseconds())/1000.0, qDelta, tDelta)
 			}
 		}
