@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -179,8 +180,17 @@ func TestHeldOutIsSealedAndSeparate(t *testing.T) {
 		t.Fatalf("ambiguous held-out run must be reported, not retried: %+v", fast)
 	}
 	flawed := candidate(t, held, "cand-flawed")
-	if flawed.Unverified != 1 || flawed.Complete {
+	precise := candidate(t, held, "cand-precise")
+	if flawed.Unverified != 1 || flawed.Complete || flawed.Eventual != 3 {
 		t.Fatalf("missing actual model must be flagged unverifiable: %+v", flawed)
+	}
+	// The cheaper but incomplete candidate must not set the cost reference;
+	// the cheapest complete candidate (cand-fast here) does.
+	wantPrecise := 100 * float64(*fast.CostPerHourMicro) / float64(*precise.CostPerHourMicro)
+	if *flawed.CostPerHourMicro >= *fast.CostPerHourMicro || *fast.Categories[CatCost] != 100 ||
+		math.Abs(*precise.Categories[CatCost]-wantPrecise) > 1e-9 {
+		t.Fatalf("cost reference: flawed %d fast %d precise %d score %v", *flawed.CostPerHourMicro,
+			*fast.CostPerHourMicro, *precise.CostPerHourMicro, *precise.Categories[CatCost])
 	}
 	if held.Recommendation == "" || !strings.HasPrefix(held.Recommendation, "none") {
 		t.Fatalf("recommendation %q", held.Recommendation)

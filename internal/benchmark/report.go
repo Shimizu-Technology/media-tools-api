@@ -168,11 +168,12 @@ func buildSplit(m *Manifest, split string, codes []string, refs map[string]Refer
 		sums = append(sums, cs)
 	}
 
-	// Cost is scored relative to the cheapest eligible candidate with a known
-	// measured cost.
+	// Cost is scored relative to the cheapest qualifying candidate: eligible
+	// and complete, so an unverifiable or partly absent run cannot set the
+	// reference price.
 	var cheapest *int64
 	for _, cs := range sums {
-		if cs.Eligible && cs.CostPerHourMicro != nil && (cheapest == nil || *cs.CostPerHourMicro < *cheapest) {
+		if cs.Eligible && cs.Complete && cs.CostPerHourMicro != nil && (cheapest == nil || *cs.CostPerHourMicro < *cheapest) {
 			cheapest = cs.CostPerHourMicro
 		}
 	}
@@ -290,8 +291,8 @@ func summarize(m *Manifest, cs *CandidateSummary, inSplit map[string]bool, refs 
 		case RunAmbiguous:
 			cs.Ambiguous++
 		case RunUnverified:
+			// Not a verified completion, so not counted as eventual success.
 			cs.Unverified++
-			cs.Eventual++
 		case RunCompleted:
 			cs.Eventual++
 		}
@@ -403,13 +404,13 @@ func summarize(m *Manifest, cs *CandidateSummary, inSplit map[string]bool, refs 
 		cs.Flags = append(cs.Flags, "cost unknown: incomplete run; cost scores zero")
 	}
 	if cs.Absent > 0 {
-		cs.Flags = append(cs.Flags, fmt.Sprintf("%d planned runs have no recorded output", cs.Absent))
+		cs.Flags = append(cs.Flags, fmt.Sprintf("planned runs with no recorded output: %d", cs.Absent))
 	}
 	if cs.Unverified > 0 {
-		cs.Flags = append(cs.Flags, fmt.Sprintf("%d runs did not record the actual model", cs.Unverified))
+		cs.Flags = append(cs.Flags, fmt.Sprintf("runs without a recorded actual model: %d", cs.Unverified))
 	}
 	if cs.NotPermitted > 0 {
-		cs.Flags = append(cs.Flags, fmt.Sprintf("%d samples not approved for this destination", cs.NotPermitted))
+		cs.Flags = append(cs.Flags, fmt.Sprintf("samples not approved for this destination: %d", cs.NotPermitted))
 	}
 	if !allChecked {
 		cs.Flags = append(cs.Flags, "some reference excerpts are not human-checked")
