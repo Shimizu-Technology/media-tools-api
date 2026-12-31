@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,7 +39,10 @@ func copyFixture(t *testing.T) string {
 		if err != nil {
 			return err
 		}
-		rel, _ := filepath.Rel(fixtureDir, p)
+		rel, err := filepath.Rel(fixtureDir, p)
+		if err != nil {
+			return err
+		}
 		if info.IsDir() {
 			return os.MkdirAll(filepath.Join(dst, rel), 0o755)
 		}
@@ -114,7 +116,7 @@ func TestSyntheticRunReportsEverythingTheTicketNeeds(t *testing.T) {
 	if precise.TotalCostMicro != wantCost || *precise.CostPerHourMicro != int64(float64(wantCost)/hours+0.5) {
 		t.Fatalf("cost %d per hour %d", precise.TotalCostMicro, *precise.CostPerHourMicro)
 	}
-	if precise.ExtraSec <= 0 || precise.Timing.N != 4 || precise.Timing.MedianSec <= 0 {
+	if precise.Timing.MaxSec != 120 || precise.ExtraSec <= 0 || precise.Timing.N != 4 || precise.Timing.MedianSec <= 0 {
 		t.Fatalf("timing %+v extra %v", precise.Timing, precise.ExtraSec)
 	}
 
@@ -122,7 +124,7 @@ func TestSyntheticRunReportsEverythingTheTicketNeeds(t *testing.T) {
 	if !contains(fast.Unsupported, []string{CatSpeakers}) || *fast.Categories[CatSpeakers] != 0 {
 		t.Fatalf("unsupported speakers must score zero and be flagged: %+v", fast)
 	}
-	if !contains(fast.Critical, []string{"C1: unsupported figure 1800"}) {
+	if fast.Eligible || !contains(fast.Critical, []string{"C1: unsupported figure 1800"}) {
 		t.Fatalf("fabricated amount must be critical: %v", fast.Critical)
 	}
 
@@ -135,7 +137,7 @@ func TestSyntheticRunReportsEverythingTheTicketNeeds(t *testing.T) {
 	if pending.Available || pending.UnavailableReason == "" || len(pending.Categories) != 0 {
 		t.Fatalf("unavailable route must be explicit with no scores: %+v", pending)
 	}
-	if strings.Join(dev.Ranking, ",") != "cand-precise,cand-fast" {
+	if strings.Join(dev.Ranking, ",") != "cand-precise" {
 		t.Fatalf("ranking %v", dev.Ranking)
 	}
 }
@@ -147,7 +149,10 @@ func TestSyntheticRunIsRepeatable(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		b, _ := json.Marshal(rep)
+		b, setupErr := json.Marshal(rep)
+		if setupErr != nil {
+			t.Fatal(setupErr)
+		}
 		return b
 	}
 	a, b := render(), render()
@@ -184,13 +189,9 @@ func TestHeldOutIsSealedAndSeparate(t *testing.T) {
 	if flawed.Unverified != 1 || flawed.Complete || flawed.Eventual != 3 {
 		t.Fatalf("missing actual model must be flagged unverifiable: %+v", flawed)
 	}
-	// The cheaper but incomplete candidate must not set the cost reference;
-	// the cheapest complete candidate (cand-fast here) does.
-	wantPrecise := 100 * float64(*fast.CostPerHourMicro) / float64(*precise.CostPerHourMicro)
-	if *flawed.CostPerHourMicro >= *fast.CostPerHourMicro || *fast.Categories[CatCost] != 100 ||
-		math.Abs(*precise.Categories[CatCost]-wantPrecise) > 1e-9 {
-		t.Fatalf("cost reference: flawed %d fast %d precise %d score %v", *flawed.CostPerHourMicro,
-			*fast.CostPerHourMicro, *precise.CostPerHourMicro, *precise.Categories[CatCost])
+	// An ambiguous or unverified candidate cannot set the cost reference.
+	if fast.Complete || !precise.Complete || *precise.Categories[CatCost] != 100 {
+		t.Fatalf("cost baseline must be the complete candidate, got %v", *precise.Categories[CatCost])
 	}
 	if held.Recommendation == "" || !strings.HasPrefix(held.Recommendation, "none") {
 		t.Fatalf("recommendation %q", held.Recommendation)
@@ -202,7 +203,9 @@ func TestRunFailsClosedOnInputs(t *testing.T) {
 
 	t.Run("modified sample bytes", func(t *testing.T) {
 		dir := copyFixture(t)
-		os.WriteFile(filepath.Join(dir, "samples", "a1.bin"), []byte("tampered"), 0o644)
+		if err := os.WriteFile(filepath.Join(dir, "samples", "a1.bin"), []byte("tampered"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 		m, err := LoadManifest(filepath.Join(dir, "manifest.json"), fixturePin(t), clock.Now())
 		if err != nil {
 			t.Fatal(err)
@@ -215,8 +218,13 @@ func TestRunFailsClosedOnInputs(t *testing.T) {
 	t.Run("edited manifest no longer matches pin", func(t *testing.T) {
 		dir := copyFixture(t)
 		path := filepath.Join(dir, "manifest.json")
-		raw, _ := os.ReadFile(path)
-		os.WriteFile(path, bytes.Replace(raw, []byte(`"approved": true`), []byte(`"approved": false`), 1), 0o644)
+		raw, setupErr := os.ReadFile(path)
+		if setupErr != nil {
+			t.Fatal(setupErr)
+		}
+		if err := os.WriteFile(path, bytes.Replace(raw, []byte(`"approved": true`), []byte(`"approved": false`), 1), 0o644); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := LoadManifest(path, fixturePin(t), clock.Now()); !errors.Is(err, ErrManifestPin) {
 			t.Fatalf("got %v", err)
 		}
@@ -282,9 +290,17 @@ func TestRunFailsClosedOnInputs(t *testing.T) {
 	t.Run("model substitution fails the run", func(t *testing.T) {
 		dir := copyFixture(t)
 		path := filepath.Join(dir, "outputs", "cand-fast", "A1", "r1-a1.json")
-		raw, _ := os.ReadFile(path)
-		os.WriteFile(path, bytes.Replace(raw, []byte("synthetic-speech-small"), []byte("synthetic-speech-newer"), 1), 0o644)
-		m, _ := LoadManifest(filepath.Join(dir, "manifest.json"), fixturePin(t), clock.Now())
+		raw, setupErr := os.ReadFile(path)
+		if setupErr != nil {
+			t.Fatal(setupErr)
+		}
+		if err := os.WriteFile(path, bytes.Replace(raw, []byte("synthetic-speech-small"), []byte("synthetic-speech-newer"), 1), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		m, setupErr := LoadManifest(filepath.Join(dir, "manifest.json"), fixturePin(t), clock.Now())
+		if setupErr != nil {
+			t.Fatal(setupErr)
+		}
 		rep, err := Run(m, RunOptions{Clock: clock})
 		if err != nil {
 			t.Fatal(err)
@@ -347,4 +363,55 @@ func TestManifestValidation(t *testing.T) {
 	if _, err := LoadManifest(path, "", clock.Now()); !errors.Is(err, ErrManifestPin) {
 		t.Fatalf("missing pin: %v", err)
 	}
+}
+
+func TestReferenceIntegrityAndHeldOutSeparation(t *testing.T) {
+	dir := copyFixture(t)
+	m, err := LoadManifest(filepath.Join(dir, "manifest.json"), fixturePin(t), newFakeClock().Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sample := &m.Samples[0]
+	raw, err := os.ReadFile(m.Resolve(sample.Reference))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(m.Resolve(sample.Reference), append(raw, ' '), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadReference(m, sample); !errors.Is(err, ErrManifestInvalid) {
+		t.Fatalf("changed reference accepted: %v", err)
+	}
+	var ref Reference
+	if err := json.Unmarshal(raw, &ref); err != nil {
+		t.Fatal(err)
+	}
+	for _, mutate := range []func(*Reference){
+		func(r *Reference) { r.CheckedBy = "" },
+		func(r *Reference) { r.Excerpts = nil },
+	} {
+		invalid := ref
+		mutate(&invalid)
+		changed, err := json.Marshal(invalid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(m.Resolve(sample.Reference), changed, 0600); err != nil {
+			t.Fatal(err)
+		}
+		sample.ReferenceSHA256 = DigestBytes(changed)
+		if _, err := LoadReference(m, sample); !errors.Is(err, ErrManifestInvalid) {
+			t.Fatalf("empty review accepted: %v", err)
+		}
+	}
+	for i := range m.Samples {
+		if m.Samples[i].Split != sample.Split {
+			m.Samples[i].SHA256 = sample.SHA256
+			if err := m.Validate(newFakeClock().Now()); !errors.Is(err, ErrManifestInvalid) {
+				t.Fatalf("duplicate across splits accepted: %v", err)
+			}
+			return
+		}
+	}
+	t.Fatal("fixture has no held-out source")
 }

@@ -1,6 +1,7 @@
 package benchmark
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -120,7 +121,10 @@ func TestLedgerRetriesNeedSettledPriorAttempt(t *testing.T) {
 	if _, err := l.Reserve(reserveReq(m, "op", 4, 10)); !errors.Is(err, ErrAttemptLimit) {
 		t.Fatalf("attempt limit, got %v", err)
 	}
-	s, _ := l.Status()
+	s, setupErr := l.Status()
+	if setupErr != nil {
+		t.Fatal(setupErr)
+	}
 	if s.SettledMicro != 4 || s.AmbiguousMicro != 10 || s.CommittedMicro != 14 {
 		t.Fatalf("ambiguous attempt must stay counted at full reservation: %+v", s)
 	}
@@ -146,7 +150,10 @@ func TestLedgerExpiryCountsAndBlocksLateSettlement(t *testing.T) {
 	if _, err := l.Reserve(reserveReq(m, "other", 1, 31)); !errors.Is(err, ErrOverCap) {
 		t.Fatalf("expired reservation must still count, got %v", err)
 	}
-	s, _ := l.Status()
+	s, setupErr := l.Status()
+	if setupErr != nil {
+		t.Fatal(setupErr)
+	}
 	if s.AmbiguousMicro != 70 || s.Reservations[0].State != StateExpired {
 		t.Fatalf("snapshot %+v", s)
 	}
@@ -163,7 +170,10 @@ func TestLedgerManifestRevisions(t *testing.T) {
 
 	// Another process registers revision 2. The first process still holds
 	// revision 1 and must be refused, not allowed to spend under old terms.
-	other, _ := OpenLedger(dir, "trial-x", clock)
+	other, setupErr := OpenLedger(dir, "trial-x", clock)
+	if setupErr != nil {
+		t.Fatal(setupErr)
+	}
 	m2 := ledgerManifest(2, 500)
 	if err := other.RegisterManifest(m2); err != nil {
 		t.Fatal(err)
@@ -205,7 +215,11 @@ func TestLedgerConcurrentManifestChangeAndReserve(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			l, _ := OpenLedger(dir, "trial-x", clock)
+			l, openErr := OpenLedger(dir, "trial-x", clock)
+			if openErr != nil {
+				t.Error(openErr)
+				return
+			}
 			if i == 10 {
 				if err := l.RegisterManifest(ledgerManifest(2, 1_000_000)); err != nil {
 					t.Error(err)
@@ -224,7 +238,10 @@ func TestLedgerConcurrentManifestChangeAndReserve(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
-	l, _ := OpenLedger(dir, "trial-x", clock)
+	l, setupErr := OpenLedger(dir, "trial-x", clock)
+	if setupErr != nil {
+		t.Fatal(setupErr)
+	}
 	s, err := l.Status()
 	if err != nil {
 		t.Fatal(err)
@@ -249,7 +266,11 @@ func TestLedgerGoroutineContentionNeverExceedsCap(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			l, _ := OpenLedger(dir, "trial-x", SystemClock{})
+			l, openErr := OpenLedger(dir, "trial-x", SystemClock{})
+			if openErr != nil {
+				t.Error(openErr)
+				return
+			}
 			_, err := l.Reserve(reserveReq(m, fmt.Sprintf("g%d", i), 1, 70))
 			if err == nil {
 				ok.Add(1)
@@ -340,13 +361,19 @@ func TestLedgerCrossProcessContention(t *testing.T) {
 		if len(f) != 2 || f[0] != "GRANTED" {
 			t.Fatalf("helper %d output %q", i, outs[i])
 		}
-		n, _ := strconv.Atoi(f[1])
+		n, setupErr := strconv.Atoi(f[1])
+		if setupErr != nil {
+			t.Fatal(setupErr)
+		}
 		total += n
 	}
 	if total != 1000/30 {
 		t.Fatalf("processes were granted %d reservations, want exactly %d", total, 1000/30)
 	}
-	l, _ := OpenLedger(dir, "trial-x", SystemClock{})
+	l, setupErr := OpenLedger(dir, "trial-x", SystemClock{})
+	if setupErr != nil {
+		t.Fatal(setupErr)
+	}
 	s, err := l.Status()
 	if err != nil {
 		t.Fatal(err)
@@ -367,7 +394,10 @@ func TestLedgerSurvivesProcessCrash(t *testing.T) {
 	}
 	// The crashed process's lock is gone (the kernel released it) and its
 	// reservation is still counted after the restart.
-	l, _ := OpenLedger(dir, "trial-x", SystemClock{})
+	l, setupErr := OpenLedger(dir, "trial-x", SystemClock{})
+	if setupErr != nil {
+		t.Fatal(setupErr)
+	}
 	s, err := l.Status()
 	if err != nil {
 		t.Fatal(err)
@@ -428,12 +458,17 @@ func TestLedgerTamperingIsRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "trial-x.ledger.jsonl")
-	raw, _ := os.ReadFile(path)
+	raw, setupErr := os.ReadFile(path)
+	if setupErr != nil {
+		t.Fatal(setupErr)
+	}
 	edited := strings.Replace(string(raw), `"amount_micro_usd":900`, `"amount_micro_usd":9`, 1)
 	if edited == string(raw) {
 		t.Fatal("fixture edit did not apply")
 	}
-	os.WriteFile(path, []byte(edited), 0o600)
+	if err := os.WriteFile(path, []byte(edited), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := l.Reserve(reserveReq(m, "op2", 1, 10)); !errors.Is(err, ErrLedgerCorrupt) {
 		t.Fatalf("edited journal must be refused, got %v", err)
 	}
@@ -450,7 +485,10 @@ func TestLedgerUnavailableFailsClosed(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 	dir := t.TempDir()
-	l, _ := OpenLedger(dir, "trial-x", nil)
+	l, setupErr := OpenLedger(dir, "trial-x", nil)
+	if setupErr != nil {
+		t.Fatal(setupErr)
+	}
 	m := ledgerManifest(1, 1000)
 	if _, err := l.Reserve(reserveReq(m, "op", 1, 1)); !errors.Is(err, ErrLedgerUnavailable) {
 		t.Fatalf("reserve before the trial opens must fail, got %v", err)
@@ -461,22 +499,33 @@ func TestLedgerUnavailableFailsClosed(t *testing.T) {
 	}
 	t.Cleanup(func() { os.Chmod(ro, 0o700) })
 	if os.Geteuid() != 0 {
-		rol, _ := OpenLedger(ro, "trial-x", nil)
+		rol, setupErr := OpenLedger(ro, "trial-x", nil)
+		if setupErr != nil {
+			t.Fatal(setupErr)
+		}
 		if err := rol.RegisterManifest(m); !errors.Is(err, ErrLedgerUnavailable) {
 			t.Fatalf("unwritable directory must fail closed, got %v", err)
 		}
 	}
-	busy, _ := OpenLedger(t.TempDir(), "trial-x", nil)
+	busy, setupErr := OpenLedger(t.TempDir(), "trial-x", nil)
+	if setupErr != nil {
+		t.Fatal(setupErr)
+	}
 	busy.lockTimeout = 20 * time.Millisecond
-	lock, _ := os.OpenFile(busy.lockPath(), os.O_CREATE|os.O_RDWR, 0o600)
+	lock, setupErr := os.OpenFile(busy.lockPath(), os.O_CREATE|os.O_RDWR, 0o600)
+	if setupErr != nil {
+		t.Fatal(setupErr)
+	}
 	defer lock.Close()
-	if err := lockFile(lock, time.Second); err != nil {
+	if err := lockFile(context.Background(), lock, time.Second); err != nil {
 		t.Fatal(err)
 	}
 	if err := busy.RegisterManifest(m); !errors.Is(err, ErrLedgerBusy) {
 		t.Fatalf("held lock must time out closed, got %v", err)
 	}
-	unlockFile(lock)
+	if err := unlockFile(lock); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestLedgerOverrunFreezesTrial(t *testing.T) {
@@ -491,7 +540,10 @@ func TestLedgerOverrunFreezesTrial(t *testing.T) {
 	if _, err := l.Reserve(reserveReq(m, "op2", 1, 1)); !errors.Is(err, ErrTrialFrozen) {
 		t.Fatalf("frozen trial must refuse, got %v", err)
 	}
-	s, _ := l.Status()
+	s, setupErr := l.Status()
+	if setupErr != nil {
+		t.Fatal(setupErr)
+	}
 	if s.SettledMicro != 150 || !s.Frozen {
 		t.Fatalf("snapshot %+v", s)
 	}

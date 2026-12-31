@@ -258,11 +258,13 @@ func main() {
 		}
 		refPath := filepath.Join("references", strings.ToLower(s.code)+".json")
 		write(filepath.Join(dir, refPath), ref)
+		refBytes, err := os.ReadFile(filepath.Join(dir, refPath))
+		must(err)
 		dest := []string{"cand-precise", "cand-fast", "cand-flawed", "cand-live-pending"}
 		mSamples = append(mSamples, map[string]any{
 			"code": s.code, "group": s.group, "split": s.split, "path": mediaPath, "sha256": digest(media),
 			"size_bytes": len(media), "duration_sec": s.duration, "language": "en", "format": s.format,
-			"approved": true, "destinations": dest, "reference": refPath,
+			"approved": true, "destinations": dest, "reference": refPath, "reference_sha256": digest(refBytes),
 		})
 
 		for _, c := range candidates {
@@ -343,5 +345,6 @@ func main() {
 	raw, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
 	must(err)
 	must(os.WriteFile(filepath.Join(dir, "manifest.sha256"), []byte(digest(raw)+"\n"), 0o644))
-	fmt.Println(digest(raw))
+	_, err = fmt.Println(digest(raw))
+	must(err)
 }

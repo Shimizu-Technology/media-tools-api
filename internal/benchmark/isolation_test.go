@@ -13,7 +13,10 @@ import (
 // network: no imports of other internal packages, and net/http only in the
 // gate, which never dials without a permit.
 func TestPackageStaysIsolated(t *testing.T) {
-	files, _ := filepath.Glob("*.go")
+	files, setupErr := filepath.Glob("*.go")
+	if setupErr != nil {
+		t.Fatal(setupErr)
+	}
 	for _, f := range files {
 		if strings.HasSuffix(f, "_test.go") {
 			continue
@@ -23,7 +26,10 @@ func TestPackageStaysIsolated(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, imp := range parsed.Imports {
-			path, _ := strconv.Unquote(imp.Path.Value)
+			path, setupErr := strconv.Unquote(imp.Path.Value)
+			if setupErr != nil {
+				t.Fatal(setupErr)
+			}
 			if strings.Contains(path, "media-tools-api/") {
 				t.Errorf("%s imports app package %s", f, path)
 			}

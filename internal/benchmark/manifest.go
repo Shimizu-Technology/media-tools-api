@@ -5,11 +5,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -72,6 +74,7 @@ type Manifest struct {
 	// Set by LoadManifest, never read from JSON.
 	Digest string `json:"-"`
 	Dir    string `json:"-"`
+	source string
 }
 
 // Budget is the hard ceiling for the whole trial, in micro-USD (1e-6 USD) so
@@ -102,18 +105,19 @@ type SpeedTarget struct {
 // Sample is one approved source. The manifest carries only a non-identifying
 // code and a fingerprint; the media and reference stay in private local files.
 type Sample struct {
-	Code         string   `json:"code"`
-	Group        string   `json:"group"`
-	Split        string   `json:"split"`
-	Path         string   `json:"path"`
-	SHA256       string   `json:"sha256"`
-	SizeBytes    int64    `json:"size_bytes"`
-	DurationSec  float64  `json:"duration_sec"`
-	Language     string   `json:"language"`
-	Format       string   `json:"format"`
-	Approved     bool     `json:"approved"`
-	Destinations []string `json:"destinations"`
-	Reference    string   `json:"reference"`
+	Code            string   `json:"code"`
+	Group           string   `json:"group"`
+	Split           string   `json:"split"`
+	Path            string   `json:"path"`
+	SHA256          string   `json:"sha256"`
+	SizeBytes       int64    `json:"size_bytes"`
+	DurationSec     float64  `json:"duration_sec"`
+	Language        string   `json:"language"`
+	Format          string   `json:"format"`
+	Approved        bool     `json:"approved"`
+	Destinations    []string `json:"destinations"`
+	Reference       string   `json:"reference"`
+	ReferenceSHA256 string   `json:"reference_sha256"`
 }
 
 // Candidate is one pinned route under test.
@@ -179,7 +183,11 @@ func DigestFile(path string) (string, int64, error) {
 	if err != nil {
 		return "", 0, err
 	}
-	defer f.Close()
+	return fingerprint(f)
+}
+
+func fingerprint(f *os.File) (digest string, size int64, err error) {
+	defer func() { err = errors.Join(err, f.Close()) }()
 	h := sha256.New()
 	n, err := io.Copy(h, f)
 	if err != nil {
@@ -207,6 +215,9 @@ func LoadManifest(path, pinnedDigest string, now time.Time) (*Manifest, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var m Manifest
+	if !json.Valid(raw) {
+		return nil, ErrManifestInvalid
+	}
 	if err := dec.Decode(&m); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrManifestInvalid, err)
 	}
@@ -216,6 +227,7 @@ func LoadManifest(path, pinnedDigest string, now time.Time) (*Manifest, error) {
 		return nil, fmt.Errorf("%w: %v", ErrManifestInvalid, err)
 	}
 	m.Dir = abs
+	m.source = filepath.Join(abs, filepath.Base(path))
 	if err := m.Validate(now); err != nil {
 		return nil, err
 	}
@@ -278,6 +290,7 @@ func (m *Manifest) Validate(now time.Time) error {
 	for _, c := range m.Candidates {
 		candidateIDs[c.ID] = true
 	}
+	bySource := map[string]string{}
 	for i, s := range m.Samples {
 		where := fmt.Sprintf("samples[%d]", i)
 		if !codePattern.MatchString(s.Code) {
@@ -290,6 +303,13 @@ func (m *Manifest) Validate(now time.Time) error {
 		if !sha256Pattern.MatchString(s.SHA256) {
 			add("%s sha256 must be lowercase hex", where)
 		}
+		if !sha256Pattern.MatchString(s.ReferenceSHA256) {
+			add("%s must pin reference_sha256", where)
+		}
+		if previous, exists := bySource[s.SHA256]; exists && previous != s.Split {
+			add("%s repeats a source across dev and heldout", where)
+		}
+		bySource[s.SHA256] = s.Split
 		if s.SizeBytes <= 0 {
 			add("%s size_bytes must be positive", where)
 		}
@@ -358,7 +378,12 @@ func (m *Manifest) Validate(now time.Time) error {
 		if c.Model == "" && c.Adapter != AdapterUnavailable {
 			add("%s model is required", where)
 		}
+		stepNames := map[string]bool{}
 		for j, st := range c.Steps {
+			if stepNames[st.Name] {
+				add("%s duplicate step %q", where, st.Name)
+			}
+			stepNames[st.Name] = true
 			if st.Name == "" {
 				add("%s steps[%d] name is required", where, j)
 			}
@@ -455,9 +480,10 @@ func (m *Manifest) Sample(code string) (*Sample, bool) {
 	return nil, false
 }
 
-// VerifiedSamples is the set of sample codes whose bytes were fingerprinted
-// against the manifest in this process.
-type VerifiedSamples map[string]bool
+// VerifiedSamples maps each verified sample code to the reviewed manifest digest.
+type VerifiedSamples map[string]string
+
+func (s *Sample) permits(candidate string) bool { return slices.Contains(s.Destinations, candidate) }
 
 // VerifySamples fingerprints every selected sample and fails closed on the
 // first unapproved, missing or modified one. Nothing is read beyond the
@@ -472,14 +498,18 @@ func (m *Manifest) VerifySamples(codes []string) (VerifiedSamples, error) {
 		if !s.Approved {
 			return nil, fmt.Errorf("%w: %q", ErrSampleNotApproved, code)
 		}
-		digest, size, err := DigestFile(m.Resolve(s.Path))
+		f, err := os.OpenInRoot(m.Dir, s.Path)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %q could not be read", ErrSampleFingerprint, code)
+			return nil, fmt.Errorf("%w: %q: %w", ErrSampleFingerprint, code, err)
+		}
+		digest, size, err := fingerprint(f)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %q could not be read: %w", ErrSampleFingerprint, code, err)
 		}
 		if digest != s.SHA256 || size != s.SizeBytes {
 			return nil, fmt.Errorf("%w: %q", ErrSampleFingerprint, code)
 		}
-		verified[code] = true
+		verified[code] = m.Digest
 	}
 	return verified, nil
 }

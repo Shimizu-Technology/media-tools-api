@@ -29,8 +29,12 @@ func writeLiveManifest(t *testing.T, clock Clock, mutate func(map[string]any)) s
 	t.Helper()
 	dir := t.TempDir()
 	media := []byte("SYNTHETIC LIVE GATE SAMPLE")
-	os.WriteFile(filepath.Join(dir, "s1.bin"), media, 0o600)
-	os.WriteFile(filepath.Join(dir, "s1.json"), []byte(`{}`), 0o600)
+	if err := os.WriteFile(filepath.Join(dir, "s1.bin"), media, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "s1.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	price := map[string]any{"per_audio_minute_micro_usd": 1000, "per_request_micro_usd": 50,
 		"per_mb_egress_micro_usd": 10, "per_mb_storage_micro_usd": 5}
 	doc := map[string]any{
@@ -45,9 +49,9 @@ func writeLiveManifest(t *testing.T, clock Clock, mutate func(map[string]any)) s
 		},
 		"samples": []map[string]any{
 			{"code": "S1", "group": "A", "split": "dev", "path": "s1.bin", "sha256": DigestBytes(media), "size_bytes": len(media),
-				"duration_sec": 125, "language": "en", "format": "m4a", "approved": true, "destinations": []string{"live-a"}, "reference": "s1.json"},
-			{"code": "S2", "group": "A", "split": "heldout", "path": "s1.bin", "sha256": DigestBytes(media), "size_bytes": len(media),
-				"duration_sec": 125, "language": "en", "format": "m4a", "approved": false, "destinations": []string{"live-a"}, "reference": "s1.json"},
+				"duration_sec": 125, "language": "en", "format": "m4a", "approved": true, "destinations": []string{"live-a"}, "reference": "s1.json", "reference_sha256": DigestBytes([]byte("{}"))},
+			{"code": "S2", "group": "A", "split": "heldout", "path": "s2.bin", "sha256": DigestBytes([]byte("held-out source")), "size_bytes": len(media),
+				"duration_sec": 125, "language": "en", "format": "m4a", "approved": false, "destinations": []string{"live-a"}, "reference": "s1.json", "reference_sha256": DigestBytes([]byte("{}"))},
 		},
 		"candidates": []map[string]any{
 			{"id": "live-a", "kind": "speech", "adapter": "future-http", "provider": "acct-a", "model": "m", "version": "2027-01-01",
@@ -61,9 +65,14 @@ func writeLiveManifest(t *testing.T, clock Clock, mutate func(map[string]any)) s
 	if mutate != nil {
 		mutate(doc)
 	}
-	raw, _ := json.MarshalIndent(doc, "", " ")
+	raw, setupErr := json.MarshalIndent(doc, "", " ")
+	if setupErr != nil {
+		t.Fatal(setupErr)
+	}
 	path := filepath.Join(dir, "manifest.json")
-	os.WriteFile(path, raw, 0o600)
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	return path
 }
 
@@ -105,8 +114,14 @@ var dispatch = DispatchRequest{Candidate: "live-a", Step: "transcribe", Sample: 
 func TestWorstCaseIncludesEveryComponent(t *testing.T) {
 	clock := newFakeClock()
 	m := liveManifest(t, clock, nil)
-	c, _ := m.Candidate("live-a")
-	s, _ := m.Sample("S1")
+	c, ok := m.Candidate("live-a")
+	if !ok {
+		t.Fatal("fixture entry missing")
+	}
+	s, ok := m.Sample("S1")
+	if !ok {
+		t.Fatal("fixture entry missing")
+	}
 	bd, err := WorstCase(c.Steps[0], s)
 	if err != nil {
 		t.Fatal(err)
@@ -118,7 +133,10 @@ func TestWorstCaseIncludesEveryComponent(t *testing.T) {
 			t.Fatalf("%s = %d, want %d (%v)", k, bd[k], v, bd)
 		}
 	}
-	b, _ := m.Candidate("live-b")
+	b, ok := m.Candidate("live-b")
+	if !ok {
+		t.Fatal("fixture entry missing")
+	}
 	if _, err := WorstCase(b.Steps[0], s); !errors.Is(err, ErrUnknownCost) {
 		t.Fatalf("missing price components must refuse, got %v", err)
 	}
@@ -169,7 +187,7 @@ func TestGateRefusalsNeverReserveOrDial(t *testing.T) {
 			if called || base.calls.Load() != 0 {
 				t.Fatal("dispatch ran after a refusal")
 			}
-			if s, _ := l.Status(); len(s.Reservations) != 0 {
+			if s, err := l.Status(); err != nil || len(s.Reservations) != 0 {
 				t.Fatalf("refusal left a reservation: %+v", s.Reservations)
 			}
 		})
@@ -223,7 +241,10 @@ func TestGateOverCapAndConcurrentDispatch(t *testing.T) {
 	if ok != 20_000/3065 {
 		t.Fatalf("granted %d", ok)
 	}
-	s, _ := l.Status()
+	s, setupErr := l.Status()
+	if setupErr != nil {
+		t.Fatal(setupErr)
+	}
 	if s.CommittedMicro > s.CapMicro {
 		t.Fatalf("cap exceeded: %+v", s)
 	}
@@ -270,7 +291,10 @@ func TestExecuteSettlementPaths(t *testing.T) {
 		run("panic", func(context.Context) (Outcome, error) { panic("adapter bug") })
 	}()
 
-	s, _ := l.Status()
+	s, setupErr := l.Status()
+	if setupErr != nil {
+		t.Fatal(setupErr)
+	}
 	states := map[string]ReservationView{}
 	for _, r := range s.Reservations {
 		states[r.OpID] = r
@@ -308,7 +332,10 @@ func TestGuardedTransport(t *testing.T) {
 	client := &http.Client{Transport: tr}
 
 	send := func(ctx context.Context, url string) error {
-		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, url, http.NoBody)
+		req, setupErr := http.NewRequestWithContext(ctx, http.MethodPost, url, http.NoBody)
+		if setupErr != nil {
+			t.Fatal(setupErr)
+		}
 		resp, err := client.Do(req)
 		if err == nil {
 			resp.Body.Close()
@@ -337,7 +364,9 @@ func TestGuardedTransport(t *testing.T) {
 	if base.calls.Load() != 1 {
 		t.Fatalf("base transport called %d times, want 1", base.calls.Load())
 	}
-	l.Settle(p.OpID, p.Attempt, 0)
+	if err := l.Settle(dispatch.OpID, dispatch.Attempt, 0); err != nil {
+		t.Fatal(err)
+	}
 
 	req2 := dispatch
 	req2.OpID = "late"
@@ -350,11 +379,133 @@ func TestGuardedTransport(t *testing.T) {
 		t.Fatalf("expired permit: %v", err)
 	}
 	disabled := &http.Client{Transport: &GuardedTransport{}}
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.example.test/", http.NoBody)
+	req, setupErr := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.example.test/", http.NoBody)
+	if setupErr != nil {
+		t.Fatal(setupErr)
+	}
 	if _, err := disabled.Do(req); !errors.Is(err, ErrNetworkDisabled) {
 		t.Fatalf("zero-value transport must refuse: %v", err)
 	}
 	if base.calls.Load() != 1 {
 		t.Fatal("refused requests reached the base transport")
+	}
+}
+
+// A second, refused request cannot prove that the first one never left.
+func TestAlreadySentAttemptCannotSettleAsUnsent(t *testing.T) {
+	clock := newFakeClock()
+	g, l := newGate(t, clock, liveManifest(t, clock, nil))
+	base := &countingTransport{}
+	tr := &GuardedTransport{Base: base, Clock: clock}
+	_, err := g.Execute(context.Background(), dispatch, func(ctx context.Context) (Outcome, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.example.test/v1", http.NoBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := tr.RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		_, err = tr.RoundTrip(req)
+		return Outcome{}, err
+	})
+	if err == nil || base.calls.Load() != 1 {
+		t.Fatalf("calls %d, error %v", base.calls.Load(), err)
+	}
+	s, err := l.Status()
+	if err != nil || s.AmbiguousMicro != 3065 {
+		t.Fatalf("reservation after dispatch and rejected reuse: %+v, %v", s, err)
+	}
+}
+
+func TestPermitRechecksApprovalBeforeSending(t *testing.T) {
+	for _, reason := range []string{"expired", "revised", "settled", "frozen", "callback returned"} {
+		t.Run(reason, func(t *testing.T) {
+			clock := newFakeClock()
+			m := liveManifest(t, clock, nil)
+			g, l := newGate(t, clock, m)
+			if reason == "expired" {
+				clock.Advance(24*time.Hour - time.Second)
+			}
+			ctx := context.Background()
+			if reason == "callback returned" {
+				_, err := g.Execute(ctx, dispatch, func(c context.Context) (Outcome, error) { ctx = c; return Outcome{}, ErrNotSent })
+				if !errors.Is(err, ErrNotSent) {
+					t.Fatal(err)
+				}
+			} else {
+				p, err := g.Authorize(ctx, dispatch)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx = WithPermit(ctx, p)
+			}
+			switch reason {
+			case "expired":
+				clock.Advance(2 * time.Second)
+			case "revised":
+				rev := *m
+				rev.Revision++
+				rev.Digest = DigestBytes([]byte("revised"))
+				if err := l.RegisterManifest(&rev); err != nil {
+					t.Fatal(err)
+				}
+			case "settled":
+				if err := l.Settle(dispatch.OpID, 1, 0); err != nil {
+					t.Fatal(err)
+				}
+			case "frozen":
+				other := dispatch
+				other.OpID = "other"
+				if _, err := g.Authorize(context.Background(), other); err != nil {
+					t.Fatal(err)
+				}
+				if err := l.Settle(other.OpID, 1, 4000); !errors.Is(err, ErrTrialFrozen) {
+					t.Fatal(err)
+				}
+			}
+			base := &countingTransport{}
+			tr := &GuardedTransport{Base: base, Clock: clock}
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.example.test/v1", http.NoBody)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tr.RoundTrip(req); !errors.Is(err, ErrNotSent) || base.calls.Load() != 0 {
+				t.Fatalf("%s approval reached transport %d times: %v", reason, base.calls.Load(), err)
+			}
+		})
+	}
+}
+
+func TestBudgetRejectsOverflowingTotal(t *testing.T) {
+	clock := newFakeClock()
+	m := liveManifest(t, clock, nil)
+	_, l := newGate(t, clock, m)
+	_, err := l.Reserve(ReserveRequest{OpID: "overflow", Attempt: 1, MaxAttempts: 1, Lease: time.Minute,
+		ManifestRev: m.Revision, ManifestDigest: m.Digest, Breakdown: map[string]int64{"audio": 1<<63 - 1, "request": 1}})
+	if !errors.Is(err, ErrUnknownCost) {
+		t.Fatalf("overflowing charge accepted: %v", err)
+	}
+}
+
+func TestApprovalRechecksInputAndContext(t *testing.T) {
+	clock := newFakeClock()
+	m := liveManifest(t, clock, nil)
+	g, l := newGate(t, clock, m)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := g.Authorize(ctx, dispatch); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(m.Resolve(m.Samples[0].Path), []byte("new input"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Authorize(context.Background(), dispatch); !errors.Is(err, ErrSampleFingerprint) {
+		t.Fatalf("changed input accepted: %v", err)
+	}
+	s, err := l.Status()
+	if err != nil || len(s.Reservations) != 0 {
+		t.Fatalf("unexpected reservation %+v %v", s, err)
 	}
 }

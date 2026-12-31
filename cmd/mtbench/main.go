@@ -15,6 +15,7 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -30,7 +31,14 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-func run(args []string, stdout, stderr io.Writer) int {
+func run(args []string, out, stderr io.Writer) (status int) {
+	// A full disk or broken pipeline must not look like a successful export.
+	stdout := bufio.NewWriter(out)
+	defer func() {
+		if err := stdout.Flush(); err != nil {
+			status = 1
+		}
+	}()
 	if len(args) == 0 {
 		usage(stderr)
 		return 2
@@ -152,7 +160,9 @@ func cmdRun(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	rep.WriteText(out)
+	if err := rep.WriteText(out); err != nil {
+		return err
+	}
 	if *jsonOut != "" {
 		b, err := json.MarshalIndent(rep, "", "  ")
 		if err != nil {

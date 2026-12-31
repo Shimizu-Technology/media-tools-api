@@ -198,6 +198,33 @@ func structuralProblems(h Hypothesis, duration float64) []string {
 	return out
 }
 
+// representedDuration takes the union of timed speech and explicitly marked
+// gaps. A tiny declared gap cannot stand in for the rest of the excerpt.
+func representedDuration(ex Excerpt, segs []Segment, gaps []Span) (float64, bool) {
+	spans := make([]Span, 0, len(segs)+len(gaps))
+	declared := false
+	for _, g := range gaps {
+		if overlaps(g.Start, g.End, ex.Start, ex.End) > 0 {
+			spans = append(spans, g)
+			declared = true
+		}
+	}
+	for _, s := range segs {
+		if len(normalize(s.Text)) > 0 {
+			spans = append(spans, Span{Start: s.Start, End: s.End})
+		}
+	}
+	sort.Slice(spans, func(i, j int) bool { return spans[i].Start < spans[j].Start })
+	end := ex.Start
+	var covered float64
+	for _, span := range spans {
+		next := min(ex.End, span.End)
+		covered += max(0, next-max(end, span.Start))
+		end = max(end, next)
+	}
+	return covered, declared
+}
+
 // ScoreSample scores one completed attempt against its reference. Speed and
 // cost are scored by the runner because they depend on timing and the whole
 // candidate.
@@ -207,32 +234,30 @@ func ScoreSample(ref Reference, h Hypothesis, caps Capabilities, sc Scoring) Sam
 
 	// Words and coverage over checked excerpts only.
 	var refToks, hypToks []string
-	represented, speechSpans := 0, 0
+	var represented, speechSeconds float64
 	for _, ex := range ref.Excerpts {
 		segs := segmentsIn(h, ex.Start, ex.End)
-		gapDeclared := false
-		for _, g := range h.Gaps {
-			if overlaps(g.Start, g.End, ex.Start, ex.End) > 0 {
-				gapDeclared = true
-			}
-		}
+		covered, gapDeclared := representedDuration(ex, segs, h.Gaps)
 		if gapDeclared {
 			out.DeclaredGaps++
 		}
 		if ex.Inaudible {
 			continue
 		}
-		speechSpans++
+		speechSeconds += ex.End - ex.Start
 		refToks = append(refToks, normalize(ex.Text)...)
 		var exHyp []string
 		for _, s := range segs {
 			exHyp = append(exHyp, normalize(s.Text)...)
 		}
 		hypToks = append(hypToks, exHyp...)
-		switch {
-		case len(exHyp) > 0 || gapDeclared:
-			represented++
-		default:
+		// Even a full-length segment with only one word cannot establish
+		// coverage of a much longer checked utterance. WER scores substitutions.
+		if !gapDeclared && len(exHyp) < len(normalize(ex.Text)) {
+			covered = min(covered, (ex.End-ex.Start)*float64(len(exHyp))/float64(len(normalize(ex.Text))))
+		}
+		represented += covered
+		if covered+1e-6 < ex.End-ex.Start {
 			out.HiddenOmission++
 		}
 	}
@@ -244,8 +269,8 @@ func ScoreSample(ref Reference, h Hypothesis, caps Capabilities, sc Scoring) Sam
 	}
 	out.Categories[CatWords] = 100 * math.Max(0, 1-out.WER)
 	coverage := 100.0
-	if speechSpans > 0 {
-		coverage = 100 * float64(represented) / float64(speechSpans)
+	if speechSeconds > 0 {
+		coverage = 100 * represented / speechSeconds
 	}
 	// The other half of reliability (first-attempt completion) is added by
 	// the runner; store coverage alone for now.
@@ -277,12 +302,23 @@ func ScoreSample(ref Reference, h Hypothesis, caps Capabilities, sc Scoring) Sam
 }
 
 func entityScore(ref Reference, h Hypothesis, out *SampleScore) float64 {
+	// Unchecked portions of long recordings have no ground truth. A number
+	// outside the annotated windows is neither a match nor a fabrication.
 	var all []string
-	for _, s := range h.Segments {
-		all = append(all, normalize(s.Text)...)
+	for _, seg := range h.Segments {
+		mid := (seg.Start + seg.End) / 2
+		for _, ex := range ref.Excerpts {
+			if !ex.Inaudible && mid >= ex.Start && mid < ex.End {
+				all = append(all, normalize(seg.Text)...)
+				break
+			}
+		}
 	}
 	refNums := map[string]bool{}
 	for _, ex := range ref.Excerpts {
+		if ex.Inaudible {
+			continue
+		}
 		for _, t := range normalize(ex.Text) {
 			if isNumeric(t) {
 				refNums[t] = true
@@ -303,35 +339,22 @@ func entityScore(ref Reference, h Hypothesis, out *SampleScore) float64 {
 			out.Critical = append(out.Critical, "missing critical entity "+strings.Join(toks, " "))
 		}
 	}
-	recall := 1.0
-	if len(ref.Entities) > 0 {
-		recall = float64(found) / float64(len(ref.Entities))
-	}
-	// Precision over numbers: an amount or date the reference never says is a
-	// fabricated figure and always critical.
-	hypNums, goodNums := 0, 0
-	for _, t := range all {
-		if !isNumeric(t) {
-			continue
-		}
-		hypNums++
-		if refNums[t] {
-			goodNums++
-		} else {
-			out.Critical = append(out.Critical, "unsupported figure "+t)
+	unexpected := 0
+	for _, token := range all {
+		if isNumeric(token) && !refNums[token] {
+			unexpected++
+			out.Critical = append(out.Critical, "unsupported figure "+token)
+			out.Disqualify = append(out.Disqualify, "fabricated figure in checked speech: "+token)
 		}
 	}
-	precision := 1.0
-	if hypNums > 0 {
-		precision = float64(goodNums) / float64(hypNums)
+	// F1 = 2TP / (2TP + FP + FN). Only annotated entities are expected.
+	if len(ref.Entities)+unexpected == 0 {
+		return 100
 	}
-	if precision+recall == 0 {
-		return 0
-	}
-	return 100 * 2 * precision * recall / (precision + recall)
+	return 200 * float64(found) / float64(len(ref.Entities)+found+unexpected)
 }
 
-// scoreSpeakers computes 100*(1-DER) on a 0.1 s grid over checked excerpts,
+// scoreSpeakers computes 100*(1-DER) over checked speaker time,
 // mapping anonymous hypothesis labels to reference speakers with the best
 // one-to-one assignment. Single-speaker references are excluded for every
 // candidate.
@@ -349,21 +372,19 @@ func scoreSpeakers(ref Reference, h Hypothesis, caps Capabilities, out *SampleSc
 		out.Categories[CatSpeakers] = 0
 		return
 	}
+	// Keep every active speaker in each 100 ms frame. Overlap contributes
+	// one unit of reference time per speaker, not just the last label seen.
 	const step = 0.1
-	type frame struct{ ref, hyp string }
-	var frames []frame
+	frames := map[int]map[string]bool{}
 	for _, ex := range ref.Excerpts {
 		if ex.Inaudible || ex.Speaker == "" {
 			continue
 		}
-		for t := ex.Start + step/2; t < ex.End; t += step {
-			hyp := ""
-			for _, s := range h.Segments {
-				if t >= s.Start && t < s.End {
-					hyp = s.Speaker
-				}
+		for k := int(math.Ceil(ex.Start/step - 0.5)); (float64(k)+0.5)*step < ex.End; k++ {
+			if frames[k] == nil {
+				frames[k] = map[string]bool{}
 			}
-			frames = append(frames, frame{ex.Speaker, hyp})
+			frames[k][ex.Speaker] = true
 		}
 	}
 	if len(frames) == 0 {
@@ -372,16 +393,27 @@ func scoreSpeakers(ref Reference, h Hypothesis, caps Capabilities, out *SampleSc
 	}
 	co := map[[2]string]int{}
 	refSet, hypSet := map[string]bool{}, map[string]bool{}
-	for _, f := range frames {
-		refSet[f.ref] = true
-		if f.hyp != "" {
-			hypSet[f.hyp] = true
-			co[[2]string{f.ref, f.hyp}]++
+	reference, total := 0, 0
+	for k, active := range frames {
+		at := (float64(k) + 0.5) * step
+		predicted := map[string]bool{}
+		for _, seg := range h.Segments {
+			if seg.Speaker != "" && seg.Start <= at && at < seg.End {
+				predicted[seg.Speaker] = true
+			}
+		}
+		reference += len(active)
+		total += max(len(active), len(predicted))
+		for r := range active {
+			refSet[r] = true
+			for h := range predicted {
+				hypSet[h] = true
+				co[[2]string{r, h}]++
+			}
 		}
 	}
-	refs, hyps := keys(refSet), keys(hypSet)
-	best := bestAssignment(refs, hyps, co)
-	der := 1 - float64(best)/float64(len(frames))
+	best := bestAssignment(keys(refSet), keys(hypSet), co)
+	der := float64(total-best) / float64(reference)
 	out.Categories[CatSpeakers] = 100 * math.Max(0, 1-der)
 }
 
@@ -452,30 +484,34 @@ func scoreTiming(ref Reference, h Hypothesis, caps Capabilities, sc Scoring, out
 	tol := sc.TimingToleranceSec
 	hit := 0
 	for _, a := range ref.Anchors {
-		want := strings.Join(normalize(a.Word), " ")
-		ok := false
-		for _, s := range h.Segments {
-			if len(s.Words) > 0 {
-				for _, w := range s.Words {
-					if strings.Join(normalize(w.W), " ") == want && math.Abs(w.Start-a.Time) <= tol {
-						ok = true
-					}
-				}
-				continue
-			}
-			// Without word timing, estimate each word's time by its position in
-			// the segment. Long segments therefore cannot claim precise timing.
-			toks := normalize(s.Text)
-			for i, t := range toks {
-				est := s.Start + (s.End-s.Start)*float64(i)/float64(len(toks))
-				if t == want && math.Abs(est-a.Time) <= tol {
-					ok = true
-				}
-			}
-		}
-		if ok {
+		best := nearestAnchor(h, a)
+		if math.Abs(best-a.Time) <= tol {
 			hit++
 		}
 	}
 	out.Categories[CatTiming] = 100 * float64(hit) / float64(len(ref.Anchors))
+}
+
+// Inspection and scoring must pick the same occurrence of a repeated word.
+func nearestAnchor(h Hypothesis, a Anchor) float64 {
+	want := strings.Join(normalize(a.Word), " ")
+	best := math.Inf(1)
+	consider := func(word string, at float64) {
+		if word == want && math.Abs(at-a.Time) < math.Abs(best-a.Time) {
+			best = at
+		}
+	}
+	for _, seg := range h.Segments {
+		if len(seg.Words) > 0 {
+			for _, word := range seg.Words {
+				consider(strings.Join(normalize(word.W), " "), word.Start)
+			}
+			continue
+		}
+		tokens := normalize(seg.Text)
+		for i, t := range tokens {
+			consider(t, seg.Start+(seg.End-seg.Start)*float64(i)/float64(len(tokens)))
+		}
+	}
+	return best
 }

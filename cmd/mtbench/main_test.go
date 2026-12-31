@@ -41,7 +41,10 @@ func TestRunWritesLabeledReport(t *testing.T) {
 		t.Fatalf("report must be private: %v %v", info, err)
 	}
 	var rep map[string]any
-	raw, _ := os.ReadFile(jsonPath)
+	raw, setupErr := os.ReadFile(jsonPath)
+	if setupErr != nil {
+		t.Fatal(setupErr)
+	}
 	if err := json.Unmarshal(raw, &rep); err != nil || rep["evidence"] != "synthetic" {
 		t.Fatalf("report %v %v", rep["evidence"], err)
 	}
@@ -84,5 +87,19 @@ func TestShowAndVerify(t *testing.T) {
 	code, out, _ = mtbench("ledger", "status", "--dir", dir, "--trial", "demo")
 	if code != 0 || !strings.Contains(out, "records 0") {
 		t.Fatalf("status %d %s", code, out)
+	}
+}
+
+func TestReportWriteErrorFailsCommand(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "closed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	if run([]string{"run", "--manifest", filepath.Join(fixture, "manifest.json"), "--pin", pin(t)}, f, &logs) == 0 {
+		t.Fatal("lost output reported as success")
 	}
 }

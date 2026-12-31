@@ -3,10 +3,12 @@ package benchmark
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -62,10 +64,10 @@ type record struct {
 	Hash           string           `json:"hash"`
 }
 
-func (r record) computeHash() string {
+func (r record) computeHash() (string, error) {
 	r.Hash = ""
-	b, _ := json.Marshal(r) // struct field order is fixed, so this is canonical
-	return DigestBytes(b)
+	b, err := json.Marshal(r) // struct field order is fixed, so this is canonical
+	return DigestBytes(b), err
 }
 
 // ReservationView is a read-only view of one attempt's reservation.
@@ -114,7 +116,7 @@ type ledgerState struct {
 
 func resKey(op string, attempt int) string { return fmt.Sprintf("%s#%d", op, attempt) }
 
-func (st *ledgerState) state(r *ReservationView, now time.Time) string {
+func (r *ReservationView) state(now time.Time) string {
 	if r.State == StateOutstanding && !now.Before(r.ExpiresAt) {
 		return StateExpired
 	}
@@ -128,7 +130,7 @@ func (st *ledgerState) snapshot(now time.Time) Snapshot {
 	}
 	for _, r := range st.reservations {
 		v := *r
-		v.State = st.state(r, now)
+		v.State = r.state(now)
 		switch v.State {
 		case StateSettled:
 			s.SettledMicro += v.ActualMicro
@@ -216,7 +218,10 @@ func OpenLedger(dir, trial string, clock Clock) (*Ledger, error) {
 		return nil, fmt.Errorf("%w: invalid trial id", ErrLedgerUnavailable)
 	}
 	info, err := os.Stat(dir)
-	if err != nil || !info.IsDir() {
+	if err != nil {
+		return nil, errors.Join(ErrLedgerUnavailable, err)
+	}
+	if !info.IsDir() {
 		return nil, fmt.Errorf("%w: ledger directory %q is missing", ErrLedgerUnavailable, dir)
 	}
 	if clock == nil {
@@ -240,7 +245,11 @@ func (t *txn) append(r record) error {
 	r.Prev = t.st.lastHash
 	r.Trial = t.l.trial
 	r.At = t.l.clock.Now().UTC()
-	r.Hash = r.computeHash()
+	hash, err := r.computeHash()
+	if err != nil {
+		return err
+	}
+	r.Hash = hash
 	if err := t.st.apply(r); err != nil {
 		return err
 	}
@@ -252,21 +261,28 @@ func (t *txn) append(r record) error {
 // withTxn runs fn under the lock. Appended records are written as one write
 // call followed by fsync; fn's decisions only become visible once durable.
 func (l *Ledger) withTxn(allowTorn bool, fn func(t *txn) error) error {
+	return l.withContext(context.Background(), allowTorn, fn)
+}
+
+func (l *Ledger) withContext(ctx context.Context, allowTorn bool, fn func(t *txn) error) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	lock, err := os.OpenFile(l.lockPath(), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrLedgerUnavailable, err)
 	}
-	defer lock.Close()
-	if err := lockFile(lock, l.lockTimeout); err != nil {
+	defer func() { err = errors.Join(err, lock.Close()) }()
+	if err := lockFile(ctx, lock, l.lockTimeout); err != nil {
 		return err
 	}
-	defer unlockFile(lock)
+	defer func() { err = errors.Join(err, unlockFile(lock)) }()
 
 	f, err := os.OpenFile(l.journalPath(), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrLedgerUnavailable, err)
 	}
-	defer f.Close()
+	defer func() { err = errors.Join(err, f.Close()) }()
 	st, tornAt, err := l.readState(f)
 	if err != nil {
 		return err
@@ -279,6 +295,9 @@ func (l *Ledger) withTxn(allowTorn bool, fn func(t *txn) error) error {
 		if err := f.Truncate(tornAt); err != nil {
 			return fmt.Errorf("%w: %v", ErrLedgerUnavailable, err)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := fn(t); err != nil {
 		return err
@@ -334,7 +353,11 @@ func (l *Ledger) readState(f *os.File) (*ledgerState, int64, error) {
 		if err := dec.Decode(&r); err != nil {
 			return nil, -1, fmt.Errorf("%w: record %d unreadable", ErrLedgerCorrupt, st.seq+1)
 		}
-		if r.Seq != st.seq+1 || r.Prev != st.lastHash || r.Hash != r.computeHash() {
+		hash, err := r.computeHash()
+		if err != nil {
+			return nil, -1, err
+		}
+		if r.Seq != st.seq+1 || r.Prev != st.lastHash || r.Hash != hash {
 			return nil, -1, fmt.Errorf("%w: hash chain broken at record %d", ErrLedgerCorrupt, st.seq+1)
 		}
 		if st.seq == 0 && r.Type != recOpen {
@@ -404,21 +427,33 @@ type Reservation struct {
 // unresolved attempt, and any amount above what remains of the cap after
 // counting every outstanding, expired and ambiguous reservation.
 func (l *Ledger) Reserve(req ReserveRequest) (*Reservation, error) {
-	if req.OpID == "" || req.Attempt < 1 || req.MaxAttempts < 1 || req.Lease <= 0 {
-		return nil, fmt.Errorf("%w: incomplete reservation request", ErrUnknownCost)
+	return l.reserve(context.Background(), req)
+}
+
+func totalCharge(parts map[string]int64) (int64, error) {
+	if len(parts) == 0 {
+		return 0, ErrUnknownCost
 	}
 	var amount int64
-	for k, v := range req.Breakdown {
-		if v < 0 {
-			return nil, fmt.Errorf("%w: negative %s component", ErrUnknownCost, k)
+	for _, part := range parts {
+		if part < 0 || part > math.MaxInt64-amount {
+			return 0, ErrUnknownCost
 		}
-		amount += v
+		amount += part
 	}
-	if len(req.Breakdown) == 0 {
-		return nil, fmt.Errorf("%w: empty cost breakdown", ErrUnknownCost)
+	return amount, nil
+}
+
+func (l *Ledger) reserve(ctx context.Context, req ReserveRequest) (*Reservation, error) {
+	if req.OpID == "" || req.Attempt < 1 || req.MaxAttempts < 1 || req.Lease <= 0 {
+		return nil, ErrUnknownCost
+	}
+	amount, err := totalCharge(req.Breakdown)
+	if err != nil {
+		return nil, err
 	}
 	var out *Reservation
-	err := l.withTxn(false, func(t *txn) error {
+	err = l.withContext(ctx, false, func(t *txn) error {
 		st := t.st
 		now := l.clock.Now()
 		if !st.opened {
@@ -442,7 +477,7 @@ func (l *Ledger) Reserve(req ReserveRequest) (*Reservation, error) {
 		}
 		if last > 0 {
 			prev := st.reservations[resKey(req.OpID, last)]
-			if s := st.state(prev, now); s != StateSettled {
+			if s := prev.state(now); s != StateSettled {
 				return fmt.Errorf("%w: attempt %d is %s", ErrAmbiguousPrior, last, s)
 			}
 		}
@@ -506,7 +541,7 @@ func (t *txn) liveReservation(op string, attempt int, now time.Time) (*Reservati
 	if !ok {
 		return nil, ErrUnknownReservation
 	}
-	switch t.st.state(res, now) {
+	switch res.state(now) {
 	case StateOutstanding:
 		return res, nil
 	case StateExpired:
@@ -521,6 +556,8 @@ func (t *txn) liveReservation(op string, attempt int, now time.Time) (*Reservati
 func (l *Ledger) Status() (Snapshot, error) {
 	if _, err := os.Stat(l.journalPath()); errors.Is(err, os.ErrNotExist) {
 		return Snapshot{Trial: l.trial}, nil
+	} else if err != nil {
+		return Snapshot{}, errors.Join(ErrLedgerUnavailable, err)
 	}
 	var snap Snapshot
 	err := l.withTxn(false, func(t *txn) error {

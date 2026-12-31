@@ -174,3 +174,27 @@ func TestScoreTimingTolerance(t *testing.T) {
 		t.Fatalf("anchor outside tolerance: %v", s.Categories[CatTiming])
 	}
 }
+
+func TestPartialCoverageAndUncheckedFigures(t *testing.T) {
+	h := perfectHyp()
+	h.Segments = append(h.Segments, Segment{Start: 30, End: 32, Text: "900"})
+	if s := ScoreSample(twoSpeakerRef(), h, Capabilities{}, testScoring); len(s.Critical) > 0 || len(s.Disqualify) > 0 {
+		t.Fatal(s)
+	}
+	h.Segments[0].End = 1
+	h.Gaps = append(h.Gaps, Span{Start: 1, End: 2})
+	s := ScoreSample(twoSpeakerRef(), h, Capabilities{}, testScoring)
+	if s.HiddenOmission != 1 || s.Categories[CatReliable] != 60 {
+		t.Fatalf("partial gap counted as complete: %+v", s)
+	}
+}
+
+func TestOverlappingSpeakersRetainBothLabels(t *testing.T) {
+	ref, h := twoSpeakerRef(), perfectHyp()
+	ref.Excerpts[1].Start = 5
+	h.Segments[1].Start = 5
+	s := ScoreSample(ref, h, Capabilities{Speakers: true}, testScoring)
+	if s.Categories[CatSpeakers] != 100 {
+		t.Fatal(s)
+	}
+}

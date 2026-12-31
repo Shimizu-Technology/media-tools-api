@@ -14,6 +14,10 @@ import (
 // sample, split by component. Minutes and megabytes are rounded up. Any
 // unknown component refuses the estimate rather than assuming it is free.
 func WorstCase(step Step, s *Sample) (map[string]int64, error) {
+	if s == nil || s.DurationSec <= 0 || math.IsNaN(s.DurationSec) || s.DurationSec/60 >= float64(math.MaxInt64) || s.SizeBytes <= 0 {
+		return nil, ErrUnknownCost
+	}
+	megabytes := 1 + (s.SizeBytes-1)/1_000_000
 	p := step.Pricing
 	parts := []struct {
 		name  string
@@ -22,8 +26,8 @@ func WorstCase(step Step, s *Sample) (map[string]int64, error) {
 	}{
 		{"audio", p.PerAudioMinuteMicroUSD, int64(math.Ceil(s.DurationSec / 60))},
 		{"request", p.PerRequestMicroUSD, 1},
-		{"egress", p.PerMBEgressMicroUSD, int64(math.Ceil(float64(s.SizeBytes) / 1e6))},
-		{"storage", p.PerMBStorageMicroUSD, int64(math.Ceil(float64(s.SizeBytes) / 1e6))},
+		{"egress", p.PerMBEgressMicroUSD, megabytes},
+		{"storage", p.PerMBStorageMicroUSD, megabytes},
 	}
 	out := map[string]int64{}
 	for _, part := range parts {
@@ -66,13 +70,14 @@ type DispatchRequest struct {
 }
 
 // Permit opens exactly one HTTPS request to one host before it expires.
-type Permit struct {
-	Host        string
-	OpID        string
-	Attempt     int
-	ExpiresAt   time.Time
-	Reservation *Reservation
-	used        atomic.Bool
+// Copies share one approval and one atomic claim. Only the gate can issue it.
+type Permit struct{ grant *grant }
+type grant struct {
+	host, op, digest string
+	attempt          int
+	expires          time.Time
+	ledger           *Ledger
+	used             atomic.Bool
 }
 
 type permitKey struct{}
@@ -99,6 +104,16 @@ func (g *Gate) Authorize(ctx context.Context, req DispatchRequest) (*Permit, err
 	if !now.Before(m.ExpiresAt) {
 		return nil, ErrManifestExpired
 	}
+	// A caller may still have a mutable copy of the manifest. Only the
+	// original reviewed file can authorize a new billable operation.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	reviewed, err := LoadManifest(m.source, m.Digest, now)
+	if err != nil {
+		return nil, err
+	}
+	m = reviewed
 	c, ok := m.Candidate(req.Candidate)
 	if !ok || c.Adapter == AdapterFixture || c.Adapter == AdapterUnavailable {
 		return nil, fmt.Errorf("%w: candidate %q", ErrDestinationRefused, req.Candidate)
@@ -119,29 +134,31 @@ func (g *Gate) Authorize(ctx context.Context, req DispatchRequest) (*Permit, err
 	if !ok || !s.Approved {
 		return nil, fmt.Errorf("%w: %q", ErrSampleNotApproved, req.Sample)
 	}
-	if !g.Verified[s.Code] {
+	if g.Verified[s.Code] != m.Digest {
 		return nil, fmt.Errorf("%w: %q was not fingerprinted in this run", ErrSampleFingerprint, s.Code)
 	}
-	allowed := false
-	for _, d := range s.Destinations {
-		allowed = allowed || d == c.ID
-	}
-	if !allowed {
+	if !s.permits(c.ID) {
 		return nil, fmt.Errorf("%w: %q may not go to %q", ErrDestinationRefused, s.Code, c.ID)
+	}
+	if _, err := m.VerifySamples([]string{s.Code}); err != nil {
+		return nil, err
 	}
 	breakdown, err := WorstCase(*step, s)
 	if err != nil {
 		return nil, err
 	}
-	var need int64
-	for _, v := range breakdown {
-		need += v
+	need, err := totalCharge(breakdown)
+	if err != nil {
+		return nil, err
 	}
 	if g.Balance == nil {
 		return nil, ErrUnknownBalance
 	}
 	bal, known, err := g.Balance.Available(ctx, c.Provider)
-	if err != nil || !known {
+	if err != nil {
+		return nil, errors.Join(ErrUnknownBalance, err)
+	}
+	if !known {
 		return nil, ErrUnknownBalance
 	}
 	if bal < need {
@@ -150,7 +167,7 @@ func (g *Gate) Authorize(ctx context.Context, req DispatchRequest) (*Permit, err
 	if g.Ledger == nil {
 		return nil, ErrLedgerUnavailable
 	}
-	res, err := g.Ledger.Reserve(ReserveRequest{
+	_, err = g.Ledger.reserve(ctx, ReserveRequest{
 		OpID: req.OpID, Attempt: req.Attempt, MaxAttempts: m.MaxAttempts,
 		ManifestRev: m.Revision, ManifestDigest: m.Digest, Breakdown: breakdown,
 		Lease: time.Duration(m.Budget.LeaseSeconds) * time.Second,
@@ -158,7 +175,7 @@ func (g *Gate) Authorize(ctx context.Context, req DispatchRequest) (*Permit, err
 	if err != nil {
 		return nil, err
 	}
-	return &Permit{Host: step.Host, OpID: req.OpID, Attempt: req.Attempt, ExpiresAt: res.ExpiresAt, Reservation: res}, nil
+	return &Permit{grant: &grant{host: step.Host, op: req.OpID, attempt: req.Attempt, expires: m.ExpiresAt, digest: m.Digest, ledger: g.Ledger}}, nil
 }
 
 // GuardedTransport wraps the real transport. Without a valid, unused permit
@@ -177,12 +194,28 @@ func (t *GuardedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	switch {
 	case t.Base == nil || t.Clock == nil:
 		return nil, fmt.Errorf("%w: %w", ErrNotSent, ErrNetworkDisabled)
-	case p == nil, r.URL.Scheme != "https", r.URL.Hostname() != p.Host, r.URL.User != nil,
-		r.URL.Port() != "" && r.URL.Port() != "443", !t.Clock.Now().Before(p.ExpiresAt):
+	case p == nil || p.grant == nil || r.URL == nil || r.URL.Scheme != "https" || r.URL.Hostname() != p.grant.host || r.URL.User != nil || r.Host != "" && r.Host != r.URL.Host ||
+		r.URL.Port() != "" && r.URL.Port() != "443":
 		return nil, fmt.Errorf("%w: %w", ErrNotSent, ErrPermitInvalid)
 	}
-	if !p.used.CompareAndSwap(false, true) {
-		return nil, fmt.Errorf("%w: %w", ErrNotSent, ErrPermitInvalid)
+	// A reservation can outlive the approval, or the trial may have been
+	// revised, frozen or settled by another process since authorization.
+	a := p.grant
+	err := a.ledger.withContext(r.Context(), false, func(tx *txn) error {
+		now := t.Clock.Now()
+		if tx.st.frozen || tx.st.manifestDig != a.digest || !now.Before(a.expires) {
+			return ErrPermitInvalid
+		}
+		if _, err := tx.liveReservation(a.op, a.attempt, now); err != nil {
+			return errors.Join(ErrPermitInvalid, err)
+		}
+		if !a.used.CompareAndSwap(false, true) {
+			return ErrPermitInvalid
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, errors.Join(ErrNotSent, err)
 	}
 	return t.Base.RoundTrip(r)
 }
@@ -205,6 +238,7 @@ func (g *Gate) Execute(ctx context.Context, req DispatchRequest, do func(ctx con
 	}
 	settled := false
 	defer func() {
+		p.grant.used.Store(true)
 		if settled {
 			return
 		}
@@ -213,25 +247,33 @@ func (g *Gate) Execute(ctx context.Context, req DispatchRequest, do func(ctx con
 			cause = "ambiguous failure"
 		}
 		if r := recover(); r != nil {
-			_ = g.Ledger.MarkAmbiguous(p.OpID, p.Attempt, cause)
+			if markErr := g.Ledger.MarkAmbiguous(req.OpID, req.Attempt, cause); markErr != nil {
+				panic(fmt.Errorf("adapter panic (%v), recording ambiguous spend: %w", r, markErr))
+			}
 			panic(r)
 		}
-		if mErr := g.Ledger.MarkAmbiguous(p.OpID, p.Attempt, cause); mErr != nil && err == nil {
-			err = mErr
+		if mErr := g.Ledger.MarkAmbiguous(req.OpID, req.Attempt, cause); mErr != nil {
+			err = errors.Join(err, mErr)
 		}
 	}()
 	out, err = do(WithPermit(ctx, p))
 	switch {
-	case err != nil && errors.Is(err, ErrNotSent):
+	case errors.Is(err, ErrNotSent):
+		// A refused redirect or reused permit says nothing about the cost
+		// of the first request. Keep its full reservation in that case.
+		if !p.grant.used.CompareAndSwap(false, true) {
+			return out, err
+		}
 		settled = true
-		if sErr := g.Ledger.Settle(p.OpID, p.Attempt, 0); sErr != nil {
-			return out, sErr
+		if sErr := g.Ledger.Settle(req.OpID, req.Attempt, 0); sErr != nil {
+			return out, errors.Join(err, sErr)
 		}
 		return out, err
 	case out.CostKnown:
+		p.grant.used.Store(true)
 		settled = true
-		if sErr := g.Ledger.Settle(p.OpID, p.Attempt, out.ActualMicro); sErr != nil {
-			return out, sErr
+		if sErr := g.Ledger.Settle(req.OpID, req.Attempt, out.ActualMicro); sErr != nil {
+			return out, errors.Join(err, sErr)
 		}
 		return out, err
 	}

@@ -41,18 +41,21 @@ split; the held-out split needs `--unseal-heldout`. For each candidate it shows:
 - first-pass completions apart from eventual completions, failed and
   ambiguous attempts counted by category, and runs that have no recorded
   output. Missing outputs are flagged and never filled in.
-- median, p90 and max time from acceptance to readable evidence, plus the
-  processing time spent on failed attempts.
+- median, p90 and max time to readable evidence. Each run adds the elapsed
+  times of all attempts, and reports time lost to failures separately. Include
+  backoff and queuing in recorded intervals so they cover the full wait.
+  Missing timing stays unknown. Only fully measured candidates can set the
+  cost baseline or appear in the ranking.
 - total cost across all attempts, failed ones included, and cost per finished
   audio hour. If any attempt's cost is unknown, the candidate's cost is
   reported as unknown and is not estimated.
 - category scores (words, names and numbers, reliability, speed, speakers,
   timing, cost), using the weights, tie margin, timing tolerance and speed
   targets declared in the manifest.
-- disqualifications (hidden omissions, broken citations, speech inside a
-  checked silence control), critical mistakes (a missing critical entity, a
-  figure the reference never says) and capabilities the candidate does not
-  support. An unsupported capability scores zero.
+- disqualifications for unmarked gaps, broken citations, speech in checked
+  silence or invented figures in checked speech. Numbers outside the reviewed
+  windows do not affect the score. Speaker attribution counts every active
+  speaker in overlapping frames. An unsupported capability scores zero.
 - routes declared `unavailable`, listed with their reason and no scores.
 
 A synthetic manifest always says `SYNTHETIC FIXTURES - not provider evidence`
@@ -78,6 +81,11 @@ report.
 - a sample destination that isn't a declared candidate, and a group with dev
   samples but no held-out sample;
 - live mode without a positive cap and a bounded reservation lease.
+
+Each sample pins its checked reference file with `reference_sha256`. A checked
+reference must include a reviewer code and excerpts. Reusing a source digest
+across development and held-out data is refused. The operator still controls
+which finalists run and when to unseal the held-out split.
 
 Every selected sample is fingerprinted (SHA-256 and size) before anything is
 scored. An unapproved, missing or modified sample stops the whole run. A
@@ -145,14 +153,18 @@ reservation. If any earlier check fails, it returns before touching the
 ledger.
 
 `GuardedTransport` sends a request only with a valid, unused permit for that
-exact HTTPS host on the default port, before the permit expires. Anything else
+exact HTTPS host on the default port. Immediately before dispatch it checks
+the current trial revision, approval deadline, freeze status and outstanding
+reservation under the ledger lock. A refused redirect or second request cannot
+refund an earlier request that reached the transport. Anything else
 is refused before a byte leaves the machine, and the error is marked
 `ErrNotSent`.
 
 `Gate.Execute` settles the reservation:
 
 - a confirmed actual cost settles at that amount;
-- a provable refusal before any network I/O settles at zero;
+- a provable refusal before any network I/O settles at zero, and returning
+  from the adapter closes the permit, including on failure or panic;
 - a timeout, lost reply, panic or missing cost is marked ambiguous and stays
   counted at the full reservation.
 

@@ -122,6 +122,7 @@
       "language": "en",
       "path": "samples/a1.bin",
       "reference": "references/a1.json",
+      "reference_sha256": "bfff976ea38283b2e5fd02fe3a74be128a4dc0af9394c2cab538652e35157916",
       "sha256": "5ddc8589dee710f2c7f49aa250d06c219331d3140a4bc4b4e3e0fdbf1d2ab11e",
       "size_bytes": 60,
       "split": "dev"
@@ -141,6 +142,7 @@
       "language": "en",
       "path": "samples/a2.bin",
       "reference": "references/a2.json",
+      "reference_sha256": "1ac741020548e79ba293726989c609af7263a108f5ee335f6ceec13537352d51",
       "sha256": "555a6d1ef606872eab77977e9a5f7fff7070a05d039e78fa28d64a0649f1c794",
       "size_bytes": 60,
       "split": "heldout"
@@ -160,6 +162,7 @@
       "language": "en",
       "path": "samples/b1.bin",
       "reference": "references/b1.json",
+      "reference_sha256": "23401719bcbf0a7c0cc93fc59978dfdb4751b7227aba92fada02103ca4180cd8",
       "sha256": "ffe5a95a2ed2e48ecf9dcd8aa619e2a9dc3066390297e4f98f91fd234b7ccdcc",
       "size_bytes": 60,
       "split": "dev"
@@ -179,6 +182,7 @@
       "language": "en",
       "path": "samples/b2.bin",
       "reference": "references/b2.json",
+      "reference_sha256": "233e70fdd57fade75af02a1f3975761834bf07db01e6e64969a0e15d907c1f23",
       "sha256": "4d18b41401589517f70338eaf9ed93d2eddb2fa2a3353334ddc6dd5de94942ff",
       "size_bytes": 60,
       "split": "heldout"
@@ -198,6 +202,7 @@
       "language": "en",
       "path": "samples/c1.bin",
       "reference": "references/c1.json",
+      "reference_sha256": "8ab2966a8cda8758009591fc67072d6fe679fe32f50bdd817a2635cb208fb1f0",
       "sha256": "7f5467d0e43a6195ec1beafb6f9ffa91e16a529d2dc9df6b7394bf7864462a33",
       "size_bytes": 60,
       "split": "dev"
@@ -217,6 +222,7 @@
       "language": "en",
       "path": "samples/c2.bin",
       "reference": "references/c2.json",
+      "reference_sha256": "23cf5ac721d9f2f1bf16d2be904e963ef0d3e50fb203a9da6f4656bd76f280be",
       "sha256": "149b6889cd9ce52c4ef39aa258687cec8e14171fa3c15251732516131390d48a",
       "size_bytes": 60,
       "split": "heldout"
@@ -236,6 +242,7 @@
       "language": "en",
       "path": "samples/d1.bin",
       "reference": "references/d1.json",
+      "reference_sha256": "5d3fe95d76047aefc33eae8b45cc492372072c5fb3c9f53168c1b3a62eb56520",
       "sha256": "f58d2d003573a66f5ecb886ef2db431c60c44bfb627499dfe7aff800d50fea8c",
       "size_bytes": 60,
       "split": "dev"
@@ -255,6 +262,7 @@
       "language": "en",
       "path": "samples/d2.bin",
       "reference": "references/d2.json",
+      "reference_sha256": "78edaef6f5018ee3579904b97ceadbe3ae0071a14464fd74a8a3d053e4b6cac7",
       "sha256": "fbf087f6a5ce10e4c4651192958b4b4a63d39edec59cadac24a07b7f33286b19",
       "size_bytes": 60,
       "split": "heldout"

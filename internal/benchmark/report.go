@@ -1,6 +1,7 @@
 package benchmark
 
 import (
+	"bufio"
 	"fmt"
 	"io"
 	"math"
@@ -196,7 +197,7 @@ func buildSplit(m *Manifest, split string, codes []string, refs map[string]Refer
 
 	var ranked []*CandidateSummary
 	for _, cs := range sums {
-		if cs.Eligible {
+		if cs.Eligible && cs.Complete {
 			ranked = append(ranked, cs)
 		}
 	}
@@ -301,6 +302,9 @@ func summarize(m *Manifest, cs *CandidateSummary, inSplit map[string]bool, refs 
 		}
 		for _, f := range run.Failures {
 			cs.FailedAttempts[f.Category]++
+			if f.ActualModel != "" {
+				models[f.ActualModel+"@"+f.ActualVersion] = true
+			}
 		}
 		if run.ActualModel != "" {
 			models[run.ActualModel+"@"+run.ActualVersion] = true
@@ -310,7 +314,11 @@ func summarize(m *Manifest, cs *CandidateSummary, inSplit map[string]bool, refs 
 			if run.CostMicro == nil {
 				costKnown = false
 			} else {
-				cs.TotalCostMicro += *run.CostMicro
+				if *run.CostMicro > math.MaxInt64-cs.TotalCostMicro {
+					costKnown = false
+				} else {
+					cs.TotalCostMicro += *run.CostMicro
+				}
 			}
 		}
 		if perSample[run.Sample] == nil {
@@ -389,8 +397,13 @@ func summarize(m *Manifest, cs *CandidateSummary, inSplit map[string]bool, refs 
 	}
 	cs.CostKnown = costKnown && cs.Runs > cs.NotPermitted
 	if cs.CostKnown && cs.FinishedHours > 0 {
-		v := int64(math.Round(float64(cs.TotalCostMicro) / cs.FinishedHours))
-		cs.CostPerHourMicro = &v
+		rate := math.Round(float64(cs.TotalCostMicro) / cs.FinishedHours)
+		if rate >= float64(math.MaxInt64) {
+			cs.CostKnown = false
+		} else {
+			v := int64(rate)
+			cs.CostPerHourMicro = &v
+		}
 	}
 	for k := range models {
 		cs.ActualModels = append(cs.ActualModels, k)
@@ -422,7 +435,7 @@ func summarize(m *Manifest, cs *CandidateSummary, inSplit map[string]bool, refs 
 	if cs.NotPermitted > 0 {
 		cs.Flags = append(cs.Flags, "not eligible: unmatched inputs across candidates")
 	}
-	cs.Complete = cs.CostKnown && cs.Absent == 0 && cs.Unverified == 0 && allChecked
+	cs.Complete = cs.CostKnown && cs.Runs > 0 && cs.Eventual == cs.Runs && len(elapsed) == cs.Runs && allChecked
 }
 
 func sortedSampleKeys(m map[string]map[string][]float64) []string {
@@ -454,7 +467,8 @@ func sortedKeys(m map[string]bool) []string {
 func usd(micro int64) string { return fmt.Sprintf("$%.4f", float64(micro)/1e6) }
 
 // WriteText renders a compact human summary. It never prints transcript text.
-func (r *Report) WriteText(w io.Writer) {
+func (r *Report) WriteText(dst io.Writer) error {
+	w := bufio.NewWriter(dst)
 	fmt.Fprintf(w, "%s\n", r.EvidenceLabel)
 	fmt.Fprintf(w, "trial %s  manifest rev %d  %s\n", r.TrialID, r.ManifestRevision, r.ManifestDigest[:12])
 	fmt.Fprintf(w, "seed %d  repeats %d  max attempts %d\n", r.Seed, r.Repeats, r.MaxAttempts)
@@ -470,10 +484,18 @@ func (r *Report) WriteText(w io.Writer) {
 				cost = usd(*c.CostPerHourMicro) + "/finished hour"
 			}
 			fmt.Fprintf(w, "- %s  pinned %s@%s  actual %s\n", c.ID, c.PinnedModel, c.PinnedVersion, strings.Join(orNone(c.ActualModels), ", "))
-			fmt.Fprintf(w, "    total %.1f  eligible %v  first-pass %d/%d  eventual %d/%d  failed %d  ambiguous %d  absent %d\n",
-				c.Total, c.Eligible, c.FirstPass, c.Runs, c.Eventual, c.Runs, c.Failed, c.Ambiguous, c.Absent)
+			fmt.Fprintf(w, "    total %.1f  eligible %v  complete %v  first-pass %d/%d  eventual %d/%d  failed %d  ambiguous %d  absent %d\n",
+				c.Total, c.Eligible, c.Complete, c.FirstPass, c.Runs, c.Eventual, c.Runs, c.Failed, c.Ambiguous, c.Absent)
 			fmt.Fprintf(w, "    timing n=%d median %.1fs p90 %.1fs max %.1fs  extra %.1fs  cost %s\n",
 				c.Timing.N, c.Timing.MedianSec, c.Timing.P90Sec, c.Timing.MaxSec, c.ExtraSec, cost)
+			var failures []string
+			for category, count := range c.FailedAttempts {
+				failures = append(failures, fmt.Sprintf("%s=%d", category, count))
+			}
+			if len(failures) > 0 {
+				sort.Strings(failures)
+				fmt.Fprintf(w, "    failed attempts %s\n", strings.Join(failures, ", "))
+			}
 			var cats []string
 			for _, k := range AllCategories {
 				if v, ok := c.Categories[k]; ok {
@@ -497,6 +519,7 @@ func (r *Report) WriteText(w io.Writer) {
 		}
 		fmt.Fprintf(w, "recommendation: %s\n", sp.Recommendation)
 	}
+	return w.Flush()
 }
 
 func orNone(xs []string) []string {

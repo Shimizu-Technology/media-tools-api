@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 )
 
 // Attempt outcomes recorded in fixture outputs.
@@ -44,8 +46,10 @@ type AttemptOutput struct {
 
 // AttemptFailure is one failed or ambiguous attempt.
 type AttemptFailure struct {
-	Attempt  int    `json:"attempt"`
-	Category string `json:"category"`
+	Attempt       int    `json:"attempt"`
+	Category      string `json:"category"`
+	ActualModel   string `json:"actual_model"`
+	ActualVersion string `json:"actual_version"`
 }
 
 // RunResult is one (candidate, sample, repeat) run across its attempts.
@@ -165,21 +169,18 @@ func runFixture(m *Manifest, c *Candidate, s *Sample, repeat int) (runWork, erro
 		Candidate: c.ID, Sample: s.Code, Split: s.Split, Group: s.Group, Repeat: repeat,
 		AudioHours: s.DurationSec / 3600,
 	}}
-	permitted := false
-	for _, d := range s.Destinations {
-		permitted = permitted || d == c.ID
-	}
-	if !permitted {
+	if !s.permits(c.ID) {
 		rr.Status = RunNotPermitted
 		rr.Flags = append(rr.Flags, "sample not approved for this destination; not run")
 		return rr, nil
 	}
 	var cost int64
 	costKnown := true
+	timingKnown := true
 	var total float64
 	for attempt := 1; attempt <= m.MaxAttempts; attempt++ {
-		path := filepath.Join(m.Resolve(c.Outputs), s.Code, fmt.Sprintf("r%d-a%d.json", repeat, attempt))
-		out, err := loadAttempt(path)
+		path := filepath.Join(c.Outputs, s.Code, fmt.Sprintf("r%d-a%d.json", repeat, attempt))
+		out, err := loadAttempt(m, path)
 		if errors.Is(err, os.ErrNotExist) {
 			if attempt == 1 {
 				rr.Status = RunAbsent
@@ -194,12 +195,19 @@ func runFixture(m *Manifest, c *Candidate, s *Sample, repeat int) (runWork, erro
 		if out.CostMicroUSD == nil {
 			costKnown = false
 		} else {
+			if *out.CostMicroUSD < 0 || *out.CostMicroUSD > math.MaxInt64-cost {
+				return rr, ErrUnknownCost
+			}
 			cost += *out.CostMicroUSD
 		}
 		var elapsed float64
 		if out.ElapsedMs != nil {
+			if *out.ElapsedMs < 0 {
+				return rr, fmt.Errorf("%w: negative elapsed time", ErrManifestInvalid)
+			}
 			elapsed = float64(*out.ElapsedMs) / 1000
 		} else {
+			timingKnown = false
 			rr.Flags = append(rr.Flags, fmt.Sprintf("attempt %d timing absent", attempt))
 		}
 		total += elapsed
@@ -213,27 +221,27 @@ func runFixture(m *Manifest, c *Candidate, s *Sample, repeat int) (runWork, erro
 				rr.Flags = append(rr.Flags, "actual model not recorded; run unverifiable")
 			case out.ActualModel != c.Model || out.ActualVersion != c.Version:
 				rr.Status = RunFailed
-				rr.Failures = append(rr.Failures, AttemptFailure{attempt, "model_substituted"})
+				rr.Failures = append(rr.Failures, AttemptFailure{attempt, "model_substituted", out.ActualModel, out.ActualVersion})
 				rr.Flags = append(rr.Flags, "provider reported a different model or version than pinned")
 			default:
 				rr.Status = RunCompleted
 			}
 			if rr.Status != RunFailed {
 				rr.FirstPass = attempt == 1 && rr.Status == RunCompleted
-				if out.ElapsedMs != nil {
-					rr.ElapsedSec = &elapsed
+				if timingKnown {
+					rr.ElapsedSec = &total
 				}
 				rr.ExtraSec = total - elapsed
 				rr.hyp = Hypothesis{Segments: out.Segments, Gaps: out.Gaps}
 			}
 		case AttemptFailed:
 			rr.Status = RunFailed
-			rr.Failures = append(rr.Failures, AttemptFailure{attempt, category(out.ErrorCategory)})
+			rr.Failures = append(rr.Failures, AttemptFailure{attempt, category(out.ErrorCategory), out.ActualModel, out.ActualVersion})
 			continue
 		case AttemptAmbiguous:
 			// No automatic replay after an unknown outcome.
 			rr.Status = RunAmbiguous
-			rr.Failures = append(rr.Failures, AttemptFailure{attempt, "ambiguous:" + category(out.ErrorCategory)})
+			rr.Failures = append(rr.Failures, AttemptFailure{attempt, "ambiguous:" + category(out.ErrorCategory), out.ActualModel, out.ActualVersion})
 			rr.Flags = append(rr.Flags, "ambiguous outcome; not retried")
 		default:
 			return rr, fmt.Errorf("%w: %s attempt %d has status %q", ErrManifestInvalid, c.ID, attempt, out.Status)
@@ -260,13 +268,26 @@ func category(c string) string {
 	return c
 }
 
-func loadAttempt(path string) (AttemptOutput, error) {
-	raw, err := os.ReadFile(path)
+// All fixture paths stay relative to the reviewed directory, including symlinks.
+func (m *Manifest) readFile(path string) (data []byte, err error) {
+	f, err := os.OpenInRoot(m.Dir, path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, f.Close()) }()
+	return io.ReadAll(f)
+}
+
+func loadAttempt(m *Manifest, path string) (AttemptOutput, error) {
+	raw, err := m.readFile(path)
 	if err != nil {
 		return AttemptOutput{}, err
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
+	if !json.Valid(raw) {
+		return AttemptOutput{}, ErrManifestInvalid
+	}
 	var out AttemptOutput
 	err = dec.Decode(&out)
 	return out, err
@@ -275,21 +296,27 @@ func loadAttempt(path string) (AttemptOutput, error) {
 // LoadReference reads a sample's checked reference and checks it belongs to
 // that sample.
 func LoadReference(m *Manifest, s *Sample) (Reference, error) {
-	raw, err := os.ReadFile(m.Resolve(s.Reference))
+	raw, err := m.readFile(s.Reference)
 	if err != nil {
-		return Reference{}, fmt.Errorf("%w: reference for %q unreadable", ErrManifestInvalid, s.Code)
+		return Reference{}, fmt.Errorf("%w: reference for %q unreadable: %w", ErrManifestInvalid, s.Code, err)
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
+	if DigestBytes(raw) != s.ReferenceSHA256 || !json.Valid(raw) {
+		return Reference{}, fmt.Errorf("%w: reference differs from reviewed input for %s", ErrManifestInvalid, s.Code)
+	}
 	var ref Reference
 	if err := dec.Decode(&ref); err != nil {
 		return Reference{}, fmt.Errorf("%w: reference for %q: %v", ErrManifestInvalid, s.Code, err)
+	}
+	if len(ref.Excerpts) == 0 || ref.Checked && strings.TrimSpace(ref.CheckedBy) == "" {
+		return Reference{}, fmt.Errorf("%w: missing reference excerpts or reviewer for %s", ErrManifestInvalid, s.Code)
 	}
 	if ref.Sample != s.Code || math.Abs(ref.DurationSec-s.DurationSec) > 0.5 {
 		return Reference{}, fmt.Errorf("%w: reference does not match sample %q", ErrManifestInvalid, s.Code)
 	}
 	for _, ex := range ref.Excerpts {
-		if ex.Start < 0 || ex.End <= ex.Start || ex.End > ref.DurationSec {
+		if ex.Start < 0 || ex.End <= ex.Start || ex.End > ref.DurationSec || !ex.Inaudible && len(normalize(ex.Text)) == 0 {
 			return Reference{}, fmt.Errorf("%w: reference excerpt out of range for %q", ErrManifestInvalid, s.Code)
 		}
 	}
@@ -367,45 +394,18 @@ func Inspect(m *Manifest, candidate, sample string, repeat int, unseal bool) (*I
 			buf.WriteString(seg.Text)
 		}
 		ie.Hypothesis = buf.String()
-		for _, g := range rw.hyp.Gaps {
-			ie.GapDeclared = ie.GapDeclared || overlaps(g.Start, g.End, ex.Start, ex.End) > 0
-		}
+		_, ie.GapDeclared = representedDuration(ex, nil, rw.hyp.Gaps)
 		ins.Excerpts = append(ins.Excerpts, ie)
 	}
 	for _, a := range ref.Anchors {
 		ia := InspectedAnchor{Word: a.Word, RefTime: a.Time}
-		best := math.Inf(1)
-		for _, seg := range rw.hyp.Segments {
-			toks := normalize(seg.Text)
-			for i, t := range toks {
-				if t != firstToken(a.Word) {
-					continue
-				}
-				est := seg.Start + (seg.End-seg.Start)*float64(i)/float64(len(toks))
-				for _, w := range seg.Words {
-					if firstToken(w.W) == t {
-						est = w.Start
-					}
-				}
-				if math.Abs(est-a.Time) < math.Abs(best-a.Time) {
-					best = est
-				}
-			}
-		}
+		best := nearestAnchor(rw.hyp, a)
 		if !math.IsInf(best, 1) {
 			ia.Found, ia.Estimated = true, best
 		}
 		ins.Anchors = append(ins.Anchors, ia)
 	}
 	return ins, nil
-}
-
-func firstToken(s string) string {
-	t := normalize(s)
-	if len(t) == 0 {
-		return ""
-	}
-	return t[0]
 }
 
 func percentile(sorted []float64, p float64) float64 {
