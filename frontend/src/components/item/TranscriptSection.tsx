@@ -117,11 +117,37 @@ export function TranscriptSection({ title, text, originalText, segments, onCitat
         </div>
       )}
 
-      {formatting && mode === 'readable' && (formatting.status === 'pending' || formatting.status === 'processing') && (
-        <p className="mt-3 flex items-center gap-2 text-callout text-text-secondary" role="status"><Loader2 className="h-4 w-4 animate-spin" />Tidying paragraphs for easier reading. The words are already here.</p>
+      {formatting && (formatting.status === 'pending' || formatting.status === 'processing') && (
+        <p className="mt-3 flex items-center gap-2 text-callout text-text-secondary" role="status">
+          <Loader2 className="h-4 w-4 shrink-0 animate-spin" aria-hidden="true" />
+          Laying out paragraphs on our server without sending text to an AI provider. The original words are already here.
+        </p>
       )}
-      {formatting && mode === 'readable' && (formatting.status === 'failed' || formatting.error) && (
-        <p className="mt-3 text-callout text-text-secondary">{formatting.error || 'Readable formatting did not finish, so this is the original transcript.'} {onFormat && <Button variant="plain" className="-my-2 inline-flex" onClick={onFormat} busy={formatBusy}>Try again</Button>}</p>
+      {formatting && formatting.status === 'skipped' && (
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md bg-surface-2 px-3.5 py-2.5 text-callout text-text-secondary" role="status">
+          <p className="min-w-0 flex-1">
+            {isLegacyFormattingCapMessage(formatting.error)
+              ? 'Paragraph layout was skipped under an older AI limit. Layout now runs on our server without using your AI allowance.'
+              : (formatting.error || 'Paragraph layout was skipped earlier. Layout now runs on our server without using your AI allowance.')}
+          </p>
+          {onFormat && (
+            <Button variant="secondary" className="shrink-0" onClick={onFormat} busy={formatBusy}>
+              Tidy into paragraphs
+            </Button>
+          )}
+        </div>
+      )}
+      {formatting && formatting.status !== 'skipped' && (formatting.status === 'failed' || formatting.error) && (
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md bg-surface-2 px-3.5 py-2.5 text-callout text-text-secondary" role="status">
+          <p className="min-w-0 flex-1">
+            {formatting.error || 'Paragraph layout did not finish, so this is the original transcript.'}
+          </p>
+          {onFormat && (
+            <Button variant="secondary" className="shrink-0" onClick={onFormat} busy={formatBusy}>
+              Try again
+            </Button>
+          )}
+        </div>
       )}
 
       <div className="mt-3 max-w-[68ch]">
@@ -159,6 +185,12 @@ export function TranscriptSection({ title, text, originalText, segments, onCitat
 function Paragraphs({ text, query }: { text: string; query: string }) {
   const paragraphs = text.split(/\n{2,}|\n(?=\S)/).map((part) => part.trim()).filter(Boolean);
   return <>{paragraphs.map((paragraph, index) => <p key={index} className="mt-4 text-reading first:mt-1">{highlight(paragraph, query)}</p>)}</>;
+}
+
+function isLegacyFormattingCapMessage(message?: string): boolean {
+  if (!message) return false;
+  const lower = message.toLowerCase();
+  return lower.includes('monthly ai limit') || lower.includes('next month');
 }
 
 function highlight(text: string, query: string): ReactNode {

@@ -17,6 +17,9 @@ export function SupportPage() {
         <SupportCard title="Report harmful or inappropriate AI output">
           Use <strong style={{ color: 'var(--color-text)' }}>Report response</strong> in AI chat or <strong style={{ color: 'var(--color-text)' }}>Report summary</strong> beside a generated summary. The in-app report sends the selected AI output, category, and optional note for review without attaching a separate source recording, transcript, or document. You can also email support about a safety concern, but the in-app report is the fastest way to identify the exact output.
         </SupportCard>
+        <SupportCard title="Paragraph layout and monthly AI limits">
+          Readable paragraph layout runs on our server without sending text to an AI provider or counting against your monthly AI limit. Every spoken word is preserved unchanged. If an older recording was previously skipped under an AI limit, open its Transcript tab and choose <strong style={{ color: 'var(--color-text)' }}>Tidy into paragraphs</strong> to format it now.
+        </SupportCard>
         <SupportCard title="Privacy or account request">
           Review the <Link to="/privacy" className="underline" style={{ color: 'var(--color-accent-text)' }}>Privacy Policy</Link>, manage AI permission in Settings, or follow the public <Link to="/delete-account" className="underline" style={{ color: 'var(--color-accent-text)' }}>account deletion instructions</Link>. Account deletion does not require contacting support.
         </SupportCard>

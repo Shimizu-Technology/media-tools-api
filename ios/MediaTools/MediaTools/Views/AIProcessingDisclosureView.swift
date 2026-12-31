@@ -27,10 +27,15 @@ struct AIProcessingDisclosureView: View {
                         Hairline()
                         providerRow(
                             title: "OpenRouter + selected model provider",
-                            detail: "Receives transcript or document text and chat prompts for readable formatting, summaries, citations, and answers. Media Tools requires zero-data-retention providers."
+                            detail: "Receives transcript or document text and chat prompts for summaries, titles, citations, and answers. Media Tools requires zero-data-retention providers."
                         )
                         Hairline()
                     }
+
+                    Text("Readable paragraph layout runs on our server without sending text to an AI provider or using your monthly AI allowance. This permission still controls new formatting requests on this iPhone.")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
 
                     Text("You can revoke permission for future requests in Settings. Processing already started may finish.")
                         .font(.footnote)

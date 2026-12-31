@@ -1056,7 +1056,7 @@ private struct AIProcessingSettingsView: View {
                 }
                 .listRowBackground(Theme.surface)
             } footer: {
-                Text("This controls future transcription, readable formatting, summary, and chat requests. Processing already started may finish.")
+                Text("This controls future transcription, readable formatting, summary, and chat requests on this iPhone. Paragraph layout runs on our server without sending text to an AI provider. Processing already started may finish.")
                     .foregroundStyle(Theme.textSecondary)
             }
         }

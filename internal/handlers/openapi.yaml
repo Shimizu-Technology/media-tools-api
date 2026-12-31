@@ -2280,12 +2280,11 @@ paths:
   /audio/transcriptions/{id}/format:
     post:
       tags: [Audio]
-      summary: Format a completed transcript for readability
-      description: Queues a durable, word-preserving capitalization, punctuation, and paragraph pass while retaining the original transcript. Manual and automatic formatting consume the monthly AI cap. Capped automatic work exposes formatting_status skipped and a limit message without failing the transcription.
+      summary: Lay out readable paragraphs on the server
+      description: Queues deterministic, word-preserving paragraph layout on the server without calling any remote AI provider or consuming the monthly AI cap. Preserves every spoken word and supports explicit retries for older items with formatting_status skipped or failed.
       parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
       responses:
         "202": {description: Readability formatting queued}
-        "402": {description: monthly_ai_cap}
         "404": {description: Audio transcription not found}
         "409": {description: Transcript is not ready or formatting is already active}
   /audio/transcriptions/{id}/audio:

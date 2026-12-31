@@ -443,7 +443,7 @@ function ItemDetail({ itemType, itemId }: { itemType?: string; itemId?: string }
     ...(complete && type !== 'pdf' && summary && !isActive(summary.status)
       ? [{ label: summary.status === 'completed' ? 'Summarize again' : 'Summarize', icon: <RotateCcw />, onSelect: () => (type === 'audio' ? openSummaryOptions() : void summarize()) }]
       : []),
-    ...(audio && complete && (audio.formatting_status === 'none' || audio.formatting_status === 'failed')
+    ...(audio && complete && (audio.formatting_status === 'none' || audio.formatting_status === 'failed' || audio.formatting_status === 'skipped')
       ? [{ label: 'Tidy into paragraphs', icon: <AlignLeft />, onSelect: formatTranscript }]
       : []),
     ...(audio && isActive(status) ? [{ label: 'Stop processing', icon: <Square />, onSelect: stopProcessing }] : []),

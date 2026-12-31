@@ -936,11 +936,25 @@ struct ItemDetailView: View {
         if let audio {
             switch audio.formattingStatus ?? "none" {
             case "pending", "processing":
-                ProgressNote(text: "Formatting for readability… Your transcript is available now.")
+                ProgressNote(text: "Laying out paragraphs on our server… Your original transcript is available now.")
+            case "skipped":
+                NoticeRow(
+                    systemImage: "text.alignleft",
+                    title: "Paragraph layout was skipped earlier",
+                    message: "Layout now runs on our server without using your monthly AI allowance. Your original transcript is shown unchanged."
+                ) {
+                    Button {
+                        Task { await formatTranscriptForReadability() }
+                    } label: {
+                        if isFormattingTranscript { ProgressView() } else { Text("Tidy into paragraphs") }
+                    }
+                    .buttonStyle(QuietButtonStyle())
+                    .disabled(isFormattingTranscript)
+                }
             case "failed":
                 NoticeRow(
                     systemImage: "exclamationmark.circle",
-                    title: "Readable formatting could not finish",
+                    title: "Paragraph layout could not finish",
                     message: audio.formattingErrorMessage ?? "Your transcript is shown unchanged."
                 ) {
                     Button {
@@ -976,7 +990,7 @@ struct ItemDetailView: View {
         switch transcriptViewMode {
         case .readable:
             audio?.hasDistinctReadableTranscript == true
-                ? "Cleaned punctuation and paragraphs with every spoken word preserved."
+                ? "Paragraph layout run on our server with every spoken word preserved."
                 : "Every spoken word from this recording."
         case .timestamps:
             "Tap a line to play that moment."

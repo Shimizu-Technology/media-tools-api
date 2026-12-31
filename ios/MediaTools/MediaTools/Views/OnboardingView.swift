@@ -78,7 +78,7 @@ struct OnboardingView: View {
         default:
             page(
                 title: "Private and durable",
-                message: "Recordings stay recoverable on this iPhone until the server accepts them. Before the first transcription, summary, formatting, or chat request, Media Tools explains which third-party AI providers receive your content and asks your permission. You can revoke that in Settings.",
+                message: "Recordings stay recoverable on this iPhone until the server accepts them. Before the first transcription, summary, or chat request, Media Tools explains which third-party AI providers receive your content and asks your permission. Paragraph layout runs on our server without sending text to an AI provider. You can revoke permission in Settings.",
                 note: "To record with one press, add Media Tools, then Quick Record, to your Action Button."
             ) {
                 Button("Open Shortcuts") {
