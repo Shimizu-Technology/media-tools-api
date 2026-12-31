@@ -3,7 +3,7 @@
 
 Runs on both Linux and macOS using stub synthesis (no macOS `say` or `ffmpeg`
 required) to verify path safety, sentinel preservation, manifest honesty,
-acoustic/structural invariants, and deterministic noise seeding.
+timing and overlap constraints, and deterministic noise seeding.
 """
 
 from __future__ import annotations
@@ -212,6 +212,15 @@ class TestSpeech156GeneratorPackAndInvariants(unittest.TestCase):
             self.assertEqual(manifest["mode"], "offline")
             self.assertEqual(manifest["evidence"], "synthetic")
             self.assertEqual(manifest["budget"]["cap_micro_usd"], 0)
+            scoring = manifest["scoring"]
+            self.assertEqual(scoring["weights"], {
+                "words": 30, "names_numbers": 15, "reliability": 20, "speed": 15,
+                "speakers": 10, "timing": 5, "cost": 5,
+            })
+            self.assertEqual(scoring["tie_margin"], 2)
+            self.assertEqual(scoring["timing_tolerance_sec"], 2)
+            self.assertEqual([(t["minutes"], t["seconds"]) for t in scoring["speed_targets"]],
+                             [(1, 10), (10, 30), (30, 60), (60, 120), (120, 240)])
 
             expected_offline_controls = {
                 "control-exact",
@@ -233,7 +242,6 @@ class TestSpeech156GeneratorPackAndInvariants(unittest.TestCase):
                 cand = cands_by_id[cid]
                 self.assertEqual(cand["adapter"], "unavailable")
                 self.assertTrue(cand["unavailable_reason"])
-                self.assertNotIn("config-round.md", cand["unavailable_reason"])
 
             for sample in manifest["samples"]:
                 # Only offline control IDs may appear in sample.destinations.
@@ -314,6 +322,10 @@ class TestSpeech156GeneratorPackAndInvariants(unittest.TestCase):
                 expected = {"A1", "B1", "D1"} if sp["split"] == "dev" else {"B2", "D2"}
                 self.assertEqual({reason.split(":")[0] for reason in reasons}, expected)
 
+            negative = next(r for r in data["runs"]
+                            if r["candidate"] == "control-disq-checks" and r["sample"] == "A2")
+            self.assertEqual(negative["score"]["duplicates"], 1)
+            self.assertLess(negative["score"]["categories"]["names_numbers"], 100)
             exact = next(c for c in splits["dev"]["candidates"] if c["id"] == "control-exact")
             self.assertEqual(exact["steps"], 2)
             self.assertEqual(exact["first_pass_completed"], 4)

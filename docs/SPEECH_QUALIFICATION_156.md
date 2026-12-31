@@ -22,12 +22,17 @@ identifier or flag the run `unverified_model`.
 
 | Route ID | Current Status | Model / Retirement | Timestamps & Diarization | Notes & Verification Gates |
 | --- | --- | --- | --- | --- |
-| `openai-whisper-1` | **UNAVAILABLE** (scoped live baseline once gates pass) | `whisper-1` — deprecated; scheduled shutdown **February 26, 2027** (alongside `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, `gpt-4o-transcribe-diarize`, and `/v1/audio/translations`) | Supports native segment/word timestamps via `verbose_json` + `timestamp_granularities[]`; no native speaker diarization (must score `0` on multi-speaker attribution, never imputed). | Verify current OpenAI organization data-control settings for `/v1/audio/transcriptions` (no model training, no abuse-monitoring retention, no application-state retention) and official pricing before any live dispatch. |
-| `openai-gpt-transcribe-local-align` | **UNAVAILABLE** (scoped Phase 1 continuity candidate once gates pass) | `gpt-transcribe` — OpenAI's documented file-transcription replacement (not on the Feb 26, 2027 shutdown list). Actual returned model ID must be recorded and pinned per live run. | `gpt-transcribe` returns text/JSON without `verbose_json` timestamps or diarization. Requires a separate **local forced-alignment** step for playback citations (and scores `0` on multi-speaker attribution unless a separate diarizer is evaluated). | **Local forced alignment has not run yet.** Speech step uses `/v1/audio/transcriptions` (same account-level data-control verification required); alignment runs locally with zero third-party transfer. Review existing app privacy wording naming "OpenAI Whisper" before any production cutover. |
+| `openai-whisper-1` | **UNAVAILABLE** (proposed baseline, requires explicit trial authorization) | `whisper-1` — deprecated; scheduled shutdown **February 26, 2027** (alongside `gpt-4o-transcribe`, `gpt-4o-mini-transcribe` and `gpt-4o-transcribe-diarize`) | Supports native segment/word timestamps via `verbose_json` + `timestamp_granularities[]`; no native speaker diarization (must score `0` on multi-speaker attribution, never imputed). | Verify current OpenAI organization data-control settings for `/v1/audio/transcriptions` (no model training, no abuse-monitoring retention, no application-state retention) and official pricing before any live dispatch. |
+| `openai-gpt-transcribe-local-align` | **UNAVAILABLE** (proposed continuity candidate, requires explicit trial authorization) | `gpt-transcribe` — OpenAI's documented file-transcription replacement (not on the Feb 26, 2027 shutdown list). Actual returned model ID must be recorded and pinned per live run. | `gpt-transcribe` returns text/JSON without `verbose_json` timestamps or diarization. Requires a separate **local forced-alignment** step for playback citations (and scores `0` on multi-speaker attribution unless a separate diarizer is evaluated). | **Local forced alignment has not run yet.** Speech step uses `/v1/audio/transcriptions` (same account-level data-control verification required); alignment runs locally with zero third-party transfer. Review existing app privacy wording naming "OpenAI Whisper" before any production cutover. |
 | `deepgram-nova-3` | **UNAVAILABLE** (out of current trial scope) | Out of scope for Phase 1 continuity trial | Not evaluated offline or live | New third-party provider destination. Blocked pending separate official terms/pricing/retention verification, updated web/iOS/Android disclosures, fresh provider-specific opt-in, and server-verifiable authorization. |
 | `assemblyai-stt-3-7` | **UNAVAILABLE** (out of current trial scope) | Out of scope for Phase 1 continuity trial | Not evaluated offline or live | New third-party provider destination. Blocked pending separate official terms/pricing/retention verification, updated web/iOS/Android disclosures, fresh provider-specific opt-in, and server-verifiable authorization. |
 
 ### Official OpenAI Documentation Sources
+
+The retirement and timestamp claims were checked on January 1, 2027.
+Recheck the current model guidance, endpoint terms, actual account settings
+and pricing immediately before dispatch. Published defaults alone cannot
+confirm the settings of the trial account.
 
 - OpenAI Deprecations Calendar: <https://developers.openai.com/api/docs/deprecations>
 - OpenAI Speech-to-Text Guide: <https://developers.openai.com/api/docs/guides/speech-to-text>
@@ -53,8 +58,9 @@ the `openai-gpt-transcribe-local-align` candidate.
 - **Required invariants once integrated:**
   - Runs locally on our own host/worker with zero third-party network transfer.
   - Preserves spoken words verbatim (never rewrites transcript text).
-  - Counts full alignment wall-clock latency in `elapsed_ms` /
-    `extra_processing_sec` and any retries/failures in total run metrics.
+  - Include alignment in the successful attempt's `elapsed_ms` and cost.
+    Sum all attempts for total time and cost. `extra_processing_sec` measures
+    time spent on earlier failed attempts when a retry succeeds.
 
 ---
 
@@ -74,7 +80,16 @@ zero network calls and enforces strict path safety:
 - Never deletes caller paths (`shutil.rmtree` is not used) and has no in-repo
   bypass flag.
 
+If generation fails, discard the incomplete output after inspecting it and
+retry with a fresh path. Never reuse a partially generated directory.
+
 ### Sample Coverage (9 Matched Synthetic Samples)
+
+These controls are at most three minutes long. They do not satisfy the
+16-source comparison or the hour-plus recording requirement. Keep #156 open
+for those cases, fresh blind references and separate empty, truncated,
+fully silent and duplicate-boundary audio tests. The duplicated output
+below tests scoring only.
 
 - **Group A (Short voice memos & technical dictation, `m4a`, 24–26s):**
   `A1` (dev), `A2` (dev), `A3` (heldout) — Guam place names (`Hagatna`,
@@ -137,7 +152,7 @@ latencies.
 | `control-exact` | Exact words, simulated alignment, speakers, declared gaps and one billed retry on A2 | Eligible; high category scores, but remains `complete=false` and `ranking=none` while `checked=false` |
 | `control-whisper-shape` | Exercises single-speaker-output capability shape (timestamps yes, diarization no) | Eligible; `speakers` explicitly marked unsupported and scored `0.0` |
 | `control-gpt-no-align` | Exercises unaligned text-only output shape (no word timestamps, coarse span) | `timing` and `speakers` scored `0.0`; **DISQUALIFIED** on `B1`/`B2` (silence) and `D1`/`D2` (inaudible) because a coarse span straddles silence/inaudible windows |
-| `control-disq-checks` | Negative control with fabricated amount (`A1`), hidden omission (`B1`), inaudible speech (`D1`), silence hallucination (`B2`), and out-of-range citation (`D2`) | **DISQUALIFIED** on both `dev` and `heldout` splits |
+| `control-disq-checks` | Negative control with fabricated amount (`A1`), place-name substitution and duplicated turn (`A2`), hidden omission (`B1`), inaudible speech (`D1`), silence hallucination (`B2`), and out-of-range citation (`D2`) | **DISQUALIFIED** on both `dev` and `heldout` splits |
 
 The exact control simulates transcription at 4,500 micro-USD per started
 minute and alignment at 500 micro-USD per started minute plus 500 ms per
@@ -145,7 +160,9 @@ successful run. On A2 the first transcription fails after 1.25 s. The retry
 takes 6.5 s for speech and 0.5 s for alignment. The report must show 8.25 s,
 9,500 micro-USD and two attempts, with four first-pass and five eventual
 completions across the development split. The simulated alignment copies
-estimated reference times. It cannot establish playback accuracy.
+estimated reference times. It cannot establish playback accuracy. The
+report records attempt totals even though unchecked references prevent a
+qualifying cost score or a ranking.
 
 ### Reproducing the Offline Pack and Verification Locally
 
@@ -170,7 +187,19 @@ go run ./cmd/mtbench show   --manifest "$OUT/manifest.json" --pin "$PIN" --candi
 ## 4. Open Gates Before Any Live Trial (Phase 2 J1)
 
 Any live trial requires separate authorization and a new manifest.
-Limit initial trials to **generated fixtures only**.
+Limit initial trials to **generated fixtures only**. Before dispatch,
+record the approved sources, each permitted destination and processing step,
+and the authorized total paid cap and expiry. Verify the source owner's
+permission for each transfer. Exclude any unapproved pairing. Check deletion
+terms and the deletion procedure for inputs, intermediate files and outputs.
+Never send source credentials or public links to originals.
+
+Reserve the worst-case cost before each dispatch against one shared ledger
+across concurrent runs. Include repeats, retries, failed requests, conversion,
+alignment, optional features, storage and egress. Stop if cost or remaining
+balance is unknown, a reservation would exceed the cap, or approval expires.
+An unavailable model cannot be silently replaced. Record the returned model
+and verify the pin before scoring.
 
 1. **Account-level data controls:** Verify OpenAI organization settings for
    `/v1/audio/transcriptions` (no training, no abuse-monitoring retention, no

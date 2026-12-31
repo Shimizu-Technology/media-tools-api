@@ -13,9 +13,10 @@ import (
 )
 
 // TestSpeech156OfflineQualificationControls verifies the #156 speech
-// qualification protocol invariants using offline synthetic controls only:
-//   - Predeclared weights (30/15/20/15/10/5/5), tie margin, timing tolerance,
-//     and speed targets.
+// qualification protocol invariants using offline synthetic controls only.
+// The small independent scenarios below include a mock reviewed case to
+// exercise scoring. The Python integration test verifies the actual generator
+// through mtbench, including its scoring parameters and unchecked references.
 //   - Honest fail-closed behavior when human reference checks are missing
 //     (checked=false -> complete=false, ranking=none).
 //   - Separation of offline controls from real providers: all live routes

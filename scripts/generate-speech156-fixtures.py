@@ -962,10 +962,15 @@ def build_control_attempt(
             text = ex["text"]
             if spec.code == "A1":
                 text = text.replace("1,250", "1,999")
+            elif spec.code == "A2":
+                text = text.replace("Tamuning", "Dededo")
             seg_end = ex["end"]
             if spec.code == "D2" and i == len(excerpts) - 1:
                 seg_end = round2(duration_sec + 5.0)  # broken citation past audio end
             segments.append({"start": ex["start"], "end": seg_end, "text": text})
+            if spec.code == "A2" and i == 0:
+                # Mimic two overlapping chunks emitting the same turn.
+                segments.append(segments[-1].copy())
         if spec.code == "B2" and spec.silence:
             s0 = spec.silence[0]
             segments.append(
