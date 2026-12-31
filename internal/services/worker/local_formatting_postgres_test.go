@@ -42,14 +42,9 @@ func TestLocalFormattingManualAutomaticLegacyAndRetryAtAICap(t *testing.T) {
 	if url == "" {
 		t.Skip("TEST_DATABASE_URL is not set")
 	}
-	db, err := database.New(url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	if err := db.RunMigrations("../../../migrations"); err != nil {
-		t.Fatal(err)
-	}
+	// Startup recovery scans every eligible item. Keep other tests' records
+	// out of its reach, including legacy fixtures with no queue row.
+	db := openIsolatedSchemaDB(t, url)
 
 	var remoteCalls atomic.Int32
 	origTransport := http.DefaultTransport
@@ -263,12 +258,16 @@ func openIsolatedSchemaDB(t *testing.T, baseURL string) *database.DB {
 		t.Fatal(err)
 	}
 	schema := "fmt_prio_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	if _, err := admin.Exec(`CREATE SCHEMA ` + schema); err != nil {
+	if _, err := admin.ExecContext(t.Context(), `CREATE SCHEMA `+schema); err != nil {
 		_ = admin.Close()
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_, _ = admin.Exec(`DROP SCHEMA IF EXISTS ` + schema + ` CASCADE`)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := admin.ExecContext(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE`); err != nil {
+			t.Errorf("drop isolated formatting schema: %v", err)
+		}
 		_ = admin.Close()
 	})
 	sep := "?"

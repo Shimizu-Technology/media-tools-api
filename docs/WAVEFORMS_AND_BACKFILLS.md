@@ -229,8 +229,10 @@ workers, two slots remain available to normal work. Fresh jobs are claimed befor
 queued maintenance. Sleeping workers ignore blocked maintenance until its lease or
 completion signal, avoiding a busy polling loop. Running jobs aren't preempted.
 A waveform or backfill can delay paragraph formatting, but the raw transcript
-stays readable while it waits. Expired maintenance leases are reclaimed before
-queued maintenance siblings, while priority-0 work still wins. A blocked expired
+stays readable while it waits. Foreground work still wins over recovery.
+Expired maintenance leases are reclaimed before new maintenance, including
+layout. A lease locked by a concurrent heartbeat still occupies the slot until
+the renewal commits or rolls back. A blocked expired
 maintenance row is excluded from wake timing until the active maintenance lease
 expires, preventing an idle-worker polling loop.
 

@@ -15,6 +15,33 @@ describe('TranscriptSection deterministic formatting states', () => {
     await dom.cleanup();
   });
 
+  it('keeps the raw words visible and copyable when retry removes the Original option', async () => {
+    const originalText = 'First sentence. Second sentence.';
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    const onFormat = vi.fn();
+    const render = (status: string, text: string) => dom.render(createElement(TranscriptSection, {
+      title: 'Transcript', text, originalText, segments: [], onCitationClick: vi.fn(),
+      formatting: { status }, onFormat,
+    }));
+    const button = (label: string) => Array.from(dom.container.querySelectorAll('button'))
+      .find((node) => node.textContent?.trim() === label);
+    await render('failed', 'First sentence.\n\nSecond sentence.');
+    expect(button('Original')).toBeTruthy();
+    act(() => button('Original')!.click());
+    act(() => button('Try again')!.click());
+    expect(onFormat).toHaveBeenCalledTimes(1);
+
+    await render('pending', originalText);
+    expect(button('Original')).toBeUndefined();
+    expect(dom.container.textContent).toContain(originalText);
+    await act(async () => button('Copy all')!.click());
+    expect(writeText).toHaveBeenCalledWith(originalText);
+
+    await render('completed', 'First sentence.\n\nSecond sentence.');
+    expect(dom.container.textContent).toContain(originalText);
+  });
+
   it('retires obsolete wait-a-month message on legacy skipped items and offers explicit retry', async () => {
     const onFormat = vi.fn();
     await dom.render(

@@ -136,3 +136,51 @@ func TestReviewExpiredMaintenanceReclaimedBeforeSiblings(t *testing.T) {
 		t.Fatalf("past wake causes polling: %v %v", wake, err)
 	}
 }
+
+// The last committed version can look expired while the heartbeat is still
+// committing. A second worker must not mistake a locked row for a free slot.
+func TestMaintenanceRenewalInFlightBlocksLayoutButNotForeground(t *testing.T) {
+	db := openPostgresIntegrationDB(t)
+	deferOtherFixtureJobs(t, db)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	wave, layout, foreground := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	t.Cleanup(func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		if _, err := db.ExecContext(cleanup, "DELETE FROM background_jobs WHERE resource_id IN ($1,$2,$3)", wave, layout, foreground); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO background_jobs(job_type,resource_id,priority,status,lease_expires_at,attempts)
+		VALUES ('audio_waveform',$1,5,'running',clock_timestamp()-interval '1 second',1),
+		       ('audio_transcript_formatting',$2,0,'queued',NULL,0),
+		       ('audio_transcription',$3,0,'queued',NULL,0)`, wave, layout, foreground); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	// Hold the same row lock as an uncommitted renewal, without relying on
+	// scheduler timing or a real lease expiring while the test runs.
+	if _, err := tx.ExecContext(ctx, "SELECT id FROM background_jobs WHERE resource_id=$1 FOR UPDATE", wave); err != nil {
+		t.Fatal(err)
+	}
+	first, err := db.ClaimBackgroundJob(ctx, "foreground", time.Minute)
+	if err != nil || first == nil || first.ResourceID != foreground {
+		t.Fatalf("foreground claim during renewal = %+v, %v", first, err)
+	}
+	if next, err := db.ClaimBackgroundJob(ctx, "idle", time.Minute); err != nil || next != nil {
+		t.Fatalf("second maintenance claim during renewal = %+v, %v", next, err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := db.ClaimBackgroundJob(ctx, "replacement", time.Minute)
+	if err != nil || recovered == nil || recovered.ResourceID != wave {
+		t.Fatalf("reclaim after aborted renewal = %+v, %v", recovered, err)
+	}
+}

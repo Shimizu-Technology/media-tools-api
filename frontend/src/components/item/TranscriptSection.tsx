@@ -36,13 +36,16 @@ export function TranscriptSection({ title, text, originalText, segments, onCitat
   const copyResetRef = useRef<number | null>(null);
   const timed = useMemo(() => segments.filter((segment) => typeof segment.start_ms === 'number'), [segments]);
   const paged = useMemo(() => segments.filter((segment) => typeof segment.page_number === 'number'), [segments]);
-  const mode: Mode = chosenMode ?? (preferTimestamps && timed.length ? 'timestamps' : 'readable');
   const original = originalText?.trim() && originalText.trim() !== text.trim() ? originalText.trim() : '';
   const readable = text.trim() || segments.map((segment) => segment.text.trim()).filter(Boolean).join('\n\n');
   const options: { value: Mode; label: string }[] = [{ value: 'readable', label: 'Readable' }];
   if (timed.length) options.push({ value: 'timestamps', label: 'Timestamps' });
   if (original) options.push({ value: 'original', label: 'Original' });
 
+  // Pending layout can make Original identical to Readable. Keep the reader's
+  // preference for when it returns, but always display and copy an available view.
+  const preferred = chosenMode ?? (preferTimestamps ? 'timestamps' : 'readable');
+  const mode: Mode = options.some(({ value }) => value === preferred) ? preferred : 'readable';
   const visibleText = mode === 'original' ? original : readable;
   const matches = useMemo(() => {
     const needle = query.trim().toLocaleLowerCase();

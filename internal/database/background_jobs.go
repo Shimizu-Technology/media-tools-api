@@ -446,11 +446,25 @@ func (db *DB) ClaimBackgroundJob(ctx context.Context, workerID string, lease tim
 
 	effPriority := effectiveBackgroundJobPriorityExpr("")
 	busyEffPriority := effectiveBackgroundJobPriorityExpr("busy.")
+	// A heartbeat can still be committing after the old deadline. Only treat
+	// an expired maintenance lease as free if we can lock it and confirm expiry.
+	// A locked row keeps the slot busy without blocking foreground claims.
 	var job models.BackgroundJob
 	err = tx.GetContext(ctx, &job, `
+		WITH reclaimable AS MATERIALIZED (
+			SELECT id FROM background_jobs
+			WHERE status = 'running' AND (`+effPriority+`) > 0
+			  AND lease_expires_at <= clock_timestamp()
+			FOR UPDATE SKIP LOCKED
+		)
 		SELECT `+backgroundJobColumns+`
 		FROM background_jobs
-		WHERE ((`+effPriority+`) = 0 OR NOT EXISTS (SELECT 1 FROM background_jobs busy WHERE (`+busyEffPriority+`) > 0 AND busy.status='running' AND busy.lease_expires_at > clock_timestamp())) AND ((
+		WHERE ((`+effPriority+`) = 0 OR NOT EXISTS (
+			SELECT 1 FROM background_jobs busy
+			WHERE busy.status = 'running' AND (`+busyEffPriority+`) > 0
+			  AND busy.lease_expires_at IS NOT NULL
+			  AND NOT EXISTS (SELECT 1 FROM reclaimable WHERE reclaimable.id = busy.id)
+		)) AND ((
 			status = 'queued'
 			AND run_at <= NOW()
 			AND attempts < max_attempts
