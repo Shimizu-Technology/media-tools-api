@@ -6,6 +6,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"unicode"
 )
 
 // ReplacementCoverageSnapshot captures the stored or candidate coverage inputs
@@ -268,6 +269,20 @@ const (
 	// of the earlier transcript's timed words.
 	maxLostSpeechShare = 0.15
 	minLostWords       = 5
+	// A retry can also keep the time covered while losing the words, for
+	// example a filler phrase over a full 30s segment. Sliding windows compare
+	// earlier and new words over the same stretch of time: a window with
+	// steady earlier speech collapses when the retry keeps under 30% of it.
+	speechWindowSeconds           = 30.0
+	speechWindowStepSeconds       = 10.0
+	minWindowSpeechWordsPerSecond = 1.0
+	minWindowKeptShare            = 0.3
+	// Transcripts saved before repeat cleanup existed can hold a Whisper
+	// loop. Stored rows have no compression or no-speech scores, so only the
+	// text-only rule applies: a short phrase repeated this many times in a
+	// row is a loop, not speech a retry must keep.
+	storedRepeatRunMin          = 16
+	storedRepeatPhraseWordLimit = 8
 )
 
 // EvaluateSpeechRetention rejects a retry that dropped earlier speech without
@@ -278,6 +293,10 @@ const (
 // each uncovered span, and the word counts. Call it only when an earlier
 // usable transcript exists.
 func EvaluateSpeechRetention(priorWords int, priorSegments []MediaSegment, candidateWords int, candidateSegments []MediaSegment) ReplacementCoverageDecision {
+	// Compare against the earlier transcript without any stored loop, so a
+	// retry that correctly drops a hallucination is not "losing speech".
+	priorSegments, loopWords := dropStoredRepeatLoops(priorSegments)
+	priorWords = max(priorWords-loopWords, 0)
 	priorSpeech := speechIntervals(priorSegments)
 	candidateSpeech := speechIntervals(candidateSegments)
 	if len(priorSpeech) > 0 && len(candidateSpeech) == 0 {
@@ -319,6 +338,9 @@ func EvaluateSpeechRetention(priorWords int, priorSegments []MediaSegment, candi
 			lostWords >= maxLostSpeechShare*float64(priorTimedWords) {
 			reject = counted
 		}
+		if len(reject) == 0 {
+			reject = collapsedSpeechWindows(priorSegments, priorSpeech[len(priorSpeech)-1].End, candidateSegments)
+		}
 		if len(reject) > 0 {
 			return ReplacementCoverageDecision{
 				Accepted:       false,
@@ -340,6 +362,65 @@ func EvaluateSpeechRetention(priorWords int, priorSegments []MediaSegment, candi
 		}
 	}
 	return ReplacementCoverageDecision{Accepted: true}
+}
+
+// collapsedSpeechWindows returns the stretches where the earlier transcript
+// had steady speech and the candidate kept under minWindowKeptShare of its
+// words, merged into ranges.
+func collapsedSpeechWindows(priorSegments []MediaSegment, speechEnd float64, candidateSegments []MediaSegment) []OmittedAudioRange {
+	var starts []float64
+	if speechEnd <= speechWindowSeconds {
+		starts = []float64{0}
+	} else {
+		for start := 0.0; start+speechWindowSeconds < speechEnd; start += speechWindowStepSeconds {
+			starts = append(starts, start)
+		}
+		starts = append(starts, speechEnd-speechWindowSeconds)
+	}
+	var collapsed []OmittedAudioRange
+	for _, start := range starts {
+		window := OmittedAudioRange{Start: start, End: math.Min(start+speechWindowSeconds, speechEnd)}
+		earlier := priorWordsWithin(priorSegments, window)
+		if earlier < minLostWords || earlier < minWindowSpeechWordsPerSecond*(window.End-window.Start) {
+			continue
+		}
+		if priorWordsWithin(candidateSegments, window) < minWindowKeptShare*earlier {
+			collapsed = append(collapsed, window)
+		}
+	}
+	return mergeOmittedRanges(collapsed)
+}
+
+// dropStoredRepeatLoops keeps one copy of each long run of a repeated short
+// phrase and reports how many words the dropped copies held.
+func dropStoredRepeatLoops(segments []MediaSegment) ([]MediaSegment, int) {
+	kept := make([]MediaSegment, 0, len(segments))
+	dropped := 0
+	for i := 0; i < len(segments); {
+		key := strings.Join(segmentKeyWords(segments[i].Text), " ")
+		j := i + 1
+		for key != "" && j < len(segments) && strings.Join(segmentKeyWords(segments[j].Text), " ") == key {
+			j++
+		}
+		if key != "" && j-i >= storedRepeatRunMin && len(strings.Fields(key)) <= storedRepeatPhraseWordLimit {
+			kept = append(kept, segments[i])
+			for _, segment := range segments[i+1 : j] {
+				dropped += len(strings.Fields(segment.Text))
+			}
+		} else {
+			kept = append(kept, segments[i:j]...)
+		}
+		i = j
+	}
+	return kept, dropped
+}
+
+// segmentKeyWords lowercases text and drops punctuation so "Thank you." and
+// "thank you" compare equal.
+func segmentKeyWords(text string) []string {
+	return strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '\''
+	})
 }
 
 // priorWordsWithin estimates how many earlier words fall inside span, giving

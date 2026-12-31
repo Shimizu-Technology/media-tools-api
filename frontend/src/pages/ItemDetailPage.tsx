@@ -440,6 +440,13 @@ function ItemDetail({ itemType, itemId }: { itemType?: string; itemId?: string }
     notifyLibraryActivityChanged();
   }, { ai: true });
 
+  // The menu retry runs on a finished recording without the inline notes, so
+  // it says what a used retry replaces before starting (#150).
+  const confirmRetryAudio = () => {
+    if (!window.confirm('Retry transcription? Your current transcript stays readable while it runs and is kept if the new attempt misses speech it covered. If the new version is used, its summary and conversation start fresh.')) return;
+    retryAudio();
+  };
+
   const formatTranscript = () => void run('format', async () => {
     if (audio) setItem(await formatAudioTranscript(audio.id));
   }, { ai: true });
@@ -456,7 +463,7 @@ function ItemDetail({ itemType, itemId }: { itemType?: string; itemId?: string }
     ...(audio && complete && (audio.formatting_status === 'none' || audio.formatting_status === 'failed' || audio.formatting_status === 'skipped')
       ? [{ label: 'Tidy into paragraphs', icon: <AlignLeft />, onSelect: formatTranscript }]
       : []),
-    ...(audio && complete && audioRetry.allowed ? [{ label: 'Retry transcription', icon: <RefreshCw />, onSelect: retryAudio }] : []),
+    ...(audio && complete && audioRetry.allowed ? [{ label: 'Retry transcription', icon: <RefreshCw />, onSelect: confirmRetryAudio }] : []),
     ...(audio && isActive(status) ? [{ label: 'Stop processing', icon: <Square />, onSelect: stopProcessing }] : []),
     { label: preferences.archived ? 'Move out of archive' : 'Archive', icon: <Archive />, onSelect: () => void savePreferences({ archived: !preferences.archived }) },
     { kind: 'separator' },

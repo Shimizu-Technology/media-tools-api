@@ -298,6 +298,29 @@ func TestEvaluateSpeechRetention(t *testing.T) {
 		hallucinated = append(hallucinated, textSeg(10+float64(i*5), 15+float64(i*5), "Thank you."))
 	}
 	hallucinated = append(hallucinated, textSeg(40, 50, words(20)))
+	// Five minutes of steady speech (2.5 words per second) in 30s segments,
+	// and a retry that put filler over 2:30-4:30 while keeping the time.
+	fiveMinutes := make([]MediaSegment, 0, 10)
+	filler := make([]MediaSegment, 0, 10)
+	for i := 0; i < 10; i++ {
+		start, end := float64(i*30), float64(i*30+30)
+		fiveMinutes = append(fiveMinutes, textSeg(start, end, words(75)))
+		if i >= 5 && i < 9 {
+			filler = append(filler, textSeg(start, end, "Thank you."))
+		} else {
+			filler = append(filler, textSeg(start, end, words(75)))
+		}
+	}
+	// An earlier transcript saved before loop cleanup: a minute of speech,
+	// then two minutes of "Thank you for watching." every 3s.
+	storedLoop := make([]MediaSegment, 0, 46)
+	for i := 0; i < 6; i++ {
+		storedLoop = append(storedLoop, textSeg(float64(i*10), float64(i*10+10), words(25)))
+	}
+	for i := 0; i < 40; i++ {
+		storedLoop = append(storedLoop, textSeg(60+float64(i*3), 63+float64(i*3), "Thank you for watching."))
+	}
+	firstMinute := storedLoop[:6]
 	for _, tc := range []struct {
 		name       string
 		priorWords int
@@ -316,6 +339,8 @@ func TestEvaluateSpeechRetention(t *testing.T) {
 		{"tighter timestamps around stretched silence", 22, stretched, []MediaSegment{textSeg(0, 3, "Okay so let's start the meeting now."), textSeg(20, 30, words(15))}, 22, true, ""},
 		{"retry drops a hallucination over music", 52, hallucinated, []MediaSegment{textSeg(0, 10, words(20)), textSeg(40, 50, words(20))}, 40, true, ""},
 		{"untimed candidate replacing timed segments", 78, prior, nil, 70, false, "without timestamps"},
+		{"filler over full segments keeps the time but not the words", 750, fiveMinutes, filler, 458, false, "2:30–4:30"},
+		{"retry fixes an earlier stored loop", 310, storedLoop, firstMinute, 150, true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := EvaluateSpeechRetention(tc.priorWords, tc.prior, tc.words, tc.segments)
