@@ -332,28 +332,20 @@ func (db *DB) CreateSummary(ctx context.Context, s *models.Summary, payload []by
 	return tx.Commit()
 }
 
-// UpdateSummary persists the latest lifecycle state and generated content.
-func (db *DB) UpdateSummary(ctx context.Context, s *models.Summary) error {
+// UpdateSummary publishes the result only while this exact claim owns the job.
+func (db *DB) UpdateSummary(ctx context.Context, s *models.Summary, lease SummaryLease) error {
 	if len(s.Evidence) == 0 {
 		s.Evidence = []byte(`{}`)
 	}
-	result, err := db.ExecContext(ctx, `
+	return db.writeSummary(ctx, lease, "summary_generation", s.ID, true, `
 		UPDATE summaries
 		SET model_used = $2, prompt_used = $3, summary_text = $4,
 			key_points = $5, evidence = $6, length = $7, style = $8, content_type = $9,
 			status = $10, error_message = $11
-		WHERE id = $1`,
+		WHERE id = $1 AND status='processing'`,
 		s.ID, s.ModelUsed, s.PromptUsed, s.SummaryText, s.KeyPoints, s.Evidence,
 		s.Length, s.Style, s.ContentType, s.Status, s.ErrorMessage,
 	)
-	if err != nil {
-		return fmt.Errorf("failed to update summary: %w", err)
-	}
-	rows, _ := result.RowsAffected()
-	if rows == 0 {
-		return fmt.Errorf("summary not found")
-	}
-	return nil
 }
 
 // ListRecoverableSummaries returns jobs that were queued or interrupted.
@@ -1057,7 +1049,7 @@ func (db *DB) ListRecoverableAudioTranscriptions(ctx context.Context, limit int)
 }
 
 // UpdateAudioSummary updates the summary fields of an audio transcription (MTA-22).
-func (db *DB) UpdateAudioSummary(ctx context.Context, at *models.AudioTranscription) error {
+func (db *DB) UpdateAudioSummary(ctx context.Context, at *models.AudioTranscription, lease SummaryLease) error {
 	if len(at.SummaryEvidence) == 0 {
 		at.SummaryEvidence = []byte(`{}`)
 	}
@@ -1066,14 +1058,13 @@ func (db *DB) UpdateAudioSummary(ctx context.Context, at *models.AudioTranscript
 		SET content_type = $2, summary_text = $3, key_points = $4, action_items = $5,
 			decisions = $6, summary_model = $7, summary_length = $8,
 			summary_status = $9, summary_evidence = $10, summary_error_message = $11
-		WHERE id = $1`
+		WHERE id = $1 AND summary_status='processing'`
 
-	_, err := db.ExecContext(ctx, query,
+	return db.writeSummary(ctx, lease, "audio_summary", at.ID, true, query,
 		at.ID, at.ContentType, at.SummaryText, at.KeyPoints,
 		at.ActionItems, at.Decisions, at.SummaryModel, at.SummaryLength,
 		at.SummaryStatus, at.SummaryEvidence, at.SummaryErrorMessage,
 	)
-	return err
 }
 
 // ListRecoverableAudioSummaries returns summary jobs interrupted by a restart.

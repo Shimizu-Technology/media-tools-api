@@ -332,3 +332,44 @@ func TestModelRetirementQuotaWaitRollsBack(t *testing.T) {
 		}
 	}
 }
+
+func TestAutomaticRefundMonth(t *testing.T) {
+	db := openPostgresIntegrationDB(t)
+	ctx := context.Background()
+	owner := createPasswordTestUser(t, db)
+	if err := db.EnsureUsagePolicy(ctx, owner, 300, 5, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	const month = "(date_trunc('month',NOW() AT TIME ZONE 'UTC') - INTERVAL '1 month')::date"
+	for _, query := range []string{
+		"INSERT INTO account_monthly_usage(user_id,month,ai_requests) VALUES($1," + month + ",1)",
+		"INSERT INTO account_ai_request_reservations(user_id,reservation_key,month) VALUES($1,'job:title'," + month + ")",
+	} {
+		if _, err := db.ExecContext(ctx, query, owner); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expired := false
+	attempt := modelpolicy.WithReservation(ctx, func(ctx context.Context) error {
+		err := db.ReserveAutomaticAIRequest(ctx, &owner, nil, "job:title")
+		expired = true
+		return err
+	})
+	err := modelpolicy.ReserveForDispatch(attempt, func() error {
+		if expired {
+			return &modelpolicy.Unavailable{Operation: modelpolicy.Text}
+		}
+		return nil
+	})
+	if !modelpolicy.Refused(err) {
+		t.Fatalf("expected post-commit refusal, got %v", err)
+	}
+	var oldCharges int
+	if err := db.GetContext(ctx, &oldCharges, "SELECT ai_requests FROM account_monthly_usage JOIN account_ai_request_reservations USING(user_id,month) WHERE user_id=$1 AND month="+month, owner); err != nil || oldCharges != 1 {
+		t.Fatalf("prior dispatch was refunded: %d %v", oldCharges, err)
+	}
+	u, err := db.AccountUsage(ctx, owner)
+	if err != nil || u.AIRequests != 0 {
+		t.Fatalf("current refund: %+v %v", u, err)
+	}
+}

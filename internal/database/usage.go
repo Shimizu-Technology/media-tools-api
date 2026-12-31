@@ -252,17 +252,17 @@ func (db *DB) ReserveAutomaticAIRequest(ctx context.Context, userID, apiKeyID *s
 	if exempt {
 		return nil
 	}
-	result, err := tx.ExecContext(ctx, `INSERT INTO account_ai_request_reservations(user_id,reservation_key,month) VALUES($1,$2,date_trunc('month',NOW() AT TIME ZONE 'UTC')::date) ON CONFLICT DO NOTHING`, account, key)
-	if err != nil {
-		return err
-	}
-	count, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if count == 0 {
+	var month time.Time
+	err = tx.QueryRowContext(ctx, `INSERT INTO account_ai_request_reservations(user_id,reservation_key,month)
+ VALUES($1,$2,date_trunc('month',NOW() AT TIME ZONE 'UTC')::date)
+ ON CONFLICT DO NOTHING RETURNING month`, account, key).Scan(&month)
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
+	if err != nil {
+		return err
+	}
+	var count int64
 	err = tx.QueryRowContext(ctx, `INSERT INTO account_monthly_usage(user_id,month,ai_requests) VALUES($1,date_trunc('month',NOW() AT TIME ZONE 'UTC')::date,1) ON CONFLICT(user_id,month) DO UPDATE SET ai_requests=account_monthly_usage.ai_requests+1 WHERE account_monthly_usage.ai_requests<$2 RETURNING ai_requests`, account, limit).Scan(&count)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrMonthlyUsageCap
@@ -272,9 +272,9 @@ func (db *DB) ReserveAutomaticAIRequest(ctx context.Context, userID, apiKeyID *s
 	}
 	modelpolicy.OnRefusal(ctx, func(cleanup context.Context) error {
 		_, err := db.ExecContext(cleanup, `WITH released AS (
-            DELETE FROM account_ai_request_reservations WHERE user_id=$1 AND reservation_key=$2 RETURNING user_id,month)
+            DELETE FROM account_ai_request_reservations WHERE user_id=$1 AND reservation_key=$2 AND month=$3 RETURNING user_id,month)
             UPDATE account_monthly_usage m SET ai_requests=ai_requests-1
-            FROM released r WHERE m.user_id=r.user_id AND m.month=r.month`, account, key)
+            FROM released r WHERE m.user_id=r.user_id AND m.month=r.month`, account, key, month)
 		return err
 	})
 	return commitUsage(ctx, tx)

@@ -129,7 +129,7 @@ func TestAutomaticEnrichmentChecksCapBeforeProvider(t *testing.T) {
 	defer pool.cancel()
 	for _, source := range []string{"New Recording", ""} {
 		payload, _ := json.Marshal(AudioSummaryPayload{AudioID: audioID, Automatic: true, TitleSource: source})
-		err = pool.processAudioSummary(Job{ID: audioID, QueueID: uuid.NewString(), Payload: payload})
+		err = runAudioSummaryFixture(t, pool, audioID, payload)
 		if err != nil {
 			t.Fatal(err)
 		}

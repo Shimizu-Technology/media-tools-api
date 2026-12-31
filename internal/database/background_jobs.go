@@ -302,7 +302,7 @@ func (db *DB) ClaimBackgroundJob(ctx context.Context, workerID string, lease tim
 		if err := releaseSummarySlot(ctx, tx, job); err != nil {
 			return nil, err
 		}
-		if err := failJobResource(ctx, tx, job.JobType, job.ResourceID, job.LastError); err != nil {
+		if _, err := failJobResource(ctx, tx, job.JobType, job.ResourceID, job.LastError); err != nil {
 			return nil, err
 		}
 	}
@@ -384,11 +384,16 @@ func (db *DB) NextBackgroundJobWake(ctx context.Context) (*time.Time, error) {
 	return &next.Time, nil
 }
 
+// Expired summaries may already be eligible for a new claim. Do not revive
+// or close an expired attempt even if its replacement has not started yet.
+const activeSummaryClaim = ` AND (job_type NOT IN ('audio_summary','summary_generation')
+ OR lease_expires_at > clock_timestamp())`
+
 func (db *DB) HeartbeatBackgroundJob(ctx context.Context, jobID, workerID string, lease time.Duration) error {
 	result, err := db.ExecContext(ctx, `
 		UPDATE background_jobs
 		SET lease_expires_at = NOW() + ($3 * INTERVAL '1 millisecond')
-		WHERE id = $1 AND status = 'running' AND locked_by = $2`,
+		WHERE id = $1 AND status = 'running' AND locked_by = $2`+activeSummaryClaim,
 		jobID, workerID, lease.Milliseconds(),
 	)
 	if err != nil {
@@ -410,7 +415,7 @@ func (db *DB) ExpireBackgroundJobLease(ctx context.Context, jobID, workerID stri
 		UPDATE background_jobs
 		SET lease_expires_at = NOW() - INTERVAL '1 second',
 			updated_at = NOW()
-		WHERE id = $1 AND status = 'running' AND locked_by = $2`,
+		WHERE id = $1 AND status = 'running' AND locked_by = $2`+activeSummaryClaim,
 		jobID, workerID,
 	)
 	if err != nil {
@@ -432,7 +437,7 @@ func (db *DB) CompleteBackgroundJob(ctx context.Context, jobID, workerID string)
 			locked_at = NULL,
 			lease_expires_at = NULL,
 			last_error = ''
-		WHERE id = $1 AND status = 'running' AND locked_by = $2`,
+		WHERE id = $1 AND status = 'running' AND locked_by = $2`+activeSummaryClaim,
 		jobID, workerID,
 	)
 	if err != nil {
@@ -448,30 +453,41 @@ func (db *DB) CompleteBackgroundJob(ctx context.Context, jobID, workerID string)
 // FailBackgroundJob changes both durable work and its visible resource in one
 // transaction. This is also the catch-all for panics and early read failures.
 func (db *DB) FailBackgroundJob(ctx context.Context, jobID, workerID, message string) error {
+	_, err := db.FailBackgroundJobWithResult(ctx, jobID, workerID, message)
+	return err
+}
+
+// FailBackgroundJobWithResult reports a committed resource transition. Only
+// that caller can emit the failure webhook, including on the last retry.
+func (db *DB) FailBackgroundJobWithResult(ctx context.Context, jobID, workerID, message string) (bool, error) {
 	tx, err := db.BeginTxx(ctx, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback()
 	var job models.BackgroundJob
-	err = tx.GetContext(ctx, &job, `UPDATE background_jobs SET status='failed', completed_at=NOW(), locked_by=NULL, locked_at=NULL, lease_expires_at=NULL, last_error=$3 WHERE id=$1 AND status='running' AND locked_by=$2 RETURNING `+backgroundJobColumns, jobID, workerID, message)
+	err = tx.GetContext(ctx, &job, `UPDATE background_jobs SET status='failed', completed_at=NOW(), locked_by=NULL, locked_at=NULL, lease_expires_at=NULL, last_error=$3 WHERE id=$1 AND status='running' AND locked_by=$2`+activeSummaryClaim+` RETURNING `+backgroundJobColumns, jobID, workerID, message)
 	if errors.Is(err, sql.ErrNoRows) {
 		var status string
 		if e := tx.GetContext(ctx, &status, `SELECT status FROM background_jobs WHERE id=$1`, jobID); e == nil && status == "failed" {
-			return nil
+			return false, nil
 		}
-		return fmt.Errorf("background job failure lost its lease")
+		return false, fmt.Errorf("background job failure lost its lease")
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := releaseSummarySlot(ctx, tx, job); err != nil {
-		return err
+		return false, err
 	}
-	if err := failJobResource(ctx, tx, job.JobType, job.ResourceID, message); err != nil {
-		return err
+	changed, err := failJobResource(ctx, tx, job.JobType, job.ResourceID, message)
+	if err != nil {
+		return false, err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return changed, nil
 }
 
 // RequeueBackgroundJob releases a retryable job while preserving its attempt
@@ -495,7 +511,7 @@ func (db *DB) RequeueBackgroundJob(
 			lease_expires_at = NULL,
 			completed_at = NULL,
 			last_error = $4
-		WHERE id = $1 AND status = 'running' AND locked_by = $2`,
+		WHERE id = $1 AND status = 'running' AND locked_by = $2`+activeSummaryClaim,
 		jobID, workerID, delay.Milliseconds(), message, resetAttempts)
 	if err != nil {
 		return fmt.Errorf("requeue background job: %w", err)
@@ -523,7 +539,7 @@ func (db *DB) CountQueuedBackgroundJobs(ctx context.Context) (int, error) {
 	return count, nil
 }
 
-func failJobResource(ctx context.Context, tx *sqlx.Tx, kind, id, message string) error {
+func failJobResource(ctx context.Context, tx *sqlx.Tx, kind, id, message string) (bool, error) {
 	var query string
 	switch kind {
 	case "admin_backfill":
@@ -541,8 +557,12 @@ func failJobResource(ctx context.Context, tx *sqlx.Tx, kind, id, message string)
 	case "audio_transcript_formatting":
 		query = `UPDATE audio_transcriptions SET formatting_status=CASE WHEN formatted_transcript_text <> '' THEN 'completed' ELSE 'failed' END, formatting_error_message=$2 WHERE id=$1 AND formatting_status IN ('pending','processing')`
 	default:
-		return nil
+		return false, nil
 	}
-	_, err := tx.ExecContext(ctx, query, id, message)
-	return err
+	result, err := tx.ExecContext(ctx, query, id, message)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n > 0, err
 }

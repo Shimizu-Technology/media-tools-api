@@ -3,6 +3,8 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -181,10 +183,12 @@ func TestModelRetirementSummaryAdmissionAcrossRollout(t *testing.T) {
 		if scenario == "lost lease" {
 			stale := NewPool(1, 1, db, nil, summary.New("synthetic", "fixture/allowed"))
 			defer stale.Stop()
-			stale.runClaimedJob(0, &claimed)
+			oldClaim := claimed
+			oldClaim.LockedBy = &stale.instanceID
+			stale.runClaimedJob(0, &oldClaim)
 			current, err := db.GetAudioTranscription(ctx, id)
-			if err != nil || current.SummaryStatus == "failed" {
-				t.Fatalf("stale worker ended the current attempt: %+v, %v", current, err)
+			if err != nil || current.SummaryStatus != "pending" || current.SummaryText != "Earlier summary" {
+				t.Fatalf("stale worker changed the current attempt: %+v, %v", current, err)
 			}
 		}
 		if scenario == "interrupted" {
@@ -204,5 +208,102 @@ func TestModelRetirementSummaryAdmissionAcrossRollout(t *testing.T) {
 		if err != nil || usage.AIRequests != 1 {
 			t.Fatalf("scenario=%s: changed historical usage: %+v, %v", scenario, usage, err)
 		}
+	}
+}
+
+// Exercise the real terminal transaction rather than calling an unleased
+// processor. Scope the claim to this fixture in the shared test database.
+func runAudioSummaryFixture(t *testing.T, p *Pool, id string, payload []byte) error {
+	t.Helper()
+	if _, err := p.db.EnqueueBackgroundJob(p.ctx, "audio_summary", id, payload); err != nil {
+		t.Fatal(err)
+	}
+	var job models.BackgroundJob
+	if err := p.db.Get(&job, `UPDATE background_jobs SET status='running',attempts=attempts+1,locked_by=$2,
+ lease_expires_at=NOW()+interval '1 minute' WHERE resource_id=$1 AND job_type='audio_summary' AND status='queued' RETURNING *`, id, p.instanceID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = p.db.Exec("DELETE FROM background_jobs WHERE id=$1", job.ID) })
+	p.runClaimedJob(0, &job)
+	if err := p.db.Get(&job, "SELECT * FROM background_jobs WHERE id=$1", job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if job.Status == "failed" {
+		return errors.New(job.LastError)
+	}
+	if job.Status != "completed" {
+		t.Fatalf("unexpected summary queue status %s", job.Status)
+	}
+	return nil
+}
+
+func TestFinalSummaryFailureIsPublicAndOwned(t *testing.T) {
+	db := backfillDB(t)
+	ctx := context.Background()
+	v := &models.Transcript{YouTubeID: uuid.NewString()[:11], Status: models.StatusCompleted, TranscriptText: "Synthetic meeting."}
+	if err := db.CreateTranscript(ctx, v); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Exec("DELETE FROM transcripts WHERE id=$1", v.ID)
+	record := &models.Summary{ID: uuid.NewString(), TranscriptID: v.ID, Status: models.StatusPending, KeyPoints: []byte("[]"), Length: "medium", Style: "bullet"}
+	payload, err := json.Marshal(SummaryPayload{SummaryID: record.ID, TranscriptID: v.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateSummary(ctx, record, payload, ""); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Exec("DELETE FROM background_jobs WHERE resource_id=$1", record.ID)
+	p := NewPool(1, 1, db, nil, summary.New("synthetic", "fixture/allowed"))
+	defer p.Stop()
+	original := http.DefaultTransport
+	defer func() { http.DefaultTransport = original }()
+	calls := 0
+	http.DefaultTransport = checkpointTransport(func(*http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: 503, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})
+	var job models.BackgroundJob
+	owner := p.instanceID + "/current"
+	if err := db.Get(&job, `UPDATE background_jobs SET status='running',attempts=max_attempts,locked_by=$2,
+ lease_expires_at=NOW()+interval '1 minute' WHERE resource_id=$1 AND job_type='summary_generation' RETURNING *`, record.ID, owner); err != nil {
+		t.Fatal(err)
+	}
+	// A resumed stale claim belongs to this pool, but it no longer owns the row.
+	old := job
+	stale := p.instanceID + "/old"
+	old.LockedBy = &stale
+	p.runClaimedJob(0, &old)
+	saved, err := db.GetSummary(ctx, record.ID)
+	if err != nil || saved.Status != models.StatusPending || calls != 0 {
+		t.Fatalf("stale start: %+v calls=%d err=%v", saved, calls, err)
+	}
+	p.runClaimedJob(0, &job)
+	saved, err = db.GetSummary(ctx, record.ID)
+	want := summary.PublicErrorMessage(&summary.ProviderError{StatusCode: 503})
+	if err != nil || saved.Status != models.StatusFailed || saved.ErrorMessage != want || calls != 1 {
+		t.Fatalf("terminal failure: %+v calls=%d err=%v", saved, calls, err)
+	}
+	if changed, err := db.FailBackgroundJobWithResult(ctx, job.ID, stale, "late"); err != nil || changed {
+		t.Fatalf("duplicate failure must not emit a webhook: %t, %v", changed, err)
+	}
+}
+
+func TestSamePoolReclaimUsesNewOwner(t *testing.T) {
+	pool := NewPool(1, 1, nil, nil, nil)
+	defer pool.cancel()
+	pool.claimBackgroundJob = func(_ context.Context, owner string, _ time.Duration) (*models.BackgroundJob, error) {
+		return &models.BackgroundJob{ID: "same-job", LockedBy: &owner}, nil
+	}
+	first, err := pool.claimDurableJob()
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := pool.claimDurableJob()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *first.LockedBy == *next.LockedBy {
+		t.Fatal("a late worker could acknowledge another claim")
 	}
 }

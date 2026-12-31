@@ -105,11 +105,12 @@ func requiresWhisperTranscode(path string) bool {
 
 // Job represents a unit of work to be processed by a worker.
 type Job struct {
-	QueueID   string // Durable background_jobs row ID once claimed
-	ID        string // The database record ID
-	Type      JobType
-	Payload   json.RawMessage // Flexible payload — different job types need different data
-	CreatedAt time.Time
+	leaseOwner string // Unique to one claim, even for retries within this pool.
+	QueueID    string // Durable background_jobs row ID once claimed
+	ID         string // The database record ID
+	Type       JobType
+	Payload    json.RawMessage // Flexible payload — different job types need different data
+	CreatedAt  time.Time
 }
 
 type omittedAudioRange struct {
@@ -754,7 +755,8 @@ func (p *Pool) claimDurableJob() (*models.BackgroundJob, error) {
 	if p.claimBackgroundJob == nil {
 		return nil, errors.New("background job claiming is not configured")
 	}
-	return p.claimBackgroundJob(p.ctx, p.instanceID, p.leaseDuration)
+	// Another goroutine in this pool can reclaim the same expired row.
+	return p.claimBackgroundJob(p.ctx, p.instanceID+"/"+uuid.NewString(), p.leaseDuration)
 }
 
 func (p *Pool) nextDurableJobWake() (*time.Time, error) {
@@ -827,13 +829,17 @@ func nextClaimRetryDelay(current, maximum time.Duration) time.Duration {
 
 func (p *Pool) runClaimedJob(workerNumber int, claimed *models.BackgroundJob) {
 	defer p.signalWorkers() // release the maintenance slot to sleepers
+	if claimed.LockedBy == nil || (*claimed.LockedBy != p.instanceID && !strings.HasPrefix(*claimed.LockedBy, p.instanceID+"/")) {
+		return
+	}
 	leaseRecovery := p.startLeaseRecoverySignal()
 	job := Job{
-		QueueID:   claimed.ID,
-		ID:        claimed.ResourceID,
-		Type:      JobType(claimed.JobType),
-		Payload:   claimed.Payload,
-		CreatedAt: claimed.CreatedAt,
+		leaseOwner: *claimed.LockedBy,
+		QueueID:    claimed.ID,
+		ID:         claimed.ResourceID,
+		Type:       JobType(claimed.JobType),
+		Payload:    claimed.Payload,
+		CreatedAt:  claimed.CreatedAt,
 	}
 	started := time.Now()
 	log.Printf("👷 Worker %d processing durable job %s: %s (type: %s, attempt: %d)",
@@ -843,7 +849,7 @@ func (p *Pool) runClaimedJob(workerNumber int, claimed *models.BackgroundJob) {
 	heartbeatStopped := make(chan struct{})
 	go func() {
 		defer close(heartbeatStopped)
-		p.heartbeatJob(job.QueueID, heartbeatDone, leaseRecovery)
+		p.heartbeatJob(job.QueueID, job.leaseOwner, heartbeatDone, leaseRecovery)
 	}()
 	err := p.dispatchJob(job)
 	close(heartbeatDone)
@@ -855,7 +861,7 @@ func (p *Pool) runClaimedJob(workerNumber int, claimed *models.BackgroundJob) {
 
 	if p.ctx.Err() != nil {
 		releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		releaseErr := p.db.ExpireBackgroundJobLease(releaseCtx, job.QueueID, p.instanceID)
+		releaseErr := p.db.ExpireBackgroundJobLease(releaseCtx, job.QueueID, job.leaseOwner)
 		releaseCancel()
 		if releaseErr != nil {
 			log.Printf("⚠️  Worker %d could not release job %s during shutdown: %v", workerNumber, job.QueueID, releaseErr)
@@ -868,6 +874,13 @@ func (p *Pool) runClaimedJob(workerNumber int, claimed *models.BackgroundJob) {
 	markCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err != nil {
+		failureMessage := err.Error()
+		switch job.Type {
+		case JobSummaryGeneration, JobAudioSummary:
+			failureMessage = summary.PublicErrorMessage(err)
+		case JobAudioTranscription:
+			failureMessage = publicAudioFailureMessage(err)
+		}
 		if isRetryableError(err) || job.Type == JobAudioWaveform {
 			delay := time.Duration(1<<min(claimed.Attempts, 8)) * time.Second
 			var whisperErr *audio.WhisperAPIError
@@ -886,7 +899,7 @@ func (p *Pool) runClaimedJob(workerNumber int, claimed *models.BackgroundJob) {
 			// background work. Reset its attempt counter whenever it is safely
 			// requeued so a long provider outage cannot strand user data.
 			resetAttempts := job.Type == JobAccountDeletion
-			if markErr := p.db.RequeueBackgroundJob(markCtx, job.QueueID, p.instanceID, err.Error(), retryable.delay, resetAttempts); markErr != nil {
+			if markErr := p.db.RequeueBackgroundJob(markCtx, job.QueueID, job.leaseOwner, failureMessage, retryable.delay, resetAttempts); markErr != nil {
 				log.Printf("⚠️  Failed to requeue durable job %s: %v", job.QueueID, markErr)
 			} else {
 				leaseRecovery.stopSignaling()
@@ -900,22 +913,20 @@ func (p *Pool) runClaimedJob(workerNumber int, claimed *models.BackgroundJob) {
 				log.Printf("⚠️  Failed to mark account deletion %s failed: %v", job.ID, updateErr)
 			}
 		}
-		failureMessage := err.Error()
-		if job.Type == JobAudioTranscription {
-			failureMessage = publicAudioFailureMessage(err)
-		}
-		if markErr := p.db.FailBackgroundJob(markCtx, job.QueueID, p.instanceID, failureMessage); markErr != nil {
+		if changed, markErr := p.db.FailBackgroundJobWithResult(markCtx, job.QueueID, job.leaseOwner, failureMessage); markErr != nil {
 			log.Printf("⚠️  Failed to mark durable job %s failed: %v", job.QueueID, markErr)
 		} else {
 			leaseRecovery.stopSignaling()
 			if job.Type == JobAudioTranscription {
 				p.finishAudioFailure(markCtx, job.ID, failureMessage)
+			} else if changed && job.Type == JobSummaryGeneration {
+				p.notifySummaryFailure(markCtx, job.ID, failureMessage)
 			}
 		}
 		log.Printf("❌ Worker %d: job %s failed after %s: %v", workerNumber, job.ID, time.Since(started).Round(time.Millisecond), err)
 		return
 	}
-	if err := p.db.CompleteBackgroundJob(markCtx, job.QueueID, p.instanceID); err != nil {
+	if err := p.db.CompleteBackgroundJob(markCtx, job.QueueID, job.leaseOwner); err != nil {
 		log.Printf("⚠️  Failed to mark durable job %s complete: %v", job.QueueID, err)
 		return
 	}
@@ -923,7 +934,7 @@ func (p *Pool) runClaimedJob(workerNumber int, claimed *models.BackgroundJob) {
 	log.Printf("✅ Worker %d: job %s completed in %s", workerNumber, job.ID, time.Since(started).Round(time.Millisecond))
 }
 
-func (p *Pool) heartbeatJob(jobID string, done <-chan struct{}, leaseRecovery *leaseRecoverySignal) {
+func (p *Pool) heartbeatJob(jobID, owner string, done <-chan struct{}, leaseRecovery *leaseRecoverySignal) {
 	ticker := time.NewTicker(p.leaseDuration / 3)
 	defer ticker.Stop()
 	for {
@@ -934,7 +945,7 @@ func (p *Pool) heartbeatJob(jobID string, done <-chan struct{}, leaseRecovery *l
 			return
 		case <-ticker.C:
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			err := p.db.HeartbeatBackgroundJob(ctx, jobID, p.instanceID, p.leaseDuration)
+			err := p.db.HeartbeatBackgroundJob(ctx, jobID, owner, p.leaseDuration)
 			cancel()
 			if err != nil {
 				log.Printf("⚠️  Background job %s heartbeat failed: %v", jobID, err)
@@ -1079,6 +1090,29 @@ func finishSkippedSummary(pending json.RawMessage) error {
 	return nil
 }
 
+func (j Job) summaryLease() database.SummaryLease {
+	return database.SummaryLease{JobID: j.QueueID, Owner: j.leaseOwner}
+}
+
+func (p *Pool) notifySummaryFailure(ctx context.Context, id, message string) {
+	if p.webhooks == nil {
+		return
+	}
+	s, err := p.db.GetSummary(ctx, id)
+	if err != nil {
+		log.Printf("Cannot load failed summary %s: %v", id, err)
+		return
+	}
+	t, err := p.db.GetTranscript(ctx, s.TranscriptID)
+	if err != nil {
+		log.Printf("Cannot load transcript for failed summary %s: %v", id, err)
+		return
+	}
+	p.NotifyWebhook("summary.failed", t.UserID, t.APIKeyID, map[string]interface{}{
+		"transcript_id": t.ID, "summary_id": id, "error": message,
+	})
+}
+
 // processSummary handles AI summary generation jobs.
 func (p *Pool) processSummary(job Job) error {
 	ctx := p.ctx
@@ -1096,25 +1130,14 @@ func (p *Pool) processSummary(job Job) error {
 	if s.Status == models.StatusCompleted || s.Status == models.StatusFailed {
 		return finishSkippedSummary(payload.PendingUsage)
 	}
-	s.Status = models.StatusProcessing
-	s.ErrorMessage = ""
-	if err := p.db.UpdateSummary(ctx, s); err != nil {
+	if err := p.db.StartSummary(ctx, job.summaryLease(), s.ID); err != nil {
 		return err
 	}
-
-	// Get the transcript text
-	t, err := p.db.GetTranscript(ctx, payload.TranscriptID)
+	t, err := p.db.GetTranscript(ctx, s.TranscriptID)
 	if err != nil {
-		s.Status = models.StatusFailed
-		s.ErrorMessage = "transcript not found"
-		_ = p.db.UpdateSummary(ctx, s)
 		return fmt.Errorf("transcript not found: %w", err)
 	}
-
 	if t.Status != models.StatusCompleted {
-		s.Status = models.StatusFailed
-		s.ErrorMessage = fmt.Sprintf("transcript not ready (status: %s)", t.Status)
-		_ = p.db.UpdateSummary(ctx, s)
 		return fmt.Errorf("transcript not ready (status: %s)", t.Status)
 	}
 
@@ -1128,9 +1151,6 @@ func (p *Pool) processSummary(job Job) error {
 
 	segments, err := p.ensureMediaSegments(ctx, "transcript", t.ID, t.Title, t.TranscriptText)
 	if err != nil {
-		s.Status = models.StatusFailed
-		s.ErrorMessage = "We couldn't prepare this transcript for summarization. Please try again."
-		_ = p.db.UpdateSummary(ctx, s)
 		return fmt.Errorf("load transcript evidence: %w", err)
 	}
 	dispatchCtx := ctx
@@ -1143,21 +1163,6 @@ func (p *Pool) processSummary(job Job) error {
 		opts,
 	)
 	if err != nil {
-		if errors.Is(err, database.ErrSummaryLeaseLost) || isRetryableError(err) {
-			return err
-		}
-		s.Status = models.StatusFailed
-		publicMessage := summary.PublicErrorMessage(err)
-		s.ErrorMessage = publicMessage
-		if updateErr := p.db.UpdateSummary(ctx, s); updateErr != nil {
-			log.Printf("failed to persist summary failure %s: %v", s.ID, updateErr)
-		}
-		p.NotifyWebhook("summary.failed", t.UserID, t.APIKeyID, map[string]interface{}{
-			"transcript_id": payload.TranscriptID,
-			"summary_id":    payload.SummaryID,
-			"error":         publicMessage,
-		})
-		log.Printf("❌ Summary generation failed for transcript %s: %v", payload.TranscriptID, err)
 		return fmt.Errorf("summary generation failed: %w", err)
 	}
 
@@ -1172,7 +1177,7 @@ func (p *Pool) processSummary(job Job) error {
 	s.Evidence = evidenceJSON
 	s.Status = models.StatusCompleted
 	s.ErrorMessage = ""
-	if err := p.db.UpdateSummary(ctx, s); err != nil {
+	if err := p.db.UpdateSummary(ctx, s, job.summaryLease()); err != nil {
 		return err
 	}
 
@@ -1210,7 +1215,7 @@ func (p *Pool) processAudioSummary(job Job) error {
 		}
 		if !enabled {
 			payload.TitleOnly = true
-			if _, err := p.db.ExecContext(ctx, `UPDATE audio_transcriptions SET summary_status='skipped',summary_error_message='Automatic summaries are disabled' WHERE id=$1 AND summary_status='pending'`, at.ID); err != nil {
+			if err := p.db.SkipAudioSummary(ctx, job.summaryLease(), at.ID, "Automatic summaries are disabled"); err != nil {
 				return err
 			}
 		}
@@ -1230,17 +1235,12 @@ func (p *Pool) processAudioSummary(job Job) error {
 		payload.Length = "medium"
 	}
 	at.SummaryLength = payload.Length
-	at.SummaryStatus = "processing"
-	at.SummaryErrorMessage = ""
-	if err := p.db.UpdateAudioSummary(ctx, at); err != nil {
+	if err := p.db.StartAudioSummary(ctx, job.summaryLease(), at.ID); err != nil {
 		return fmt.Errorf("mark audio summary processing: %w", err)
 	}
 
 	segments, err := p.ensureMediaSegments(ctx, "audio", at.ID, at.OriginalName, at.TranscriptText)
 	if err != nil {
-		at.SummaryStatus = "failed"
-		at.SummaryErrorMessage = "We couldn't prepare this recording for summarization. Please try again."
-		_ = p.db.UpdateAudioSummary(ctx, at)
 		return fmt.Errorf("load audio evidence: %w", err)
 	}
 	options := summary.Options{
@@ -1267,14 +1267,8 @@ func (p *Pool) processAudioSummary(job Job) error {
 	}
 	if err != nil {
 		if payload.Automatic && database.IsUsageCap(err) {
-			return p.skipCappedEnrichment(at.ID, "summary", err)
+			return p.db.SkipAudioSummary(ctx, job.summaryLease(), at.ID, aiCapSkipMessage)
 		}
-		if errors.Is(err, database.ErrSummaryLeaseLost) || isRetryableError(err) {
-			return err
-		}
-		at.SummaryStatus = "failed"
-		at.SummaryErrorMessage = summary.PublicErrorMessage(err)
-		_ = p.db.UpdateAudioSummary(ctx, at)
 		return fmt.Errorf("generate audio summary: %w", err)
 	}
 
@@ -1286,7 +1280,7 @@ func (p *Pool) processAudioSummary(job Job) error {
 	at.SummaryModel = result.Model
 	at.SummaryStatus = "completed"
 	at.SummaryErrorMessage = ""
-	if err := p.db.UpdateAudioSummary(ctx, at); err != nil {
+	if err := p.db.UpdateAudioSummary(ctx, at, job.summaryLease()); err != nil {
 		return fmt.Errorf("save audio summary: %w", err)
 	}
 	if payload.Automatic {
@@ -1317,7 +1311,7 @@ func (p *Pool) generateAudioTitle(ctx context.Context, job Job, at *models.Audio
 			return err
 		} else if title = strings.Trim(strings.TrimSpace(title), "\""); title != "" && len([]rune(title)) <= 160 {
 			// Compare-and-swap protects a rename made during the provider call.
-			if _, err := p.db.ExecContext(ctx, `UPDATE audio_transcriptions SET original_name=$3 WHERE id=$1 AND original_name=$2 AND NOT title_manually_set`, at.ID, source, title); err != nil {
+			if err := p.db.SaveGeneratedAudioTitle(ctx, job.summaryLease(), at.ID, source, title); err != nil {
 				return err
 			}
 		}
@@ -1674,7 +1668,7 @@ func (p *Pool) processAudioTranscription(job Job) error {
 		log.Printf("⚠️  Failed to save audio transcription result and evidence: %v", err)
 		message := "Transcription finished, but Media Tools could not save the result. The original recording is safe. Please retry transcription."
 		failed, failErr := p.db.FailAudioTranscriptionAfterProcessingError(
-			ctx, at.ID, job.QueueID, p.instanceID, message,
+			ctx, at.ID, job.QueueID, job.leaseOwner, message,
 		)
 		if failErr != nil {
 			log.Printf("⚠️  Failed to expose terminal status for audio transcription %s: %v", at.ID, failErr)
@@ -1727,7 +1721,7 @@ func (p *Pool) processAudioTranscriptFormatting(job Job) error {
 	if err != nil {
 		message := "Readable formatting is temporarily unavailable. The original transcript is still available."
 		if database.IsUsageCap(err) {
-			return p.skipCappedEnrichment(at.ID, "format", err)
+			return p.skipCappedFormatting(at.ID, err)
 		}
 		if modelpolicy.Refused(err) {
 			message = err.Error()

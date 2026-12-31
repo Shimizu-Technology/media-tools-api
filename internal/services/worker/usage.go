@@ -24,14 +24,11 @@ func (p *Pool) withJobUsage(ctx context.Context, job Job, userID, apiKeyID *stri
 
 const aiCapSkipMessage = "Skipped: monthly AI limit reached; try again next month. The original transcript is available."
 
-func (p *Pool) skipCappedEnrichment(itemID, operation string, err error) error {
+func (p *Pool) skipCappedFormatting(itemID string, err error) error {
 	if !database.IsUsageCap(err) {
 		return err
 	}
-	query := `UPDATE audio_transcriptions SET summary_status='skipped',summary_error_message=$2 WHERE id=$1`
-	if operation == "format" {
-		query = `UPDATE audio_transcriptions SET formatting_status='skipped',formatting_error_message=$2 WHERE id=$1`
-	}
+	query := `UPDATE audio_transcriptions SET formatting_status='skipped',formatting_error_message=$2 WHERE id=$1`
 	_, saveErr := p.db.ExecContext(p.ctx, query, itemID, aiCapSkipMessage)
 	return saveErr
 }
@@ -42,6 +39,6 @@ func (p *Pool) ConfigureUsage(defaults database.UsageDefaults) { p.usageDefaults
 // Confirm the admission reservation once across parallel evidence batches.
 func (p *Pool) withSummarySlot(ctx context.Context, job Job) context.Context {
 	return modelpolicy.WithReservation(ctx, func(ctx context.Context) error {
-		return p.db.ConsumeSummarySlot(ctx, job.QueueID, p.instanceID)
+		return p.db.ConsumeSummarySlot(ctx, job.QueueID, job.leaseOwner)
 	})
 }
