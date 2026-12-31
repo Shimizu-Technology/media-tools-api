@@ -1,0 +1,179 @@
+# Offline transcription benchmark (`mtbench`)
+
+`mtbench` compares transcription candidates against human-checked reference
+excerpts and keeps any future billable trial inside a hard, shared budget. It
+lives in `cmd/mtbench` and `internal/benchmark`. It does not import the server,
+worker, database or provider clients, and nothing in the live app imports it.
+
+This build is offline only. It replays recorded outputs from disk, has no
+provider adapters, and refuses live manifests and `--allow-network`. Provider
+integrations will come in later tickets, and each will go through the gate
+described below.
+
+## Quick start with the synthetic fixture
+
+The fixture in `internal/benchmark/testdata/synthetic` is invented: placeholder
+media bytes, made-up sentences and three fake candidates. It is there to prove
+that the tool works. It is not provider evidence.
+
+```bash
+D=internal/benchmark/testdata/synthetic
+go run ./cmd/mtbench verify --manifest $D/manifest.json --pin "$(cat $D/manifest.sha256)"
+go run ./cmd/mtbench run    --manifest $D/manifest.json --pin "$(cat $D/manifest.sha256)"
+go run ./cmd/mtbench show   --manifest $D/manifest.json --pin "$(cat $D/manifest.sha256)" \
+  --candidate cand-fast --sample C1
+# Held-out split, only once finalists are fixed:
+go run ./cmd/mtbench run --manifest $D/manifest.json --pin "$(cat $D/manifest.sha256)" \
+  --split all --unseal-heldout --json /tmp/report.json
+```
+
+To change the fixture, edit `gen.go` and run
+`go run ./internal/benchmark/testdata/synthetic/gen.go` from the repo root.
+
+## What a run reports
+
+The report covers each split separately. The default run scores only the dev
+split; the held-out split needs `--unseal-heldout`. For each candidate it shows:
+
+- the pinned model and version, and the model and version each run says it
+  actually used. A run that records no model is flagged as unverifiable. A
+  run that reports a different model or version fails as a substitution.
+- first-pass completions apart from eventual completions, failed and
+  ambiguous attempts counted by category, and runs that have no recorded
+  output. Missing outputs are flagged and never filled in.
+- median, p90 and max time from acceptance to readable evidence, plus the
+  processing time spent on failed attempts.
+- total cost across all attempts, failed ones included, and cost per finished
+  audio hour. If any attempt's cost is unknown, the candidate's cost is
+  reported as unknown and is not estimated.
+- category scores (words, names and numbers, reliability, speed, speakers,
+  timing, cost), using the weights, tie margin, timing tolerance and speed
+  targets declared in the manifest.
+- disqualifications (hidden omissions, broken citations, speech inside a
+  checked silence control), critical mistakes (a missing critical entity, a
+  figure the reference never says) and capabilities the candidate does not
+  support. An unsupported capability scores zero.
+- routes declared `unavailable`, listed with their reason and no scores.
+
+A synthetic manifest always says `SYNTHETIC FIXTURES - not provider evidence`
+and never recommends a candidate. A live report recommends nothing outside the
+held-out split, and even there it only names a leading complete candidate for
+manual review.
+
+`show` puts one checked sample next to one run's output: reference and
+hypothesis words for each excerpt, where each anchor word landed, the recorded
+model, cost and timing. It prints to the terminal and is never written to the
+report.
+
+## Manifest rules (fail closed)
+
+`LoadManifest` refuses the file unless its SHA-256 matches the reviewed
+`--pin`. It also refuses unknown fields. Validation rejects:
+
+- synthetic evidence in live mode, an expired approval, missing scoring
+  weights, or weights that don't add up to 100;
+- versions that can float (`""`, `latest`, `default`, ...);
+- sample or reference paths that are absolute or point outside the manifest
+  directory;
+- a sample destination that isn't a declared candidate, and a group with dev
+  samples but no held-out sample;
+- live mode without a positive cap and a bounded reservation lease.
+
+Every selected sample is fingerprinted (SHA-256 and size) before anything is
+scored. An unapproved, missing or modified sample stops the whole run. A
+sample that isn't approved for a given candidate is reported as
+`not_permitted` and makes that candidate ineligible, because the comparison no
+longer uses matched inputs.
+
+## Trial budget ledger
+
+`internal/benchmark/ledger.go` is the durable budget for one approved trial.
+It is an append-only JSONL journal in an operator-chosen private directory.
+Each record is hash-chained to the previous one, and writes are serialized
+across processes by an exclusive `flock`. Every call takes the lock, re-reads
+and verifies the whole journal, makes its decision, appends, and fsyncs before
+it returns. Nothing is cached between calls.
+
+- **Cap.** The cap is fixed when the trial opens. A new manifest revision with
+  a different cap is refused, so editing the manifest can't raise it.
+- **Manifest revisions.** Revisions only move forward. A process still
+  holding an older revision can't reserve, and reusing a revision number with
+  different contents is refused. Spend counts across all revisions of the
+  trial.
+- **Reservations.** Before each attempt the caller reserves the worst case.
+  For each step (speech, alignment, conversion) that covers audio minutes
+  rounded up, requests, egress MB and storage MB. Any unknown price refuses
+  the reservation.
+- **Committed spend** is settled actuals plus the full reserved amount of
+  everything outstanding, expired or ambiguous. A reservation is granted only
+  if it fits in what remains.
+- **Attempts.** Attempts are numbered in order. A retry needs the previous
+  attempt to have settled. An outstanding, expired or ambiguous attempt
+  blocks retries, because replay is never automatic.
+- **Expiry.** Once its lease runs out, a reservation can no longer be settled
+  or released. It stays counted at the full amount.
+- **Crashes.** The kernel drops a crashed process's lock, and its durable
+  reservation stays counted. A torn final line (a crash in the middle of an
+  append) makes the ledger refuse to work until `mtbench ledger recover`
+  truncates that line and logs a recovery record. That truncation is safe:
+  a reservation returns only after its line is complete and fsynced, so
+  nothing could have been dispatched against a torn record. A broken hash
+  chain is never repaired automatically.
+- **Overrun.** If a settled actual cost is higher than its reservation, it is
+  recorded as is and the trial freezes.
+- **Unavailable ledger.** A missing directory, an unwritable directory, a lock
+  timeout or an unsupported platform refuses the operation.
+
+```bash
+go run ./cmd/mtbench ledger status  --dir <private-dir> --trial <trial-id>
+go run ./cmd/mtbench ledger recover --dir <private-dir> --trial <trial-id> --reason "<why>"
+```
+
+Known limit: the hash chain detects edits and reordering. It can't detect
+someone deleting whole trailing records, because that looks the same as
+history that never happened. Keep the ledger directory private to the
+operator account.
+
+## Network gate
+
+`Gate.Authorize` is the only route to the network. It checks, in this order:
+live manifest and live evidence, the explicit network flag, approval expiry,
+a non-fixture candidate, a pinned version, an approved step host, an approved
+and fingerprinted sample, the sample's permitted destinations, a known worst
+case cost, a known balance at or above that cost, and finally the ledger
+reservation. If any earlier check fails, it returns before touching the
+ledger.
+
+`GuardedTransport` sends a request only with a valid, unused permit for that
+exact HTTPS host on the default port, before the permit expires. Anything else
+is refused before a byte leaves the machine, and the error is marked
+`ErrNotSent`.
+
+`Gate.Execute` settles the reservation:
+
+- a confirmed actual cost settles at that amount;
+- a provable refusal before any network I/O settles at zero;
+- a timeout, lost reply, panic or missing cost is marked ambiguous and stays
+  counted at the full reservation.
+
+## Keeping private artifacts private
+
+Real samples, references, recorded outputs, reports and ledgers belong in a
+private local directory outside this repository. `.gitignore` excludes
+`benchmark-private/`, `*.ledger.jsonl` and `*.ledger.lock` as a backstop. A
+manifest carries only non-identifying sample codes and fingerprints. Never
+commit real transcripts, reference text or provider output.
+
+## Tests
+
+```bash
+go test -race -count=1 ./internal/benchmark ./cmd/mtbench
+```
+
+The tests use fake clocks, fake balance sources, fake transports and helper
+processes (re-runs of the test binary). They cover cross-process and goroutine
+contention at the cap, a hard crash after a reservation, torn writes and
+recovery, tampering, lease expiry, concurrent manifest revisions, ambiguous
+failures, unauthorized samples, destinations and versions, unknown cost and
+balance, disabled network, permit reuse, held-out sealing, repeatability and
+each scoring rule. None of them open a socket or call a provider.

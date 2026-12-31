@@ -1,0 +1,34 @@
+{
+  "status": "completed",
+  "actual_model": "synthetic-speech-legacy",
+  "actual_version": "2025-06-01",
+  "elapsed_ms": 192000,
+  "cost_micro_usd": 150000,
+  "segments": [
+    {
+      "start": 10,
+      "end": 30,
+      "text": "Let's start with the grant report, Maria can you take the draft?",
+      "speaker": "spk_0"
+    },
+    {
+      "start": 30,
+      "end": 45,
+      "text": "Yes, I will send the draft by March 3.",
+      "speaker": "spk_1"
+    },
+    {
+      "start": 1800,
+      "end": 1830,
+      "text": "The second item is the 1,500 dollar printer quote from the Dededo shop.",
+      "speaker": "spk_0"
+    },
+    {
+      "start": 3500,
+      "end": 3530,
+      "text": "So the action items are the grant draft and the printer decision next week.",
+      "speaker": "spk_1"
+    }
+  ],
+  "gaps": null
+}

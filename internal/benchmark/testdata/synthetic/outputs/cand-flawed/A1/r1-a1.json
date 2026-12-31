@@ -1,0 +1,16 @@
+{
+  "status": "completed",
+  "actual_model": "synthetic-speech-legacy",
+  "actual_version": "2025-06-01",
+  "elapsed_ms": 16000,
+  "cost_micro_usd": 2500,
+  "segments": [
+    {
+      "start": 0,
+      "end": 20,
+      "text": "Remind me to call the vendor on Tuesday about the 250 dollar deposit for the Hagåtña office.",
+      "speaker": "spk_0"
+    }
+  ],
+  "gaps": null
+}

@@ -1,0 +1,433 @@
+package benchmark
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"sort"
+)
+
+// Attempt outcomes recorded in fixture outputs.
+const (
+	AttemptCompleted = "completed"
+	AttemptFailed    = "failed"
+	AttemptAmbiguous = "ambiguous"
+)
+
+// Run statuses in the report.
+const (
+	RunCompleted    = "completed"
+	RunFailed       = "failed"
+	RunAmbiguous    = "ambiguous"
+	RunAbsent       = "absent"
+	RunNotPermitted = "not_permitted"
+	RunUnverified   = "unverified_model"
+)
+
+// AttemptOutput is one recorded attempt. For the fixture adapter it is read
+// from outputs/<candidate>/<sample>/r<repeat>-a<attempt>.json.
+type AttemptOutput struct {
+	Status        string    `json:"status"`
+	ErrorCategory string    `json:"error_category,omitempty"`
+	ActualModel   string    `json:"actual_model"`
+	ActualVersion string    `json:"actual_version"`
+	ElapsedMs     *int64    `json:"elapsed_ms"`
+	CostMicroUSD  *int64    `json:"cost_micro_usd"`
+	Segments      []Segment `json:"segments"`
+	Gaps          []Span    `json:"gaps"`
+}
+
+// AttemptFailure is one failed or ambiguous attempt.
+type AttemptFailure struct {
+	Attempt  int    `json:"attempt"`
+	Category string `json:"category"`
+}
+
+// RunResult is one (candidate, sample, repeat) run across its attempts.
+type RunResult struct {
+	Order         int              `json:"order"`
+	Candidate     string           `json:"candidate"`
+	Sample        string           `json:"sample"`
+	Split         string           `json:"split"`
+	Group         string           `json:"group"`
+	Repeat        int              `json:"repeat"`
+	Status        string           `json:"status"`
+	FirstPass     bool             `json:"first_pass"`
+	Attempts      int              `json:"attempts"`
+	Failures      []AttemptFailure `json:"failures,omitempty"`
+	ElapsedSec    *float64         `json:"elapsed_sec"`
+	ExtraSec      float64          `json:"extra_processing_sec"`
+	CostMicro     *int64           `json:"cost_micro_usd"`
+	ActualModel   string           `json:"actual_model"`
+	ActualVersion string           `json:"actual_version"`
+	AudioHours    float64          `json:"audio_hours"`
+	Score         *SampleScore     `json:"score,omitempty"`
+	Flags         []string         `json:"flags,omitempty"`
+}
+
+// RunOptions controls an offline run.
+type RunOptions struct {
+	Split         string // dev, heldout or all
+	UnsealHeldOut bool
+	Clock         Clock
+}
+
+// Run executes an offline comparison. It refuses live manifests outright:
+// this build has no provider adapters, so there is nothing a live run could
+// legitimately call.
+func Run(m *Manifest, opts RunOptions) (*Report, error) {
+	if opts.Clock == nil {
+		opts.Clock = SystemClock{}
+	}
+	if m.Mode != ModeOffline {
+		return nil, fmt.Errorf("%w: live adapters are not part of this build", ErrNetworkDisabled)
+	}
+	if err := m.Validate(opts.Clock.Now()); err != nil {
+		return nil, err
+	}
+	switch opts.Split {
+	case "":
+		opts.Split = SplitDev
+	case SplitDev:
+	case SplitHeldOut, "all":
+		if !opts.UnsealHeldOut {
+			return nil, ErrHeldOutSealed
+		}
+	default:
+		return nil, fmt.Errorf("%w: unknown split %q", ErrManifestInvalid, opts.Split)
+	}
+	codes := m.SampleCodes(opts.Split)
+	if _, err := m.VerifySamples(codes); err != nil {
+		return nil, err
+	}
+	refs := map[string]Reference{}
+	for _, code := range codes {
+		s, _ := m.Sample(code)
+		ref, err := LoadReference(m, s)
+		if err != nil {
+			return nil, err
+		}
+		refs[code] = ref
+	}
+
+	type planned struct {
+		c      *Candidate
+		s      *Sample
+		repeat int
+	}
+	var plan []planned
+	for i := range m.Candidates {
+		c := &m.Candidates[i]
+		if c.Adapter != AdapterFixture {
+			continue
+		}
+		for _, code := range codes {
+			s, _ := m.Sample(code)
+			for r := 1; r <= m.Repeats; r++ {
+				plan = append(plan, planned{c, s, r})
+			}
+		}
+	}
+	// Seeded shuffle: blind, randomized order that is identical on every
+	// rerun of the same manifest.
+	rng := rand.New(rand.NewSource(m.Seed))
+	rng.Shuffle(len(plan), func(i, j int) { plan[i], plan[j] = plan[j], plan[i] })
+
+	var runs []RunResult
+	for order, p := range plan {
+		rr, err := runFixture(m, p.c, p.s, p.repeat)
+		if err != nil {
+			return nil, err
+		}
+		rr.Order = order + 1
+		if rr.Status == RunCompleted || rr.Status == RunUnverified {
+			sc := ScoreSample(refs[p.s.Code], rr.hyp, p.c.Capabilities, m.Scoring)
+			rr.Score = &sc
+		}
+		rr.hyp = Hypothesis{}
+		runs = append(runs, rr.RunResult)
+	}
+	return buildReport(m, opts, codes, refs, runs), nil
+}
+
+type runWork struct {
+	RunResult
+	hyp Hypothesis
+}
+
+func runFixture(m *Manifest, c *Candidate, s *Sample, repeat int) (runWork, error) {
+	rr := runWork{RunResult: RunResult{
+		Candidate: c.ID, Sample: s.Code, Split: s.Split, Group: s.Group, Repeat: repeat,
+		AudioHours: s.DurationSec / 3600,
+	}}
+	permitted := false
+	for _, d := range s.Destinations {
+		permitted = permitted || d == c.ID
+	}
+	if !permitted {
+		rr.Status = RunNotPermitted
+		rr.Flags = append(rr.Flags, "sample not approved for this destination; not run")
+		return rr, nil
+	}
+	var cost int64
+	costKnown := true
+	var total float64
+	for attempt := 1; attempt <= m.MaxAttempts; attempt++ {
+		path := filepath.Join(m.Resolve(c.Outputs), s.Code, fmt.Sprintf("r%d-a%d.json", repeat, attempt))
+		out, err := loadAttempt(path)
+		if errors.Is(err, os.ErrNotExist) {
+			if attempt == 1 {
+				rr.Status = RunAbsent
+				rr.Flags = append(rr.Flags, "no recorded output; not imputed")
+			}
+			break
+		}
+		if err != nil {
+			return rr, fmt.Errorf("%w: %s attempt %d: %v", ErrManifestInvalid, c.ID, attempt, err)
+		}
+		rr.Attempts = attempt
+		if out.CostMicroUSD == nil {
+			costKnown = false
+		} else {
+			cost += *out.CostMicroUSD
+		}
+		var elapsed float64
+		if out.ElapsedMs != nil {
+			elapsed = float64(*out.ElapsedMs) / 1000
+		} else {
+			rr.Flags = append(rr.Flags, fmt.Sprintf("attempt %d timing absent", attempt))
+		}
+		total += elapsed
+		rr.ActualModel, rr.ActualVersion = out.ActualModel, out.ActualVersion
+
+		switch out.Status {
+		case AttemptCompleted:
+			switch {
+			case out.ActualModel == "" || out.ActualVersion == "":
+				rr.Status = RunUnverified
+				rr.Flags = append(rr.Flags, "actual model not recorded; run unverifiable")
+			case out.ActualModel != c.Model || out.ActualVersion != c.Version:
+				rr.Status = RunFailed
+				rr.Failures = append(rr.Failures, AttemptFailure{attempt, "model_substituted"})
+				rr.Flags = append(rr.Flags, "provider reported a different model or version than pinned")
+			default:
+				rr.Status = RunCompleted
+			}
+			if rr.Status != RunFailed {
+				rr.FirstPass = attempt == 1 && rr.Status == RunCompleted
+				if out.ElapsedMs != nil {
+					rr.ElapsedSec = &elapsed
+				}
+				rr.ExtraSec = total - elapsed
+				rr.hyp = Hypothesis{Segments: out.Segments, Gaps: out.Gaps}
+			}
+		case AttemptFailed:
+			rr.Status = RunFailed
+			rr.Failures = append(rr.Failures, AttemptFailure{attempt, category(out.ErrorCategory)})
+			continue
+		case AttemptAmbiguous:
+			// No automatic replay after an unknown outcome.
+			rr.Status = RunAmbiguous
+			rr.Failures = append(rr.Failures, AttemptFailure{attempt, "ambiguous:" + category(out.ErrorCategory)})
+			rr.Flags = append(rr.Flags, "ambiguous outcome; not retried")
+		default:
+			return rr, fmt.Errorf("%w: %s attempt %d has status %q", ErrManifestInvalid, c.ID, attempt, out.Status)
+		}
+		break
+	}
+	if rr.Status == RunFailed || rr.Status == RunAmbiguous {
+		rr.ExtraSec = total // all processing time was spent without a result
+	}
+	if rr.Attempts > 0 {
+		if costKnown {
+			rr.CostMicro = &cost
+		} else {
+			rr.Flags = append(rr.Flags, "cost unknown for at least one attempt")
+		}
+	}
+	return rr, nil
+}
+
+func category(c string) string {
+	if c == "" {
+		return "unknown"
+	}
+	return c
+}
+
+func loadAttempt(path string) (AttemptOutput, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return AttemptOutput{}, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var out AttemptOutput
+	err = dec.Decode(&out)
+	return out, err
+}
+
+// LoadReference reads a sample's checked reference and checks it belongs to
+// that sample.
+func LoadReference(m *Manifest, s *Sample) (Reference, error) {
+	raw, err := os.ReadFile(m.Resolve(s.Reference))
+	if err != nil {
+		return Reference{}, fmt.Errorf("%w: reference for %q unreadable", ErrManifestInvalid, s.Code)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var ref Reference
+	if err := dec.Decode(&ref); err != nil {
+		return Reference{}, fmt.Errorf("%w: reference for %q: %v", ErrManifestInvalid, s.Code, err)
+	}
+	if ref.Sample != s.Code || math.Abs(ref.DurationSec-s.DurationSec) > 0.5 {
+		return Reference{}, fmt.Errorf("%w: reference does not match sample %q", ErrManifestInvalid, s.Code)
+	}
+	for _, ex := range ref.Excerpts {
+		if ex.Start < 0 || ex.End <= ex.Start || ex.End > ref.DurationSec {
+			return Reference{}, fmt.Errorf("%w: reference excerpt out of range for %q", ErrManifestInvalid, s.Code)
+		}
+	}
+	return ref, nil
+}
+
+// Inspection is a checked sample opened side by side with one run's output,
+// for an operator to verify words, timing, recorded model and cost by eye.
+// It is printed locally and never written to the report.
+type Inspection struct {
+	Evidence      string
+	Candidate     string
+	PinnedModel   string
+	PinnedVersion string
+	Run           RunResult
+	Excerpts      []InspectedExcerpt
+	Anchors       []InspectedAnchor
+}
+
+// InspectedExcerpt pairs a checked excerpt with the hypothesis words in it.
+type InspectedExcerpt struct {
+	Start, End  float64
+	Reference   string
+	Hypothesis  string
+	GapDeclared bool
+	Inaudible   bool
+}
+
+// InspectedAnchor shows where a checked word landed.
+type InspectedAnchor struct {
+	Word      string
+	RefTime   float64
+	Found     bool
+	Estimated float64
+}
+
+// Inspect opens one run for manual review. The held-out split stays sealed
+// unless explicitly unsealed.
+func Inspect(m *Manifest, candidate, sample string, repeat int, unseal bool) (*Inspection, error) {
+	c, ok := m.Candidate(candidate)
+	if !ok {
+		return nil, fmt.Errorf("%w: unknown candidate %q", ErrManifestInvalid, candidate)
+	}
+	s, ok := m.Sample(sample)
+	if !ok {
+		return nil, fmt.Errorf("%w: %q", ErrSampleNotApproved, sample)
+	}
+	if s.Split == SplitHeldOut && !unseal {
+		return nil, ErrHeldOutSealed
+	}
+	if _, err := m.VerifySamples([]string{sample}); err != nil {
+		return nil, err
+	}
+	ref, err := LoadReference(m, s)
+	if err != nil {
+		return nil, err
+	}
+	ins := &Inspection{Evidence: m.Evidence, Candidate: c.ID, PinnedModel: c.Model, PinnedVersion: c.Version}
+	if c.Adapter != AdapterFixture {
+		ins.Run = RunResult{Candidate: c.ID, Sample: sample, Status: RunAbsent, Flags: []string{"route unavailable: " + c.UnavailableReason}}
+		return ins, nil
+	}
+	rw, err := runFixture(m, c, s, repeat)
+	if err != nil {
+		return nil, err
+	}
+	ins.Run = rw.RunResult
+	for _, ex := range ref.Excerpts {
+		ie := InspectedExcerpt{Start: ex.Start, End: ex.End, Reference: ex.Text, Inaudible: ex.Inaudible}
+		var buf bytes.Buffer
+		for _, seg := range segmentsIn(rw.hyp, ex.Start, ex.End) {
+			if buf.Len() > 0 {
+				buf.WriteByte(' ')
+			}
+			buf.WriteString(seg.Text)
+		}
+		ie.Hypothesis = buf.String()
+		for _, g := range rw.hyp.Gaps {
+			ie.GapDeclared = ie.GapDeclared || overlaps(g.Start, g.End, ex.Start, ex.End) > 0
+		}
+		ins.Excerpts = append(ins.Excerpts, ie)
+	}
+	for _, a := range ref.Anchors {
+		ia := InspectedAnchor{Word: a.Word, RefTime: a.Time}
+		best := math.Inf(1)
+		for _, seg := range rw.hyp.Segments {
+			toks := normalize(seg.Text)
+			for i, t := range toks {
+				if t != firstToken(a.Word) {
+					continue
+				}
+				est := seg.Start + (seg.End-seg.Start)*float64(i)/float64(len(toks))
+				for _, w := range seg.Words {
+					if firstToken(w.W) == t {
+						est = w.Start
+					}
+				}
+				if math.Abs(est-a.Time) < math.Abs(best-a.Time) {
+					best = est
+				}
+			}
+		}
+		if !math.IsInf(best, 1) {
+			ia.Found, ia.Estimated = true, best
+		}
+		ins.Anchors = append(ins.Anchors, ia)
+	}
+	return ins, nil
+}
+
+func firstToken(s string) string {
+	t := normalize(s)
+	if len(t) == 0 {
+		return ""
+	}
+	return t[0]
+}
+
+func percentile(sorted []float64, p float64) float64 {
+	if len(sorted) == 0 {
+		return 0
+	}
+	idx := int(math.Ceil(p*float64(len(sorted)))) - 1
+	if idx < 0 {
+		idx = 0
+	}
+	return sorted[idx]
+}
+
+func median(xs []float64) float64 {
+	if len(xs) == 0 {
+		return 0
+	}
+	s := append([]float64(nil), xs...)
+	sort.Float64s(s)
+	n := len(s)
+	if n%2 == 1 {
+		return s[n/2]
+	}
+	return (s[n/2-1] + s[n/2]) / 2
+}

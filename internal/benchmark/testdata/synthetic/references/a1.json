@@ -1,0 +1,36 @@
+{
+  "sample": "A1",
+  "checked": true,
+  "checked_by": "synthetic-fixture",
+  "duration_sec": 45,
+  "speakers": 1,
+  "excerpts": [
+    {
+      "start": 0,
+      "end": 20,
+      "text": "Remind me to call the vendor on Tuesday about the 250 dollar deposit for the Hagåtña office.",
+      "speaker": "S1"
+    }
+  ],
+  "entities": [
+    {
+      "text": "Hagåtña",
+      "critical": false
+    },
+    {
+      "text": "250",
+      "critical": true
+    },
+    {
+      "text": "Tuesday",
+      "critical": true
+    }
+  ],
+  "silence": null,
+  "anchors": [
+    {
+      "word": "about",
+      "time": 9.41
+    }
+  ]
+}

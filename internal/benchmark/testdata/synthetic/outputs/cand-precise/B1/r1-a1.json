@@ -1,0 +1,244 @@
+{
+  "status": "completed",
+  "actual_model": "synthetic-speech-large",
+  "actual_version": "2026-11-01",
+  "elapsed_ms": 48000,
+  "cost_micro_usd": 180000,
+  "segments": [
+    {
+      "start": 5,
+      "end": 30,
+      "text": "Good morning everyone, this is the weekly planning recording for the river cleanup.",
+      "speaker": "spk_0",
+      "words": [
+        {
+          "w": "Good",
+          "start": 5,
+          "end": 6.92
+        },
+        {
+          "w": "morning",
+          "start": 6.92,
+          "end": 8.85
+        },
+        {
+          "w": "everyone,",
+          "start": 8.85,
+          "end": 10.77
+        },
+        {
+          "w": "this",
+          "start": 10.77,
+          "end": 12.69
+        },
+        {
+          "w": "is",
+          "start": 12.69,
+          "end": 14.62
+        },
+        {
+          "w": "the",
+          "start": 14.62,
+          "end": 16.54
+        },
+        {
+          "w": "weekly",
+          "start": 16.54,
+          "end": 18.46
+        },
+        {
+          "w": "planning",
+          "start": 18.46,
+          "end": 20.38
+        },
+        {
+          "w": "recording",
+          "start": 20.38,
+          "end": 22.31
+        },
+        {
+          "w": "for",
+          "start": 22.31,
+          "end": 24.23
+        },
+        {
+          "w": "the",
+          "start": 24.23,
+          "end": 26.15
+        },
+        {
+          "w": "river",
+          "start": 26.15,
+          "end": 28.08
+        },
+        {
+          "w": "cleanup.",
+          "start": 28.08,
+          "end": 30
+        }
+      ]
+    },
+    {
+      "start": 900,
+      "end": 930,
+      "text": "After the break we restart with the volunteer list, which now has 42 names.",
+      "speaker": "spk_0",
+      "words": [
+        {
+          "w": "After",
+          "start": 900,
+          "end": 902.14
+        },
+        {
+          "w": "the",
+          "start": 902.14,
+          "end": 904.29
+        },
+        {
+          "w": "break",
+          "start": 904.29,
+          "end": 906.43
+        },
+        {
+          "w": "we",
+          "start": 906.43,
+          "end": 908.57
+        },
+        {
+          "w": "restart",
+          "start": 908.57,
+          "end": 910.71
+        },
+        {
+          "w": "with",
+          "start": 910.71,
+          "end": 912.86
+        },
+        {
+          "w": "the",
+          "start": 912.86,
+          "end": 915
+        },
+        {
+          "w": "volunteer",
+          "start": 915,
+          "end": 917.14
+        },
+        {
+          "w": "list,",
+          "start": 917.14,
+          "end": 919.29
+        },
+        {
+          "w": "which",
+          "start": 919.29,
+          "end": 921.43
+        },
+        {
+          "w": "now",
+          "start": 921.43,
+          "end": 923.57
+        },
+        {
+          "w": "has",
+          "start": 923.57,
+          "end": 925.71
+        },
+        {
+          "w": "42",
+          "start": 925.71,
+          "end": 927.86
+        },
+        {
+          "w": "names.",
+          "start": 927.86,
+          "end": 930
+        }
+      ]
+    },
+    {
+      "start": 1750,
+      "end": 1790,
+      "text": "To wrap up, the next session is on the 14th at the Tamuning community center.",
+      "speaker": "spk_0",
+      "words": [
+        {
+          "w": "To",
+          "start": 1750,
+          "end": 1752.67
+        },
+        {
+          "w": "wrap",
+          "start": 1752.67,
+          "end": 1755.33
+        },
+        {
+          "w": "up,",
+          "start": 1755.33,
+          "end": 1758
+        },
+        {
+          "w": "the",
+          "start": 1758,
+          "end": 1760.67
+        },
+        {
+          "w": "next",
+          "start": 1760.67,
+          "end": 1763.33
+        },
+        {
+          "w": "session",
+          "start": 1763.33,
+          "end": 1766
+        },
+        {
+          "w": "is",
+          "start": 1766,
+          "end": 1768.67
+        },
+        {
+          "w": "on",
+          "start": 1768.67,
+          "end": 1771.33
+        },
+        {
+          "w": "the",
+          "start": 1771.33,
+          "end": 1774
+        },
+        {
+          "w": "14th",
+          "start": 1774,
+          "end": 1776.67
+        },
+        {
+          "w": "at",
+          "start": 1776.67,
+          "end": 1779.33
+        },
+        {
+          "w": "the",
+          "start": 1779.33,
+          "end": 1782
+        },
+        {
+          "w": "Tamuning",
+          "start": 1782,
+          "end": 1784.67
+        },
+        {
+          "w": "community",
+          "start": 1784.67,
+          "end": 1787.33
+        },
+        {
+          "w": "center.",
+          "start": 1787.33,
+          "end": 1790
+        }
+      ]
+    }
+  ],
+  "gaps": null
+}

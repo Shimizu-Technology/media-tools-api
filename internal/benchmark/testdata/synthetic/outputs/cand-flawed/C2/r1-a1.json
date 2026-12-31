@@ -1,0 +1,22 @@
+{
+  "status": "completed",
+  "actual_model": "synthetic-speech-legacy",
+  "actual_version": "2025-06-01",
+  "elapsed_ms": 128000,
+  "cost_micro_usd": 100000,
+  "segments": [
+    {
+      "start": 12,
+      "end": 32,
+      "text": "Quick check in on the app release, Ken owns the store listing.",
+      "speaker": "spk_0"
+    },
+    {
+      "start": 32,
+      "end": 50,
+      "text": "I can finish the listing by the 21st if the screenshots are ready.",
+      "speaker": "spk_1"
+    }
+  ],
+  "gaps": null
+}

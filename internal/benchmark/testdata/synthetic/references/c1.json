@@ -1,0 +1,70 @@
+{
+  "sample": "C1",
+  "checked": true,
+  "checked_by": "synthetic-fixture",
+  "duration_sec": 3600,
+  "speakers": 2,
+  "excerpts": [
+    {
+      "start": 10,
+      "end": 30,
+      "text": "Let's start with the grant report, Maria can you take the draft?",
+      "speaker": "S1"
+    },
+    {
+      "start": 30,
+      "end": 45,
+      "text": "Yes, I will send the draft by March 3.",
+      "speaker": "S2"
+    },
+    {
+      "start": 1800,
+      "end": 1830,
+      "text": "The second item is the 1,500 dollar printer quote from the Dededo shop.",
+      "speaker": "S1"
+    },
+    {
+      "start": 3500,
+      "end": 3530,
+      "text": "So the action items are the grant draft and the printer decision next week.",
+      "speaker": "S2"
+    }
+  ],
+  "entities": [
+    {
+      "text": "Maria",
+      "critical": false
+    },
+    {
+      "text": "March 3",
+      "critical": true
+    },
+    {
+      "text": "1,500",
+      "critical": true
+    },
+    {
+      "text": "Dededo",
+      "critical": false
+    }
+  ],
+  "silence": null,
+  "anchors": [
+    {
+      "word": "Maria",
+      "time": 20
+    },
+    {
+      "word": "the",
+      "time": 36.67
+    },
+    {
+      "word": "dollar",
+      "time": 1813.85
+    },
+    {
+      "word": "draft",
+      "time": 3515
+    }
+  ]
+}

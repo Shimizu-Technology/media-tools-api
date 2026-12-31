@@ -1,0 +1,88 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+const fixture = "../../internal/benchmark/testdata/synthetic"
+
+func pin(t *testing.T) string {
+	raw, err := os.ReadFile(filepath.Join(fixture, "manifest.sha256"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+func mtbench(args ...string) (int, string, string) {
+	var out, errb bytes.Buffer
+	code := run(args, &out, &errb)
+	return code, out.String(), errb.String()
+}
+
+func TestRunWritesLabeledReport(t *testing.T) {
+	jsonPath := filepath.Join(t.TempDir(), "report.json")
+	code, out, errOut := mtbench("run", "--manifest", filepath.Join(fixture, "manifest.json"), "--pin", pin(t), "--json", jsonPath)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	for _, want := range []string{"SYNTHETIC FIXTURES", "cand-live-pending: UNAVAILABLE", "DISQUALIFIED", "cost unknown", "first-pass 3/4  eventual 4/4", "recommendation: none: synthetic"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%s", want, out)
+		}
+	}
+	info, err := os.Stat(jsonPath)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("report must be private: %v %v", info, err)
+	}
+	var rep map[string]any
+	raw, _ := os.ReadFile(jsonPath)
+	if err := json.Unmarshal(raw, &rep); err != nil || rep["evidence"] != "synthetic" {
+		t.Fatalf("report %v %v", rep["evidence"], err)
+	}
+}
+
+func TestRefusals(t *testing.T) {
+	m := filepath.Join(fixture, "manifest.json")
+	cases := map[string][]string{
+		"no pin":          {"run", "--manifest", m},
+		"wrong pin":       {"run", "--manifest", m, "--pin", strings.Repeat("0", 64)},
+		"network":         {"run", "--manifest", m, "--pin", pin(t), "--allow-network"},
+		"sealed held-out": {"run", "--manifest", m, "--pin", pin(t), "--split", "heldout"},
+		"sealed show":     {"show", "--manifest", m, "--pin", pin(t), "--candidate", "cand-fast", "--sample", "A2"},
+		"missing ledger":  {"ledger", "status", "--dir", filepath.Join(t.TempDir(), "nope"), "--trial", "x"},
+	}
+	for name, args := range cases {
+		code, out, errOut := mtbench(args...)
+		if code == 0 || !strings.Contains(errOut, "refused") || strings.Contains(out, "total ") {
+			t.Errorf("%s: exit %d out %q err %q", name, code, out, errOut)
+		}
+	}
+}
+
+func TestShowAndVerify(t *testing.T) {
+	m := filepath.Join(fixture, "manifest.json")
+	code, out, errOut := mtbench("show", "--manifest", m, "--pin", pin(t), "--candidate", "cand-fast", "--sample", "C1")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	for _, want := range []string{"recorded model synthetic-speech-small@2026-10-15", "reference : The second item is the 1,500", "hypothesis: The second item is the 1,800", "anchors:", "cost $"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("show missing %q:\n%s", want, out)
+		}
+	}
+	code, out, errOut = mtbench("verify", "--manifest", m, "--pin", pin(t))
+	if code != 0 || !strings.Contains(out, "8 samples fingerprinted") {
+		t.Fatalf("verify %d %s %s", code, out, errOut)
+	}
+	dir := t.TempDir()
+	code, out, _ = mtbench("ledger", "status", "--dir", dir, "--trial", "demo")
+	if code != 0 || !strings.Contains(out, "records 0") {
+		t.Fatalf("status %d %s", code, out)
+	}
+}

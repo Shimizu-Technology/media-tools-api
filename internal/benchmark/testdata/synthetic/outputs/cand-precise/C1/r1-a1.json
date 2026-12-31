@@ -1,0 +1,10 @@
+{
+  "status": "failed",
+  "error_category": "rate_limited",
+  "actual_model": "synthetic-speech-large",
+  "actual_version": "2026-11-01",
+  "elapsed_ms": 24000,
+  "cost_micro_usd": 90000,
+  "segments": null,
+  "gaps": null
+}

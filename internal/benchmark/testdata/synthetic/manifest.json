@@ -1,0 +1,301 @@
+{
+  "approval_ref": "synthetic fixture; no live approval",
+  "budget": {
+    "cap_micro_usd": 0,
+    "currency": "USD",
+    "lease_seconds": 0
+  },
+  "candidates": [
+    {
+      "adapter": "fixture",
+      "capabilities": {
+        "speakers": true,
+        "timestamps": true
+      },
+      "id": "cand-precise",
+      "kind": "speech",
+      "model": "synthetic-speech-large",
+      "outputs": "outputs/cand-precise",
+      "preprocess": "original",
+      "provider": "synthetic",
+      "steps": [
+        {
+          "host": "",
+          "name": "transcribe",
+          "pricing": {
+            "per_audio_minute_micro_usd": 6000,
+            "per_mb_egress_micro_usd": 0,
+            "per_mb_storage_micro_usd": 0,
+            "per_request_micro_usd": 0
+          }
+        }
+      ],
+      "version": "2026-11-01"
+    },
+    {
+      "adapter": "fixture",
+      "capabilities": {
+        "speakers": false,
+        "timestamps": true
+      },
+      "id": "cand-fast",
+      "kind": "speech",
+      "model": "synthetic-speech-small",
+      "outputs": "outputs/cand-fast",
+      "preprocess": "original",
+      "provider": "synthetic",
+      "steps": [
+        {
+          "host": "",
+          "name": "transcribe",
+          "pricing": {
+            "per_audio_minute_micro_usd": 4300,
+            "per_mb_egress_micro_usd": 0,
+            "per_mb_storage_micro_usd": 0,
+            "per_request_micro_usd": 0
+          }
+        }
+      ],
+      "version": "2026-10-15"
+    },
+    {
+      "adapter": "fixture",
+      "capabilities": {
+        "speakers": true,
+        "timestamps": true
+      },
+      "id": "cand-flawed",
+      "kind": "speech",
+      "model": "synthetic-speech-legacy",
+      "outputs": "outputs/cand-flawed",
+      "preprocess": "original",
+      "provider": "synthetic",
+      "steps": [
+        {
+          "host": "",
+          "name": "transcribe",
+          "pricing": {
+            "per_audio_minute_micro_usd": 2500,
+            "per_mb_egress_micro_usd": 0,
+            "per_mb_storage_micro_usd": 0,
+            "per_request_micro_usd": 0
+          }
+        }
+      ],
+      "version": "2025-06-01"
+    },
+    {
+      "adapter": "unavailable",
+      "capabilities": {
+        "speakers": false,
+        "timestamps": false
+      },
+      "id": "cand-live-pending",
+      "kind": "speech",
+      "model": "",
+      "outputs": "",
+      "provider": "unassigned",
+      "steps": [],
+      "unavailable_reason": "no approved live destination in this build",
+      "version": ""
+    }
+  ],
+  "evidence": "synthetic",
+  "expires_at": "2099-01-01T00:00:00Z",
+  "max_attempts": 2,
+  "mode": "offline",
+  "repeats": 1,
+  "revision": 1,
+  "samples": [
+    {
+      "approved": true,
+      "code": "A1",
+      "destinations": [
+        "cand-precise",
+        "cand-fast",
+        "cand-flawed",
+        "cand-live-pending"
+      ],
+      "duration_sec": 45,
+      "format": "m4a",
+      "group": "A",
+      "language": "en",
+      "path": "samples/a1.bin",
+      "reference": "references/a1.json",
+      "sha256": "5ddc8589dee710f2c7f49aa250d06c219331d3140a4bc4b4e3e0fdbf1d2ab11e",
+      "size_bytes": 60,
+      "split": "dev"
+    },
+    {
+      "approved": true,
+      "code": "A2",
+      "destinations": [
+        "cand-precise",
+        "cand-fast",
+        "cand-flawed",
+        "cand-live-pending"
+      ],
+      "duration_sec": 50,
+      "format": "m4a",
+      "group": "A",
+      "language": "en",
+      "path": "samples/a2.bin",
+      "reference": "references/a2.json",
+      "sha256": "555a6d1ef606872eab77977e9a5f7fff7070a05d039e78fa28d64a0649f1c794",
+      "size_bytes": 60,
+      "split": "heldout"
+    },
+    {
+      "approved": true,
+      "code": "B1",
+      "destinations": [
+        "cand-precise",
+        "cand-fast",
+        "cand-flawed",
+        "cand-live-pending"
+      ],
+      "duration_sec": 1800,
+      "format": "wav",
+      "group": "B",
+      "language": "en",
+      "path": "samples/b1.bin",
+      "reference": "references/b1.json",
+      "sha256": "ffe5a95a2ed2e48ecf9dcd8aa619e2a9dc3066390297e4f98f91fd234b7ccdcc",
+      "size_bytes": 60,
+      "split": "dev"
+    },
+    {
+      "approved": true,
+      "code": "B2",
+      "destinations": [
+        "cand-precise",
+        "cand-fast",
+        "cand-flawed",
+        "cand-live-pending"
+      ],
+      "duration_sec": 1500,
+      "format": "wav",
+      "group": "B",
+      "language": "en",
+      "path": "samples/b2.bin",
+      "reference": "references/b2.json",
+      "sha256": "4d18b41401589517f70338eaf9ed93d2eddb2fa2a3353334ddc6dd5de94942ff",
+      "size_bytes": 60,
+      "split": "heldout"
+    },
+    {
+      "approved": true,
+      "code": "C1",
+      "destinations": [
+        "cand-precise",
+        "cand-fast",
+        "cand-flawed",
+        "cand-live-pending"
+      ],
+      "duration_sec": 3600,
+      "format": "m4a",
+      "group": "C",
+      "language": "en",
+      "path": "samples/c1.bin",
+      "reference": "references/c1.json",
+      "sha256": "7f5467d0e43a6195ec1beafb6f9ffa91e16a529d2dc9df6b7394bf7864462a33",
+      "size_bytes": 60,
+      "split": "dev"
+    },
+    {
+      "approved": true,
+      "code": "C2",
+      "destinations": [
+        "cand-precise",
+        "cand-fast",
+        "cand-flawed",
+        "cand-live-pending"
+      ],
+      "duration_sec": 2400,
+      "format": "m4a",
+      "group": "C",
+      "language": "en",
+      "path": "samples/c2.bin",
+      "reference": "references/c2.json",
+      "sha256": "149b6889cd9ce52c4ef39aa258687cec8e14171fa3c15251732516131390d48a",
+      "size_bytes": 60,
+      "split": "heldout"
+    },
+    {
+      "approved": true,
+      "code": "D1",
+      "destinations": [
+        "cand-precise",
+        "cand-fast",
+        "cand-flawed",
+        "cand-live-pending"
+      ],
+      "duration_sec": 300,
+      "format": "mp3",
+      "group": "D",
+      "language": "en",
+      "path": "samples/d1.bin",
+      "reference": "references/d1.json",
+      "sha256": "f58d2d003573a66f5ecb886ef2db431c60c44bfb627499dfe7aff800d50fea8c",
+      "size_bytes": 60,
+      "split": "dev"
+    },
+    {
+      "approved": true,
+      "code": "D2",
+      "destinations": [
+        "cand-precise",
+        "cand-fast",
+        "cand-flawed",
+        "cand-live-pending"
+      ],
+      "duration_sec": 240,
+      "format": "mp3",
+      "group": "D",
+      "language": "en",
+      "path": "samples/d2.bin",
+      "reference": "references/d2.json",
+      "sha256": "fbf087f6a5ce10e4c4651192958b4b4a63d39edec59cadac24a07b7f33286b19",
+      "size_bytes": 60,
+      "split": "heldout"
+    }
+  ],
+  "schema": 1,
+  "scoring": {
+    "speed_targets": [
+      {
+        "minutes": 1,
+        "seconds": 10
+      },
+      {
+        "minutes": 10,
+        "seconds": 30
+      },
+      {
+        "minutes": 30,
+        "seconds": 60
+      },
+      {
+        "minutes": 60,
+        "seconds": 120
+      },
+      {
+        "minutes": 120,
+        "seconds": 240
+      }
+    ],
+    "tie_margin": 2,
+    "timing_tolerance_sec": 2,
+    "weights": {
+      "cost": 5,
+      "names_numbers": 15,
+      "reliability": 20,
+      "speakers": 10,
+      "speed": 15,
+      "timing": 5,
+      "words": 30
+    }
+  },
+  "seed": 20261231,
+  "trial_id": "synthetic-offline-demo"
+}

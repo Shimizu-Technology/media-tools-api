@@ -57,3 +57,8 @@ frontend/.env.local
 
 # Local Codex session handoffs; share deliberately when another device needs one.
 .codex/handoffs/
+
+# Benchmark: private samples, references, outputs, reports and trial ledgers
+benchmark-private/
+*.ledger.jsonl
+*.ledger.lock

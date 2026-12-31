@@ -1,0 +1,10 @@
+{
+  "status": "ambiguous",
+  "error_category": "timeout",
+  "actual_model": "synthetic-speech-small",
+  "actual_version": "2026-10-15",
+  "elapsed_ms": 8000,
+  "cost_micro_usd": 43000,
+  "segments": null,
+  "gaps": null
+}
