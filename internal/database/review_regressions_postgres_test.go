@@ -99,7 +99,7 @@ func TestReviewOrphanedWaveformPendingIsResumable(t *testing.T) {
 		t.Fatal("orphaned pending row not eligible")
 	}
 	for attempt := 0; attempt < 2; attempt++ {
-		queued, err := db.QueueBackfillCandidate(ctx, "waveforms", "", *candidate, "", false)
+		queued, err := db.QueueBackfillCandidate(ctx, "waveforms", "", *candidate, "", false, nil)
 		if err != nil || queued != (attempt == 0) {
 			t.Fatalf("resumption %v %v", queued, err)
 		}
@@ -109,19 +109,7 @@ func TestReviewOrphanedWaveformPendingIsResumable(t *testing.T) {
 func TestReviewExpiredMaintenanceReclaimedBeforeSiblings(t *testing.T) {
 	db := openPostgresIntegrationDB(t)
 	ctx := context.Background()
-	// Isolate only this test DB's queue, restoring all unrelated fixture timings.
-	var baseline []models.BackgroundJob
-	if err := db.Select(&baseline, `SELECT `+backgroundJobColumns+` FROM background_jobs WHERE status IN ('queued','running')`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`UPDATE background_jobs SET run_at=NOW()+INTERVAL '1 day',lease_expires_at=NOW()+INTERVAL '1 day' WHERE status IN ('queued','running')`); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		for _, job := range baseline {
-			db.Exec(`UPDATE background_jobs SET run_at=$2,lease_expires_at=$3 WHERE id=$1`, job.ID, job.RunAt, job.LeaseExpiresAt)
-		}
-	})
+	deferOtherFixtureJobs(t, db)
 	old, sibling, anotherExpired := uuid.NewString(), uuid.NewString(), uuid.NewString()
 	for _, id := range []string{old, sibling, anotherExpired} {
 		defer db.Exec(`DELETE FROM background_jobs WHERE resource_id=$1`, id)

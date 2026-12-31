@@ -9,14 +9,20 @@ import (
 	"time"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jmoiron/sqlx"
 )
 
 const backgroundJobColumns = `
 	id, job_type, resource_id, payload, status, attempts, max_attempts, priority,
-	run_at, locked_by, locked_at, lease_expires_at, started_at,
+	run_at, locked_by, locked_at, lease_expires_at, lease_token, started_at,
 	completed_at, last_error, created_at, updated_at
 `
+
+// InvalidAudioSourcePublicMessage is persisted with processing_stage='invalid_source'
+// atomically inside the leased failure transaction so clients never see a stale
+// unguarded follow-up update.
+const InvalidAudioSourcePublicMessage = "This recording file was not finalized correctly and cannot be transcribed. Retry will not repair it; replace the file with the original recording if available."
 
 var ErrAudioSummaryNotQueueable = errors.New("audio summary is already active or audio is not completed")
 var ErrAudioFormattingNotQueueable = errors.New("transcript formatting is already active or audio is not completed")
@@ -37,22 +43,112 @@ func marshalAudioTranscriptFormattingPayload(audioID string) (string, error) {
 	return string(payload), nil
 }
 
+// Revoke jobs before deleting their source. Only rows transitioned here
+// can own an unused manual reservation. Never refund a dispatched request.
+// Callers supply a fixed SQL predicate and bind all resource and actor IDs.
+func revokeDeletedJobs(ctx context.Context, tx *sqlx.Tx, source, predicate string, args ...any) error {
+	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.job_control','delete',true)`); err != nil {
+		return err
+	}
+	return revokeSourceJobs(ctx, tx, source, predicate, "Resource was deleted.", args...)
+}
+
+// Stop, Delete and transcript replacement all need the same lock sequence.
+// Callers set the transaction-local control action and bind the source ID first.
+func revokeSourceJobs(ctx context.Context, tx *sqlx.Tx, source, predicate, message string, args ...any) error {
+	messageArg := fmt.Sprintf("$%d", len(args)+1)
+	args = append(args, message)
+	// Lock the parent before taking the revocation snapshot. Admissions and
+	// publications that already hold it may add jobs while Delete is waiting.
+	// Workers lock their job first, so never wait on a job with the parent
+	// locked. If busy, release the parent and retry with a fresh snapshot.
+	var jobs []models.BackgroundJob
+	if _, err := tx.ExecContext(ctx, "SAVEPOINT revoke_jobs"); err != nil {
+		return err
+	}
+	// Allow about two seconds for a checkpoint or usage reservation to
+	// finish, with short waits for the common uncontended retry.
+	const maxRetries = 11
+	for attempt := 0; ; attempt++ {
+		if _, err := tx.ExecContext(ctx, "SELECT id FROM "+source+" WHERE id=$1 FOR UPDATE", args[0]); err != nil {
+			return err
+		}
+		err := tx.SelectContext(ctx, &jobs, `
+  WITH targets AS MATERIALIZED (
+      SELECT id FROM background_jobs
+      WHERE status IN ('queued','running') AND (`+predicate+`)
+      ORDER BY id FOR UPDATE NOWAIT
+  )
+  UPDATE background_jobs
+  SET status='failed',completed_at=NOW(),locked_by=NULL,locked_at=NULL,
+      lease_expires_at=NULL,lease_token=NULL,last_error=`+messageArg+`
+  WHERE id IN (SELECT id FROM targets)
+  RETURNING job_type,payload`, args...)
+		if err == nil {
+			break
+		}
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "55P03" || attempt >= maxRetries {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT revoke_jobs"); err != nil {
+			return err
+		}
+		jobs = nil
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After((5 * time.Millisecond) << min(attempt, 6)):
+		}
+	}
+	for _, job := range jobs {
+		if err := releaseSummarySlot(ctx, tx, job); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // EnqueueBackgroundJob persists work before waking an in-process worker.
 // An active partial unique index makes repeated recovery/submission idempotent.
+// Parent existence and active state are checked under a share lock in the same
+// transaction so late submits cannot recreate jobs after Stop or Delete.
 // If a database trigger already created a queued outbox row, this call refreshes
-// its payload (notably with a local upload path) instead of creating a duplicate.
+// its payload while preserving an existing local upload temp_file_path when the
+// incoming payload omits it.
 func (db *DB) EnqueueBackgroundJob(ctx context.Context, jobType, resourceID string, payload []byte) (bool, error) {
 	if len(payload) == 0 {
 		payload = []byte(`{}`)
 	}
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("begin enqueue background job: %w", err)
+	}
+	defer tx.Rollback()
+
+	active, err := lockActiveJobParent(ctx, tx, jobType, resourceID, payload, false)
+	if err != nil {
+		return false, fmt.Errorf("verify background job parent: %w", err)
+	}
+	if !active {
+		return false, nil
+	}
+
 	var id string
-	err := db.QueryRowContext(ctx, `
+	err = tx.QueryRowContext(ctx, `
 		INSERT INTO background_jobs (job_type, resource_id, payload)
-		VALUES ($1, $2, $3::jsonb)
+		VALUES ($1::text, $2::uuid, $3::jsonb)
 		ON CONFLICT (job_type, resource_id)
 			WHERE status IN ('queued', 'running')
 		DO UPDATE SET
-			payload = EXCLUDED.payload,
+			payload = CASE
+				WHEN background_jobs.job_type = 'audio_transcription'
+				 AND COALESCE(EXCLUDED.payload->>'audio_s3_key', '') = ''
+				 AND COALESCE(EXCLUDED.payload->>'temp_file_path', '') = ''
+				 AND COALESCE(background_jobs.payload->>'temp_file_path', '') <> ''
+				THEN EXCLUDED.payload || jsonb_build_object('temp_file_path', background_jobs.payload->'temp_file_path')
+				ELSE EXCLUDED.payload
+			END,
 			updated_at = NOW()
 		WHERE background_jobs.status = 'queued'
 		RETURNING id`,
@@ -66,19 +162,63 @@ func (db *DB) EnqueueBackgroundJob(ctx context.Context, jobType, resourceID stri
 	if err != nil {
 		return false, fmt.Errorf("enqueue background job: %w", err)
 	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit enqueue background job: %w", err)
+	}
 	return true, nil
 }
 
 // EnsureBackgroundJob is recovery's insert-only counterpart to submission.
 // A queued/running job already owns its settings; startup must not replace them.
+// Parent existence and active state are checked under a share lock in the same
+// transaction so stale recovery snapshots cannot recreate jobs after Stop or Delete.
 func (db *DB) EnsureBackgroundJob(ctx context.Context, kind, id string, payload []byte) (bool, error) {
-	result, err := db.ExecContext(ctx, `INSERT INTO background_jobs(job_type,resource_id,payload)
- VALUES($1::text,$2::uuid,$3::jsonb) ON CONFLICT(job_type,resource_id) WHERE status IN ('queued','running') DO NOTHING`, kind, id, string(payload))
+	if len(payload) == 0 {
+		payload = []byte(`{}`)
+	}
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("begin ensure background job: %w", err)
+	}
+	defer tx.Rollback()
+
+	active, err := lockActiveJobParent(ctx, tx, kind, id, payload, true)
+	if err != nil {
+		return false, fmt.Errorf("verify background job parent: %w", err)
+	}
+	if !active {
+		return false, nil
+	}
+
+	// A failure or expiry sweep may hold the job and need this parent.
+	// A plain read sees the still-active row without waiting for its removal
+	// from the unique index. That transaction owns the terminal transition.
+	var exists bool
+	if err := tx.GetContext(ctx, &exists, `SELECT EXISTS (
+		SELECT FROM background_jobs WHERE job_type=$1 AND resource_id=$2
+		AND status IN ('queued','running'))`, kind, id); err != nil || exists {
+		return false, err
+	}
+
+	result, err := tx.ExecContext(ctx, `
+		INSERT INTO background_jobs (job_type, resource_id, payload)
+		VALUES ($1::text, $2::uuid, $3::jsonb)
+		ON CONFLICT (job_type, resource_id)
+			WHERE status IN ('queued', 'running')
+		DO NOTHING`,
+		kind, id, string(payload),
+	)
 	if err != nil {
 		return false, err
 	}
 	n, err := result.RowsAffected()
-	return n > 0, err
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit ensure background job: %w", err)
+	}
+	return n > 0, nil
 }
 
 // QueueAudioSummary stores the requested model/length payload in the same
@@ -126,7 +266,10 @@ func (db *DB) QueueAudioSummary(
 	if err != nil {
 		return fmt.Errorf("mark audio summary pending: %w", err)
 	}
-	rows, _ := result.RowsAffected()
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("inspect pending audio summary: %w", err)
+	}
 	if rows == 0 {
 		return ErrAudioSummaryNotQueueable
 	}
@@ -216,66 +359,6 @@ func (db *DB) QueueAudioTranscriptFormatting(ctx context.Context, audioID string
 	return nil
 }
 
-func (db *DB) StartAudioTranscriptFormatting(ctx context.Context, audioID string) (bool, error) {
-	result, err := db.ExecContext(ctx, `
-		UPDATE audio_transcriptions
-		SET formatting_status = 'processing', formatting_error_message = ''
-		WHERE id = $1 AND status = 'completed'
-		  AND formatting_status IN ('pending', 'processing')`, audioID)
-	if err != nil {
-		return false, fmt.Errorf("start transcript formatting: %w", err)
-	}
-	rows, err := result.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("inspect transcript formatting start update: %w", err)
-	}
-	return rows > 0, nil
-}
-
-func (db *DB) CompleteAudioTranscriptFormatting(ctx context.Context, audioID, text, model, version string) error {
-	result, err := db.ExecContext(ctx, `
-		UPDATE audio_transcriptions
-		SET formatted_transcript_text = $2,
-			formatting_status = 'completed',
-			formatting_model = $3,
-			formatting_version = $4,
-			formatting_error_message = ''
-		WHERE id = $1 AND status = 'completed'
-		  AND formatting_status IN ('pending', 'processing')`,
-		audioID, text, model, version)
-	if err != nil {
-		return fmt.Errorf("complete transcript formatting: %w", err)
-	}
-	rows, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("inspect transcript formatting completion update: %w", err)
-	}
-	if rows == 0 {
-		return fmt.Errorf("transcript formatting is no longer active")
-	}
-	return nil
-}
-
-func (db *DB) FailAudioTranscriptFormatting(ctx context.Context, audioID, message string) error {
-	result, err := db.ExecContext(ctx, `
-		UPDATE audio_transcriptions
-		SET formatting_status = CASE WHEN formatted_transcript_text <> '' THEN 'completed' ELSE 'failed' END,
-			formatting_error_message = $2
-		WHERE id = $1 AND status = 'completed'
-		  AND formatting_status IN ('pending', 'processing')`, audioID, message)
-	if err != nil {
-		return fmt.Errorf("fail transcript formatting: %w", err)
-	}
-	rows, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("inspect transcript formatting failure update: %w", err)
-	}
-	if rows == 0 {
-		return fmt.Errorf("transcript formatting is no longer active")
-	}
-	return nil
-}
-
 // ClaimBackgroundJob leases the oldest ready job without blocking other worker
 // processes. Expired running jobs are reclaimable after a process crash.
 func (db *DB) ClaimBackgroundJob(ctx context.Context, workerID string, lease time.Duration) (*models.BackgroundJob, error) {
@@ -295,7 +378,10 @@ func (db *DB) ClaimBackgroundJob(ctx context.Context, workerID string, lease tim
 	}
 
 	var exhausted []models.BackgroundJob
-	if err := tx.SelectContext(ctx, &exhausted, `UPDATE background_jobs SET status='failed', completed_at=NOW(), last_error='Worker lease expired too many times', locked_by=NULL, locked_at=NULL, lease_expires_at=NULL WHERE status='running' AND lease_expires_at < NOW() AND attempts >= max_attempts AND job_type <> 'account_deletion' RETURNING `+backgroundJobColumns); err != nil {
+	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.job_control', 'expire_exhausted', true)`); err != nil {
+		return nil, err
+	}
+	if err := tx.SelectContext(ctx, &exhausted, `UPDATE background_jobs SET status='failed', completed_at=NOW(), last_error='Worker lease expired too many times', locked_by=NULL, locked_at=NULL, lease_expires_at=NULL, lease_token=NULL WHERE status='running' AND lease_expires_at <= clock_timestamp() AND attempts >= max_attempts AND job_type <> 'account_deletion' RETURNING `+backgroundJobColumns); err != nil {
 		return nil, err
 	}
 	for _, job := range exhausted {
@@ -306,18 +392,21 @@ func (db *DB) ClaimBackgroundJob(ctx context.Context, workerID string, lease tim
 			return nil, err
 		}
 	}
+	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.job_control', '', true)`); err != nil {
+		return nil, err
+	}
 
 	var job models.BackgroundJob
 	err = tx.GetContext(ctx, &job, `
 		SELECT `+backgroundJobColumns+`
 		FROM background_jobs
-		WHERE (priority = 0 OR NOT EXISTS (SELECT 1 FROM background_jobs busy WHERE busy.priority > 0 AND busy.status='running' AND busy.lease_expires_at >= NOW())) AND ((
+		WHERE (priority = 0 OR NOT EXISTS (SELECT 1 FROM background_jobs busy WHERE busy.priority > 0 AND busy.status='running' AND busy.lease_expires_at > clock_timestamp())) AND ((
 			status = 'queued'
 			AND run_at <= NOW()
 			AND attempts < max_attempts
 		) OR (
 			status = 'running'
-			AND lease_expires_at < NOW()
+			AND lease_expires_at <= clock_timestamp()
  AND (attempts < max_attempts OR job_type = 'account_deletion')
 		))
 		ORDER BY CASE WHEN priority=0 THEN 0 ELSE 1 END,
@@ -341,7 +430,8 @@ func (db *DB) ClaimBackgroundJob(ctx context.Context, workerID string, lease tim
 			attempts = attempts + 1,
 			locked_by = $2,
 			locked_at = NOW(),
-			lease_expires_at = NOW() + ($3 * INTERVAL '1 millisecond'),
+			lease_expires_at = clock_timestamp() + ($3 * INTERVAL '1 millisecond'),
+			lease_token = gen_random_uuid(),
 			started_at = COALESCE(started_at, NOW()),
 			last_error = ''
 		WHERE id = $1
@@ -384,24 +474,33 @@ func (db *DB) NextBackgroundJobWake(ctx context.Context) (*time.Time, error) {
 	return &next.Time, nil
 }
 
-// Expired summaries may already be eligible for a new claim. Do not revive
-// or close an expired attempt even if its replacement has not started yet.
-const activeSummaryClaim = ` AND (job_type NOT IN ('audio_summary','summary_generation')
- OR lease_expires_at > clock_timestamp())`
+// Every job type enforces database-clock lease expiry so a stalled worker
+// cannot revive, complete, fail, or requeue a claim after its lease expires.
+const activeJobClaim = ` AND lease_expires_at > clock_timestamp()`
 
 func (db *DB) HeartbeatBackgroundJob(ctx context.Context, jobID, workerID string, lease time.Duration) error {
+	return db.HeartbeatBackgroundJobWithLease(ctx, JobLease{JobID: jobID, Owner: workerID}, lease)
+}
+
+func (db *DB) HeartbeatBackgroundJobWithLease(ctx context.Context, lease JobLease, duration time.Duration) error {
+	if lease.JobID == "" || lease.Owner == "" {
+		return ErrJobLeaseLost
+	}
 	result, err := db.ExecContext(ctx, `
-		UPDATE background_jobs
-		SET lease_expires_at = NOW() + ($3 * INTERVAL '1 millisecond')
-		WHERE id = $1 AND status = 'running' AND locked_by = $2`+activeSummaryClaim,
-		jobID, workerID, lease.Milliseconds(),
+			UPDATE background_jobs
+			SET lease_expires_at = clock_timestamp() + ($3 * INTERVAL '1 millisecond')
+			WHERE id = $1 AND status = 'running' AND locked_by = $2 AND ($4::text = '' OR lease_token = NULLIF($4::text, '')::uuid)`+activeJobClaim,
+		lease.JobID, lease.Owner, duration.Milliseconds(), lease.Token,
 	)
 	if err != nil {
 		return fmt.Errorf("heartbeat background job: %w", err)
 	}
-	rows, _ := result.RowsAffected()
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("inspect heartbeat: %w", err)
+	}
 	if rows == 0 {
-		return fmt.Errorf("background job lease is no longer owned")
+		return ErrJobLeaseLost
 	}
 	return nil
 }
@@ -411,43 +510,91 @@ func (db *DB) HeartbeatBackgroundJob(ctx context.Context, jobID, workerID string
 // The row stays running so attempts/max-attempts bookkeeping still describes
 // what happened and the normal expired-lease claim path remains authoritative.
 func (db *DB) ExpireBackgroundJobLease(ctx context.Context, jobID, workerID string) error {
+	return db.ExpireBackgroundJobLeaseWithLease(ctx, JobLease{JobID: jobID, Owner: workerID})
+}
+
+func (db *DB) ExpireBackgroundJobLeaseWithLease(ctx context.Context, lease JobLease) error {
+	if lease.JobID == "" || lease.Owner == "" {
+		return ErrJobLeaseLost
+	}
 	result, err := db.ExecContext(ctx, `
-		UPDATE background_jobs
-		SET lease_expires_at = NOW() - INTERVAL '1 second',
-			updated_at = NOW()
-		WHERE id = $1 AND status = 'running' AND locked_by = $2`+activeSummaryClaim,
-		jobID, workerID,
+			UPDATE background_jobs
+			SET lease_expires_at = clock_timestamp() - INTERVAL '1 second',
+				updated_at = NOW()
+			WHERE id = $1 AND status = 'running' AND locked_by = $2 AND ($3::text = '' OR lease_token = NULLIF($3::text, '')::uuid)`+activeJobClaim,
+		lease.JobID, lease.Owner, lease.Token,
 	)
 	if err != nil {
 		return fmt.Errorf("expire background job lease: %w", err)
 	}
-	rows, _ := result.RowsAffected()
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("inspect lease expiry: %w", err)
+	}
 	if rows == 0 {
-		return fmt.Errorf("background job lease is no longer owned")
+		return ErrJobLeaseLost
 	}
 	return nil
 }
 
 func (db *DB) CompleteBackgroundJob(ctx context.Context, jobID, workerID string) error {
-	result, err := db.ExecContext(ctx, `
-		UPDATE background_jobs
-		SET status = 'completed',
-			completed_at = NOW(),
-			locked_by = NULL,
-			locked_at = NULL,
-			lease_expires_at = NULL,
-			last_error = ''
-		WHERE id = $1 AND status = 'running' AND locked_by = $2`+activeSummaryClaim,
-		jobID, workerID,
+	return db.CompleteBackgroundJobWithLease(ctx, JobLease{JobID: jobID, Owner: workerID})
+}
+
+func (db *DB) CompleteBackgroundJobWithLease(ctx context.Context, lease JobLease) error {
+	return completeClaim(ctx, db, lease)
+}
+
+// A standalone completion and one inside a publication transaction enforce
+// the same ownership and database-clock expiry conditions.
+func completeClaim(ctx context.Context, exec sqlx.ExecerContext, lease JobLease) error {
+	if lease.JobID == "" || lease.Owner == "" {
+		return ErrJobLeaseLost
+	}
+	result, err := exec.ExecContext(ctx, `
+			UPDATE background_jobs
+			SET status = 'completed',
+				completed_at = NOW(),
+				locked_by = NULL,
+				locked_at = NULL,
+				lease_expires_at = NULL,
+				lease_token = NULL,
+				last_error = ''
+			WHERE id = $1 AND status = 'running' AND locked_by = $2 AND ($3::text = '' OR lease_token = NULLIF($3::text, '')::uuid)`+activeJobClaim,
+		lease.JobID, lease.Owner, lease.Token,
 	)
 	if err != nil {
 		return fmt.Errorf("complete background job: %w", err)
 	}
-	rows, _ := result.RowsAffected()
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("inspect job completion: %w", err)
+	}
 	if rows == 0 {
-		return fmt.Errorf("background job completion lost its lease")
+		return ErrJobLeaseLost
 	}
 	return nil
+}
+
+// SummaryFailureSnapshot captures the committed summary failure metadata and
+// owning transcript scope inside the failure transaction so post-commit
+// webhook delivery never reloads a mutated or deleted row.
+type SummaryFailureSnapshot struct {
+	SummaryID    string
+	TranscriptID string
+	UserID       *string
+	APIKeyID     *string
+	Error        string
+}
+
+// FailedJobResult reports whether a durable failure transaction transitioned
+// the resource row and carries the exact committed snapshot for post-commit
+// notifications without re-querying the database.
+type FailedJobResult struct {
+	Changed        bool
+	Audio          *models.AudioTranscription
+	Transcript     *models.Transcript
+	SummaryFailure *SummaryFailureSnapshot
 }
 
 // FailBackgroundJob changes both durable work and its visible resource in one
@@ -460,34 +607,103 @@ func (db *DB) FailBackgroundJob(ctx context.Context, jobID, workerID, message st
 // FailBackgroundJobWithResult reports a committed resource transition. Only
 // that caller can emit the failure webhook, including on the last retry.
 func (db *DB) FailBackgroundJobWithResult(ctx context.Context, jobID, workerID, message string) (bool, error) {
+	result, err := db.failBackgroundJob(ctx, JobLease{JobID: jobID, Owner: workerID}, message, true)
+	return result.Changed, err
+}
+
+// FailBackgroundJobWithLease authenticates the per-claim lease token and
+// rejects any worker that lost ownership, including when the job already
+// failed under another control path or was superseded by a replacement.
+func (db *DB) FailBackgroundJobWithLease(ctx context.Context, lease JobLease, message string) (bool, error) {
+	result, err := db.failBackgroundJob(ctx, lease, message, false)
+	return result.Changed, err
+}
+
+// FailBackgroundJobWithLeaseSnapshot atomically fails the leased job and its
+// resource row and returns the committed snapshot for post-commit failure
+// notifications. It never returns a snapshot if the lease was lost, no
+// resource transitioned, or the transaction rolled back.
+func (db *DB) FailBackgroundJobWithLeaseSnapshot(ctx context.Context, lease JobLease, message string) (FailedJobResult, error) {
+	return db.failBackgroundJob(ctx, lease, message, false)
+}
+
+func (db *DB) failBackgroundJob(ctx context.Context, lease JobLease, message string, allowAlreadyFailed bool) (FailedJobResult, error) {
+	if lease.JobID == "" || lease.Owner == "" {
+		return FailedJobResult{}, ErrJobLeaseLost
+	}
 	tx, err := db.BeginTxx(ctx, nil)
 	if err != nil {
-		return false, err
+		return FailedJobResult{}, err
 	}
 	defer tx.Rollback()
 	var job models.BackgroundJob
-	err = tx.GetContext(ctx, &job, `UPDATE background_jobs SET status='failed', completed_at=NOW(), locked_by=NULL, locked_at=NULL, lease_expires_at=NULL, last_error=$3 WHERE id=$1 AND status='running' AND locked_by=$2`+activeSummaryClaim+` RETURNING `+backgroundJobColumns, jobID, workerID, message)
+	// Keep the running claim intact while the resource or account may be
+	// locked. Closing it last rechecks expiry after all blocking writes.
+	err = tx.GetContext(ctx, &job, `SELECT `+backgroundJobColumns+` FROM background_jobs
+		WHERE id=$1 AND status='running' AND locked_by=$2
+		  AND ($3::text = '' OR lease_token = NULLIF($3::text, '')::uuid)`+activeJobClaim+`
+		FOR UPDATE`, lease.JobID, lease.Owner, lease.Token)
 	if errors.Is(err, sql.ErrNoRows) {
-		var status string
-		if e := tx.GetContext(ctx, &status, `SELECT status FROM background_jobs WHERE id=$1`, jobID); e == nil && status == "failed" {
-			return false, nil
+		if allowAlreadyFailed {
+			var status string
+			if e := tx.GetContext(ctx, &status, `SELECT status FROM background_jobs WHERE id=$1`, lease.JobID); e == nil && status == "failed" {
+				return FailedJobResult{}, nil
+			}
 		}
-		return false, fmt.Errorf("background job failure lost its lease")
+		return FailedJobResult{}, ErrJobLeaseLost
 	}
 	if err != nil {
-		return false, err
+		return FailedJobResult{}, err
+	}
+	if job.LeaseToken == nil {
+		return FailedJobResult{}, ErrJobLeaseLost
+	}
+	lease.Token = *job.LeaseToken
+	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.job_lease_token', $1, true)`, lease.Token); err != nil {
+		return FailedJobResult{}, err
 	}
 	if err := releaseSummarySlot(ctx, tx, job); err != nil {
-		return false, err
+		return FailedJobResult{}, err
 	}
-	changed, err := failJobResource(ctx, tx, job.JobType, job.ResourceID, message)
+	result, err := failJobResource(ctx, tx, job.JobType, job.ResourceID, message)
 	if err != nil {
-		return false, err
+		return FailedJobResult{}, failureWriteError(err)
+	}
+	if err := closeFailedClaim(ctx, tx, lease, message); err != nil {
+		return FailedJobResult{}, err
 	}
 	if err := tx.Commit(); err != nil {
-		return false, err
+		return FailedJobResult{}, err
 	}
-	return changed, nil
+	return result, nil
+}
+
+// Fencing triggers also check the database clock after a row-lock wait.
+func failureWriteError(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "40001" && pgErr.ConstraintName == "processing_lease_fence" {
+		return fmt.Errorf("%w: %w", ErrJobLeaseLost, err)
+	}
+	return err
+}
+
+func closeFailedClaim(ctx context.Context, tx *sqlx.Tx, lease JobLease, message string) error {
+	result, err := tx.ExecContext(ctx, `
+		UPDATE background_jobs SET status='failed', completed_at=NOW(), locked_by=NULL,
+			locked_at=NULL, lease_expires_at=NULL, lease_token=NULL, last_error=$3
+		WHERE id=$1 AND status='running' AND locked_by=$2
+		  AND lease_token=$4::uuid`+activeJobClaim, lease.JobID, lease.Owner, message, lease.Token)
+	if err != nil {
+		return failureWriteError(err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrJobLeaseLost
+	}
+	return nil
 }
 
 // RequeueBackgroundJob releases a retryable job while preserving its attempt
@@ -498,21 +714,35 @@ func (db *DB) RequeueBackgroundJob(
 	delay time.Duration,
 	resetAttempts bool,
 ) error {
+	return db.RequeueBackgroundJobWithLease(ctx, JobLease{JobID: jobID, Owner: workerID}, message, delay, resetAttempts)
+}
+
+func (db *DB) RequeueBackgroundJobWithLease(
+	ctx context.Context,
+	lease JobLease,
+	message string,
+	delay time.Duration,
+	resetAttempts bool,
+) error {
+	if lease.JobID == "" || lease.Owner == "" {
+		return ErrJobLeaseLost
+	}
 	if delay < 0 {
 		delay = 0
 	}
 	result, err := db.ExecContext(ctx, `
-		UPDATE background_jobs
-		SET status = 'queued',
-			run_at = NOW() + ($3 * INTERVAL '1 millisecond'),
-			attempts = CASE WHEN $5 THEN 0 ELSE attempts END,
-			locked_by = NULL,
-			locked_at = NULL,
-			lease_expires_at = NULL,
-			completed_at = NULL,
-			last_error = $4
-		WHERE id = $1 AND status = 'running' AND locked_by = $2`+activeSummaryClaim,
-		jobID, workerID, delay.Milliseconds(), message, resetAttempts)
+			UPDATE background_jobs
+			SET status = 'queued',
+				run_at = NOW() + ($3 * INTERVAL '1 millisecond'),
+				attempts = CASE WHEN $5 THEN 0 ELSE attempts END,
+				locked_by = NULL,
+				locked_at = NULL,
+				lease_expires_at = NULL,
+				lease_token = NULL,
+				completed_at = NULL,
+				last_error = $4
+			WHERE id = $1 AND status = 'running' AND locked_by = $2 AND ($6::text = '' OR lease_token = NULLIF($6::text, '')::uuid)`+activeJobClaim,
+		lease.JobID, lease.Owner, delay.Milliseconds(), message, resetAttempts, lease.Token)
 	if err != nil {
 		return fmt.Errorf("requeue background job: %w", err)
 	}
@@ -521,7 +751,7 @@ func (db *DB) RequeueBackgroundJob(
 		return fmt.Errorf("inspect background job retry: %w", err)
 	}
 	if rows == 0 {
-		return fmt.Errorf("background job retry lost its lease")
+		return ErrJobLeaseLost
 	}
 	return nil
 }
@@ -539,7 +769,7 @@ func (db *DB) CountQueuedBackgroundJobs(ctx context.Context) (int, error) {
 	return count, nil
 }
 
-func failJobResource(ctx context.Context, tx *sqlx.Tx, kind, id, message string) (bool, error) {
+func failJobResource(ctx context.Context, tx *sqlx.Tx, kind, id, message string) (FailedJobResult, error) {
 	var query string
 	switch kind {
 	case "admin_backfill":
@@ -547,22 +777,82 @@ func failJobResource(ctx context.Context, tx *sqlx.Tx, kind, id, message string)
 	case "audio_waveform":
 		query = `UPDATE audio_transcriptions SET waveform_status='failed', waveform=NULL WHERE id=$1 AND $2::text IS NOT NULL`
 	case "audio_transcription":
-		query = `UPDATE audio_transcriptions SET status='failed', processing_stage='failed', processing_progress=100, error_message=$2 WHERE id=$1 AND status IN ('pending','processing','failed')`
+		stage := "failed"
+		if message == InvalidAudioSourcePublicMessage {
+			stage = "invalid_source"
+		}
+		var at models.AudioTranscription
+		err := tx.GetContext(ctx, &at, `
+			UPDATE audio_transcriptions
+			SET status='failed', processing_stage=$3, processing_progress=100, error_message=$2
+			WHERE id=$1 AND status IN ('pending','processing')
+			RETURNING `+audioTranscriptionSelectColumns, id, message, stage)
+		if errors.Is(err, sql.ErrNoRows) {
+			return FailedJobResult{}, nil
+		}
+		if err != nil {
+			return FailedJobResult{}, err
+		}
+		return FailedJobResult{Changed: true, Audio: &at}, nil
 	case "transcript_extraction":
-		query = `UPDATE transcripts SET status='failed', error_message=$2 WHERE id=$1 AND status IN ('pending','processing')`
+		var t models.Transcript
+		err := tx.GetContext(ctx, &t, `
+			UPDATE transcripts
+			SET status='failed', error_message=$2
+			WHERE id=$1 AND status IN ('pending','processing')
+			RETURNING *`, id, message)
+		if errors.Is(err, sql.ErrNoRows) {
+			return FailedJobResult{}, nil
+		}
+		if err != nil {
+			return FailedJobResult{}, err
+		}
+		return FailedJobResult{Changed: true, Transcript: &t}, nil
 	case "summary_generation":
-		query = `UPDATE summaries SET status='failed', error_message=$2 WHERE id=$1 AND status IN ('pending','processing')`
+		var transcriptID string
+		err := tx.GetContext(ctx, &transcriptID, `
+			UPDATE summaries
+			SET status='failed', error_message=$2
+			WHERE id=$1 AND status IN ('pending','processing')
+			RETURNING transcript_id`, id, message)
+		if errors.Is(err, sql.ErrNoRows) {
+			return FailedJobResult{}, nil
+		}
+		if err != nil {
+			return FailedJobResult{}, err
+		}
+		var scope struct {
+			UserID   *string `db:"user_id"`
+			APIKeyID *string `db:"api_key_id"`
+		}
+		err = tx.GetContext(ctx, &scope, `SELECT user_id, api_key_id FROM transcripts WHERE id=$1`, transcriptID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return FailedJobResult{Changed: true}, nil
+		}
+		if err != nil {
+			return FailedJobResult{}, err
+		}
+		return FailedJobResult{
+			Changed: true,
+			SummaryFailure: &SummaryFailureSnapshot{
+				SummaryID:    id,
+				TranscriptID: transcriptID,
+				UserID:       scope.UserID,
+				APIKeyID:     scope.APIKeyID,
+				Error:        message,
+			},
+		}, nil
 	case "audio_summary":
 		query = `UPDATE audio_transcriptions SET summary_status='failed', summary_error_message=$2 WHERE id=$1 AND summary_status IN ('pending','processing')`
 	case "audio_transcript_formatting":
 		query = `UPDATE audio_transcriptions SET formatting_status=CASE WHEN formatted_transcript_text <> '' THEN 'completed' ELSE 'failed' END, formatting_error_message=$2 WHERE id=$1 AND formatting_status IN ('pending','processing')`
 	default:
-		return false, nil
+		return FailedJobResult{}, nil
 	}
 	result, err := tx.ExecContext(ctx, query, id, message)
 	if err != nil {
-		return false, err
+		return FailedJobResult{}, err
 	}
 	n, err := result.RowsAffected()
-	return n > 0, err
+	return FailedJobResult{Changed: n > 0}, err
 }

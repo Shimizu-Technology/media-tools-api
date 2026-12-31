@@ -77,7 +77,18 @@ func TestBackfillDryRunDispatchAndLegacyCitedSummary(t *testing.T) {
 	}
 	defer db.Exec(`DELETE FROM backfill_runs WHERE id=$1`, run)
 	defer db.Exec(`DELETE FROM background_jobs WHERE resource_id=$1`, run)
-	if err := pool.processBackfill(Job{ID: run}); err != nil {
+	// Exercise the real dispatcher claim, including a fresh attempt for
+	// replay of the same run after completion.
+	dispatch := func(id string) error {
+		job := Job{ID: id, leaseOwner: pool.instanceID}
+		if err := db.QueryRowContext(ctx, `UPDATE background_jobs SET status='running',attempts=attempts+1,
+			locked_by=$2,lease_expires_at=NOW()+interval '1 minute'
+			WHERE resource_id=$1 AND job_type='admin_backfill' RETURNING id,lease_token`, id, pool.instanceID).Scan(&job.QueueID, &job.leaseToken); err != nil {
+			return err
+		}
+		return pool.processBackfill(job)
+	}
+	if err := dispatch(run); err != nil {
 		t.Fatal(err)
 	}
 	rows, _, err := db.ListLibraryItems(ctx, models.LibraryListParams{UserID: &user})
@@ -91,7 +102,7 @@ func TestBackfillDryRunDispatchAndLegacyCitedSummary(t *testing.T) {
 	}
 	// A restarted dispatcher cannot duplicate children, and an overlapping run
 	// cannot adopt jobs that the first run created.
-	if err := pool.processBackfill(Job{ID: run}); err != nil {
+	if err := dispatch(run); err != nil {
 		t.Fatal(err)
 	}
 	otherRun, err := db.CreateBackfillRun(ctx, "enrichment", user)
@@ -100,7 +111,7 @@ func TestBackfillDryRunDispatchAndLegacyCitedSummary(t *testing.T) {
 	}
 	defer db.Exec(`DELETE FROM backfill_runs WHERE id=$1`, otherRun)
 	defer db.Exec(`DELETE FROM background_jobs WHERE resource_id=$1`, otherRun)
-	if err := pool.processBackfill(Job{ID: otherRun}); err != nil {
+	if err := dispatch(otherRun); err != nil {
 		t.Fatal(err)
 	}
 	otherProgress, err := db.GetBackfillProgress(ctx, otherRun)
@@ -227,7 +238,11 @@ func TestStoredAudioWaveformDurableJob(t *testing.T) {
 			return nil, err
 		}
 		active.Status = "completed"
-		if saved, err := db.CompleteAudioTranscriptionWithSegments(context.Background(), active, nil); err != nil || !saved {
+		lease, err := claimFixtureAudio(context.Background(), db, id)
+		if err != nil {
+			return nil, err
+		}
+		if saved, err := db.CompleteAudioTranscriptionWithSegmentsWithLease(context.Background(), lease, active, nil); err != nil || !saved {
 			return nil, fmt.Errorf("retranscription completion saved=%v: %w", saved, err)
 		}
 		file, err := os.Open(path)

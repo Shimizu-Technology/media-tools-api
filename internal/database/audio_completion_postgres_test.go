@@ -46,7 +46,6 @@ func insertTestAudio(t *testing.T, db *DB, status string) string {
 	t.Cleanup(func() {
 		cleanupQueries := []string{
 			`DELETE FROM background_jobs WHERE resource_id = $1`,
-			`DELETE FROM media_segments WHERE item_type = 'audio' AND item_id = $1`,
 			`DELETE FROM audio_transcriptions WHERE id = $1`,
 		}
 		for _, query := range cleanupQueries {
@@ -170,8 +169,28 @@ func TestFailAudioTranscriptionAfterProcessingErrorInPostgres(t *testing.T) {
 		t.Fatal("stale worker should not mark the audio transcription failed")
 	}
 
+	// An expired lease must also be rejected even for the previously owning worker.
 	updated, err = db.FailAudioTranscriptionAfterProcessingError(
 		ctx, id, backgroundJobID, workerID, message,
+	)
+	if err != nil {
+		t.Fatalf("reject expired worker failure update: %v", err)
+	}
+	if updated {
+		t.Fatal("expired worker should not mark the audio transcription failed")
+	}
+
+	// Reclaim with a live lease and verify the active owner can fail both atomically.
+	const liveWorkerID = "integration-worker/reclaimed"
+	if _, err := db.ExecContext(ctx, `
+		UPDATE background_jobs
+		SET locked_by = $2, attempts = attempts + 1, lease_expires_at = NOW() + INTERVAL '5 minutes'
+		WHERE id = $1`, backgroundJobID, liveWorkerID); err != nil {
+		t.Fatalf("reclaim background job with live lease: %v", err)
+	}
+
+	updated, err = db.FailAudioTranscriptionAfterProcessingError(
+		ctx, id, backgroundJobID, liveWorkerID, message,
 	)
 	if err != nil {
 		t.Fatalf("mark terminal failure: %v", err)
@@ -200,12 +219,12 @@ func TestFailAudioTranscriptionAfterProcessingErrorInPostgres(t *testing.T) {
 	if jobStatus != "failed" || jobError != message {
 		t.Fatalf("unexpected background job failure: status=%q message=%q", jobStatus, jobError)
 	}
-	if err := db.FailBackgroundJob(ctx, backgroundJobID, workerID, message); err != nil {
+	if err := db.FailBackgroundJob(ctx, backgroundJobID, liveWorkerID, message); err != nil {
 		t.Fatalf("repeat durable failure acknowledgement: %v", err)
 	}
 
 	updated, err = db.FailAudioTranscriptionAfterProcessingError(
-		ctx, id, backgroundJobID, workerID, message,
+		ctx, id, backgroundJobID, liveWorkerID, message,
 	)
 	if err != nil {
 		t.Fatalf("repeat terminal failure update: %v", err)

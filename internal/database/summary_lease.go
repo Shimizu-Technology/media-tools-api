@@ -2,7 +2,6 @@ package database
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 )
@@ -10,7 +9,7 @@ import (
 // SummaryLease identifies a single claim, including when another goroutine
 // from the same pool reclaims a job after its heartbeat stopped.
 type SummaryLease struct {
-	JobID, Owner string
+	JobID, Owner, Token string
 }
 
 // Lock the queue row before the resource, in the same order as terminal
@@ -22,13 +21,10 @@ func (db *DB) writeSummary(ctx context.Context, lease SummaryLease, kind, id str
 		return err
 	}
 	defer tx.Rollback()
-	var active bool
-	err = tx.GetContext(ctx, &active, `SELECT COALESCE(lease_expires_at > clock_timestamp(), false) FROM background_jobs
-        WHERE id=$1 AND locked_by=$2 AND status='running' AND job_type=$3 AND resource_id=$4 FOR UPDATE`, lease.JobID, lease.Owner, kind, id)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && !active {
-		return ErrSummaryLeaseLost
-	}
-	if err != nil {
+	if _, err := lockJobLeaseTx(ctx, tx, JobLease{JobID: lease.JobID, Owner: lease.Owner, Token: lease.Token}, kind, id); err != nil {
+		if errors.Is(err, ErrJobLeaseLost) {
+			return ErrSummaryLeaseLost
+		}
 		return err
 	}
 	result, err := tx.ExecContext(ctx, query, args...)
@@ -45,11 +41,11 @@ func (db *DB) writeSummary(ctx context.Context, lease SummaryLease, kind, id str
 		}
 	}
 	// A blocked resource update may itself have outlasted the lease.
-	if err := tx.GetContext(ctx, &active, `SELECT COALESCE(lease_expires_at > clock_timestamp(), false) FROM background_jobs        WHERE id=$1`, lease.JobID); err != nil {
+	if err := verifyJobLeaseActiveTx(ctx, tx, JobLease{JobID: lease.JobID, Owner: lease.Owner, Token: lease.Token}); err != nil {
+		if errors.Is(err, ErrJobLeaseLost) {
+			return ErrSummaryLeaseLost
+		}
 		return err
-	}
-	if !active {
-		return ErrSummaryLeaseLost
 	}
 	return tx.Commit()
 }

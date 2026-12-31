@@ -71,7 +71,7 @@ func (db *DB) ReserveAIRequest(ctx context.Context, userID string) (time.Time, e
 // Check once the billing writes hold their locks. The caller defers rollback.
 func commitUsage(ctx context.Context, tx *sqlx.Tx) error {
 	// Waiting on account or monthly quota locks may outlast the claim.
-	if err := lockUsageClaim(ctx, tx, false); err != nil {
+	if err := lockUsageClaim(ctx, tx); err != nil {
 		return err
 	}
 	if err := modelpolicy.CheckDispatch(ctx); err != nil {
@@ -146,7 +146,7 @@ func (db *DB) applyDuration(ctx context.Context, userID, apiKeyID *string, resou
 		return err
 	}
 	defer tx.Rollback()
-	if err := lockUsageClaim(ctx, tx, false); err != nil {
+	if err := lockUsageClaim(ctx, tx); err != nil {
 		return err
 	}
 	var exempt bool
@@ -175,15 +175,31 @@ func (db *DB) applyDuration(ctx context.Context, userID, apiKeyID *string, resou
 	if preview {
 		return tx.Rollback()
 	}
-	if !paid {
-		modelpolicy.OnRefusal(ctx, func(cleanup context.Context) error {
-			return db.refundClaimUsage(cleanup, `WITH released AS (
-                DELETE FROM account_transcription_usage WHERE user_id=$1 AND resource_id=$2 AND month=$3 AND seconds=$4 AND NOT provisional
-                RETURNING user_id,month,seconds)
-                UPDATE account_monthly_usage m SET transcription_seconds=m.transcription_seconds-r.seconds
-                FROM released r WHERE m.user_id=r.user_id AND m.month=r.month`, account, resourceID, month, amount)
-		})
+	// A new charge already has one reference. Reusing a charge for another
+	// attempt must protect it from a late refusal by the original worker.
+	if paid {
+		if _, err := tx.ExecContext(ctx, `UPDATE account_transcription_usage
+			SET unrefused_attempts=unrefused_attempts+1
+			WHERE user_id=$1 AND resource_id=$2 AND month=$3`, account, resourceID, month); err != nil {
+			return err
+		}
 	}
+	modelpolicy.OnRefusal(ctx, func(cleanup context.Context) error {
+		return db.withAccountUsageTx(cleanup, account, func(tx *sqlx.Tx) error {
+			// Both mutations use the same snapshot and disjoint predicates.
+			_, err := tx.ExecContext(cleanup, `WITH kept AS (
+				UPDATE account_transcription_usage SET unrefused_attempts=unrefused_attempts-1
+				WHERE user_id=$1 AND resource_id=$2 AND month=$3 AND NOT provisional AND unrefused_attempts>1
+			), released AS (
+				DELETE FROM account_transcription_usage
+				WHERE user_id=$1 AND resource_id=$2 AND month=$3 AND NOT provisional AND unrefused_attempts=1
+				RETURNING user_id,month,seconds
+			)
+			UPDATE account_monthly_usage m SET transcription_seconds=m.transcription_seconds-r.seconds
+			FROM released r WHERE m.user_id=r.user_id AND m.month=r.month`, account, resourceID, month)
+			return err
+		})
+	})
 	return commitUsage(ctx, tx)
 }
 
@@ -249,7 +265,7 @@ func (db *DB) ReserveAutomaticAIRequest(ctx context.Context, userID, apiKeyID *s
 		return err
 	}
 	defer tx.Rollback()
-	if err := lockUsageClaim(ctx, tx, false); err != nil {
+	if err := lockUsageClaim(ctx, tx); err != nil {
 		return err
 	}
 	var exempt bool
@@ -262,29 +278,42 @@ func (db *DB) ReserveAutomaticAIRequest(ctx context.Context, userID, apiKeyID *s
 		return nil
 	}
 	var month time.Time
+	var attempts int64
 	err = tx.QueryRowContext(ctx, `INSERT INTO account_ai_request_reservations(user_id,reservation_key,month)
- VALUES($1,$2,date_trunc('month',NOW() AT TIME ZONE 'UTC')::date)
- ON CONFLICT DO NOTHING RETURNING month`, account, key).Scan(&month)
-	if errors.Is(err, sql.ErrNoRows) {
-		// Reusing a prior charge also authorizes a provider attempt.
-		return lockUsageClaim(ctx, tx, false)
-	}
+		VALUES($1,$2,date_trunc('month',NOW() AT TIME ZONE 'UTC')::date)
+		ON CONFLICT(user_id,reservation_key,month) DO UPDATE
+		SET unrefused_attempts=account_ai_request_reservations.unrefused_attempts+1
+		RETURNING month,unrefused_attempts`, account, key).Scan(&month, &attempts)
 	if err != nil {
 		return err
 	}
-	var count int64
-	err = tx.QueryRowContext(ctx, `INSERT INTO account_monthly_usage(user_id,month,ai_requests) VALUES($1,date_trunc('month',NOW() AT TIME ZONE 'UTC')::date,1) ON CONFLICT(user_id,month) DO UPDATE SET ai_requests=account_monthly_usage.ai_requests+1 WHERE account_monthly_usage.ai_requests<$2 RETURNING ai_requests`, account, limit).Scan(&count)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrMonthlyUsageCap
-	}
-	if err != nil {
-		return err
+	if attempts == 1 {
+		var count int64
+		err = tx.QueryRowContext(ctx, `INSERT INTO account_monthly_usage(user_id,month,ai_requests)
+			VALUES($1,$2,1) ON CONFLICT(user_id,month) DO UPDATE
+			SET ai_requests=account_monthly_usage.ai_requests+1
+			WHERE account_monthly_usage.ai_requests<$3 RETURNING ai_requests`, account, month, limit).Scan(&count)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrMonthlyUsageCap
+		}
+		if err != nil {
+			return err
+		}
 	}
 	modelpolicy.OnRefusal(ctx, func(cleanup context.Context) error {
-		return db.refundClaimUsage(cleanup, `WITH released AS (
-            DELETE FROM account_ai_request_reservations WHERE user_id=$1 AND reservation_key=$2 AND month=$3 RETURNING user_id,month)
-            UPDATE account_monthly_usage m SET ai_requests=ai_requests-1
-            FROM released r WHERE m.user_id=r.user_id AND m.month=r.month`, account, key, month)
+		return db.withAccountUsageTx(cleanup, account, func(tx *sqlx.Tx) error {
+			_, err := tx.ExecContext(cleanup, `WITH kept AS (
+				UPDATE account_ai_request_reservations SET unrefused_attempts=unrefused_attempts-1
+				WHERE user_id=$1 AND reservation_key=$2 AND month=$3 AND unrefused_attempts>1
+			), released AS (
+				DELETE FROM account_ai_request_reservations
+				WHERE user_id=$1 AND reservation_key=$2 AND month=$3 AND unrefused_attempts=1
+				RETURNING user_id,month
+			)
+			UPDATE account_monthly_usage m SET ai_requests=m.ai_requests-1
+			FROM released r WHERE m.user_id=r.user_id AND m.month=r.month`, account, key, month)
+			return err
+		})
 	})
 	return commitUsage(ctx, tx)
 }

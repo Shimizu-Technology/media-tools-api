@@ -10,12 +10,16 @@ func TestPipelineFailureAndExpiredLeaseAreBounded(t *testing.T) {
 	db := openPostgresIntegrationDB(t)
 	ctx := context.Background()
 	for _, expired := range []bool{false, true} {
-		id := insertTestAudio(t, db, "pending")
-		if _, err := db.ExecContext(ctx, `UPDATE audio_transcriptions SET transcript_text='Previous speech', summary_text='Previous summary' WHERE id=$1`, id); err != nil {
+		id := insertTestAudio(t, db, "completed")
+		if _, err := db.ExecContext(ctx, `UPDATE audio_transcriptions SET status='pending', transcript_text='Previous speech', summary_text='Previous summary' WHERE id=$1`, id); err != nil {
 			t.Fatal(err)
 		}
+		leaseExpr := "NOW() + INTERVAL '1 minute'"
+		if expired {
+			leaseExpr = "NOW() - INTERVAL '1 second'"
+		}
 		var jobID string
-		if err := db.QueryRowContext(ctx, `UPDATE background_jobs SET status='running',locked_by='pipeline-test',attempts=max_attempts,lease_expires_at=NOW()-INTERVAL '1 second' WHERE resource_id=$1 RETURNING id`, id).Scan(&jobID); err != nil {
+		if err := db.QueryRowContext(ctx, `UPDATE background_jobs SET status='running',locked_by='pipeline-test',attempts=max_attempts,lease_expires_at=`+leaseExpr+` WHERE resource_id=$1 RETURNING id`, id).Scan(&jobID); err != nil {
 			t.Fatal(err)
 		}
 		if expired {
@@ -118,7 +122,7 @@ func TestFailedRetranscriptionKeepsPriorResultAndChat(t *testing.T) {
 		t.Fatalf("prepared=%t err=%v", prepared, err)
 	}
 	var jobID string
-	if err := db.QueryRowContext(ctx, `UPDATE background_jobs SET status='running',locked_by='test-retranscribe' WHERE resource_id=$1 AND job_type='audio_transcription' RETURNING id`, id).Scan(&jobID); err != nil {
+	if err := db.QueryRowContext(ctx, `UPDATE background_jobs SET status='running',locked_by='test-retranscribe',lease_expires_at=NOW()+INTERVAL '1 minute' WHERE resource_id=$1 AND job_type='audio_transcription' RETURNING id`, id).Scan(&jobID); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.FailBackgroundJob(ctx, jobID, "test-retranscribe", "simulated outage exhausted"); err != nil {

@@ -41,15 +41,16 @@ type Transcript struct {
 
 // Batch represents a group of transcript extraction requests.
 type Batch struct {
-	ID             string           `json:"id" db:"id"`
-	Status         TranscriptStatus `json:"status" db:"status"`
-	TotalCount     int              `json:"total_count" db:"total_count"`
-	CompletedCount int              `json:"completed_count" db:"completed_count"`
-	FailedCount    int              `json:"failed_count" db:"failed_count"`
-	UserID         *string          `json:"user_id,omitempty" db:"user_id"`
-	APIKeyID       *string          `json:"api_key_id,omitempty" db:"api_key_id"`
-	CreatedAt      time.Time        `json:"created_at" db:"created_at"`
-	UpdatedAt      time.Time        `json:"updated_at" db:"updated_at"`
+	CompletionClaimed bool             `json:"-" db:"completion_claimed"`
+	ID                string           `json:"id" db:"id"`
+	Status            TranscriptStatus `json:"status" db:"status"`
+	TotalCount        int              `json:"total_count" db:"total_count"`
+	CompletedCount    int              `json:"completed_count" db:"completed_count"`
+	FailedCount       int              `json:"failed_count" db:"failed_count"`
+	UserID            *string          `json:"user_id,omitempty" db:"user_id"`
+	APIKeyID          *string          `json:"api_key_id,omitempty" db:"api_key_id"`
+	CreatedAt         time.Time        `json:"created_at" db:"created_at"`
+	UpdatedAt         time.Time        `json:"updated_at" db:"updated_at"`
 }
 
 // Summary represents an AI-generated summary of a transcript.
@@ -350,6 +351,7 @@ type BackgroundJob struct {
 	LockedBy       *string         `json:"locked_by,omitempty" db:"locked_by"`
 	LockedAt       *time.Time      `json:"locked_at,omitempty" db:"locked_at"`
 	LeaseExpiresAt *time.Time      `json:"lease_expires_at,omitempty" db:"lease_expires_at"`
+	LeaseToken     *string         `json:"-" db:"lease_token"`
 	StartedAt      *time.Time      `json:"started_at,omitempty" db:"started_at"`
 	CompletedAt    *time.Time      `json:"completed_at,omitempty" db:"completed_at"`
 	LastError      string          `json:"last_error" db:"last_error"`

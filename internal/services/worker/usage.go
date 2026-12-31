@@ -9,7 +9,21 @@ import (
 )
 
 func (j Job) usageContext(ctx context.Context) context.Context {
-	return database.WithUsageClaim(ctx, j.QueueID, j.leaseOwner)
+	return database.WithUsageClaimLease(ctx, j.lease())
+}
+
+// dispatchContext binds a job's lease both to its one-time usage claim and to a
+// per-dispatch live-lease check so retries, fallbacks, and parallel/later
+// chunks cannot make fresh provider calls after Stop, Delete, expiry, or reclaim.
+func (p *Pool) dispatchContext(ctx context.Context, job Job) context.Context {
+	ctx = job.usageContext(ctx)
+	if p.db == nil {
+		return ctx
+	}
+	lease := job.lease()
+	return modelpolicy.WithDispatchGuard(ctx, func(ctx context.Context) error {
+		return p.db.VerifyJobLeaseActive(ctx, lease)
+	})
 }
 
 func (p *Pool) withJobUsage(ctx context.Context, job Job, userID, apiKeyID *string, operation string) context.Context {
@@ -17,7 +31,7 @@ func (p *Pool) withJobUsage(ctx context.Context, job Job, userID, apiKeyID *stri
 	if key == "" {
 		key = job.ID
 	}
-	return modelpolicy.WithReservation(job.usageContext(ctx), func(ctx context.Context) error {
+	return modelpolicy.WithReservation(p.dispatchContext(ctx, job), func(ctx context.Context) error {
 		err := p.db.ReserveAutomaticAIRequest(ctx, userID, apiKeyID, key+":"+operation, p.usageDefaults)
 		if database.IsUsageCap(err) {
 			return fmt.Errorf("Monthly summary and chat limit reached. Try again next month: %w", database.ErrMonthlyUsageCap)
@@ -28,13 +42,11 @@ func (p *Pool) withJobUsage(ctx context.Context, job Job, userID, apiKeyID *stri
 
 const aiCapSkipMessage = "Skipped: monthly AI limit reached; try again next month. The original transcript is available."
 
-func (p *Pool) skipCappedFormatting(itemID string, err error) error {
+func (p *Pool) skipCappedFormatting(ctx context.Context, job Job, itemID string, err error) error {
 	if !database.IsUsageCap(err) {
 		return err
 	}
-	query := `UPDATE audio_transcriptions SET formatting_status='skipped',formatting_error_message=$2 WHERE id=$1`
-	_, saveErr := p.db.ExecContext(p.ctx, query, itemID, aiCapSkipMessage)
-	return saveErr
+	return p.db.SkipAudioTranscriptFormattingWithLease(ctx, job.lease(), itemID, aiCapSkipMessage)
 }
 
 // ConfigureUsage must be called before Start, just like other pool configuration.
@@ -42,7 +54,7 @@ func (p *Pool) ConfigureUsage(defaults database.UsageDefaults) { p.usageDefaults
 
 // Confirm the admission reservation once across parallel evidence batches.
 func (p *Pool) withSummarySlot(ctx context.Context, job Job) context.Context {
-	return modelpolicy.WithReservation(ctx, func(ctx context.Context) error {
-		return p.db.ConsumeSummarySlot(ctx, job.QueueID, job.leaseOwner)
+	return modelpolicy.WithReservation(p.dispatchContext(ctx, job), func(ctx context.Context) error {
+		return p.db.ConsumeSummarySlotWithLease(ctx, job.lease())
 	})
 }

@@ -12,7 +12,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type checkpointTransport func(*http.Request) (*http.Response, error)
@@ -30,10 +32,15 @@ func TestCompletedChunkResumesWithoutProviderCall(t *testing.T) {
 	defer db.Close()
 	id := uuid.NewString()
 	ctx := context.Background()
-	if _, err := db.ExecContext(ctx, `INSERT INTO audio_transcriptions(id,filename,original_name,status) VALUES($1,'chunk.mp3','chunk.mp3','processing')`, id); err != nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO audio_transcriptions(id,filename,original_name,status) VALUES($1,'chunk.mp3','chunk.mp3','pending')`, id); err != nil {
 		t.Fatal(err)
 	}
 	defer db.ExecContext(ctx, `DELETE FROM audio_transcriptions WHERE id=$1`, id)
+	defer func() {
+		if _, err := db.ExecContext(ctx, `DELETE FROM background_jobs WHERE resource_id=$1`, id); err != nil {
+			t.Error(err)
+		}
+	}()
 	calls := 0
 	original := http.DefaultTransport
 	http.DefaultTransport = checkpointTransport(func(r *http.Request) (*http.Response, error) {
@@ -49,11 +56,18 @@ func TestCompletedChunkResumesWithoutProviderCall(t *testing.T) {
 	for attempt := 0; attempt < 2; attempt++ {
 		p := NewPool(1, 1, db, nil, nil)
 		p.SetAudioTranscriber(audio.NewTranscriberWithOptions("fake-key", audio.TranscriberOptions{Model: "fixture-speech"}))
-		results, stats, err := p.transcribeChunksWithTimings(ctx, id, "private.mp3", []string{path}, 60, 60)
+		lease, err := claimFixtureAudio(ctx, db, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		results, stats, err := p.transcribeChunksWithLeaseAndTimings(ctx, lease, id, "private.mp3", []string{path}, 60, 60)
 		if !stats.checkpointObserved || stats.checkpointHits != attempt || stats.checkpointWrites != 1-attempt || stats.providerCalls != 1-attempt {
 			t.Fatalf("attempt %d: unexpected checkpoint stats %+v, error %v", attempt, stats, err)
 		}
 		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.ExpireBackgroundJobLeaseWithLease(ctx, lease); err != nil {
 			t.Fatal(err)
 		}
 		if len(results) != 1 || results[0].Text == "" {
@@ -95,5 +109,98 @@ func TestPanickingJobAtomicallyFailsItsItem(t *testing.T) {
 	}
 	if itemStatus != "failed" || jobStatus != "failed" {
 		t.Fatalf("item=%s job=%s", itemStatus, jobStatus)
+	}
+}
+
+// Exercise a new database-issued token for each attempt on the fixture.
+func claimFixtureAudio(ctx context.Context, db *database.DB, id string) (database.JobLease, error) {
+	var lease database.JobLease
+	err := db.QueryRowContext(ctx, `UPDATE background_jobs SET status='running',
+ attempts=attempts+1, locked_by='fixture',lease_expires_at=clock_timestamp()+interval '1 minute'
+ WHERE resource_id=$1 AND job_type='audio_transcription' AND (status='queued' OR lease_expires_at<=clock_timestamp())
+ RETURNING id,locked_by,lease_token`, id).Scan(&lease.JobID, &lease.Owner, &lease.Token)
+	return lease, err
+}
+
+// Provider-only tests use a pool without database persistence.
+func (p *Pool) transcribeChunks(
+	ctx context.Context,
+	audioID, originalName string,
+	paths []string,
+	chunkSeconds int,
+	sourceDuration float64,
+) ([]chunkTranscription, error) {
+	results, _, err := p.transcribeChunksWithLeaseAndTimings(ctx, database.JobLease{}, audioID, originalName, paths, chunkSeconds, sourceDuration)
+	return results, err
+}
+
+func (p *Pool) transcribeChunksWithTimings(
+	ctx context.Context,
+	audioID, originalName string,
+	paths []string,
+	chunkSeconds int,
+	sourceDuration float64,
+) ([]chunkTranscription, chunkTimingStats, error) {
+	return p.transcribeChunksWithLeaseAndTimings(ctx, database.JobLease{}, audioID, originalName, paths, chunkSeconds, sourceDuration)
+}
+
+// Simulate two responses crossing in flight. One chunk fails, cancelling
+// further sends, just as the other provider response becomes available.
+func TestSiblingFailureKeepsSuccessfulCheckpoint(t *testing.T) {
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("TEST_DATABASE_URL required")
+	}
+	db, err := database.NewWithSimpleProtocol(url, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.RunMigrations("../../../migrations"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	id := uuid.NewString()
+	if _, err := db.ExecContext(ctx, `INSERT INTO audio_transcriptions(id,filename,original_name,status) VALUES($1,'synthetic.mp3','test.mp3','pending')`, id); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		for _, q := range []string{"DELETE FROM background_jobs WHERE resource_id=$1", "DELETE FROM audio_transcriptions WHERE id=$1"} {
+			if _, err := db.ExecContext(ctx, q, id); err != nil {
+				t.Error(err)
+			}
+		}
+	}()
+	lease, err := claimFixtureAudio(ctx, db, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewPool(1, 1, db, nil, nil)
+	defer p.Stop()
+	p.SetTranscriptionConcurrency(2, 2)
+	p.SetAudioTranscriber(audio.NewTranscriberWithOptions("fixture", audio.TranscriberOptions{Model: "fixture-speech"}))
+	paths := []string{filepath.Join(t.TempDir(), "first.mp3"), filepath.Join(t.TempDir(), "next.mp3")}
+	for _, path := range paths {
+		if err := os.WriteFile(path, []byte(filepath.Base(path)), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var calls atomic.Int32
+	original := http.DefaultTransport
+	defer func() { http.DefaultTransport = original }()
+	http.DefaultTransport = checkpointTransport(func(r *http.Request) (*http.Response, error) {
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			return nil, err
+		}
+		if calls.Add(1) == 1 {
+			<-r.Context().Done()
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"text":"Keep these words.","duration":60,"language":"en"}`))}, nil
+		}
+		return &http.Response{StatusCode: 400, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"message":"fixture error"}}`))}, nil
+	})
+	_, stats, err := p.transcribeChunksWithLeaseAndTimings(ctx, lease, id, "test.mp3", paths, 60, 120)
+	if err == nil || ctx.Err() != nil || stats.checkpointWrites != 1 || calls.Load() != 2 {
+		t.Fatalf("calls=%d stats=%+v err=%v job=%v", calls.Load(), stats, err, ctx.Err())
 	}
 }

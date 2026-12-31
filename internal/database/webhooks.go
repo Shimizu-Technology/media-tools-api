@@ -148,16 +148,65 @@ func (db *DB) GetActiveWebhooksForEvent(ctx context.Context, event string, userI
 	return webhooks, nil
 }
 
-// CreateWebhookDelivery inserts a new webhook delivery record.
+// Both initial admission and each HTTP attempt use the ID in the same
+// committed event. A retry may have changed the live text or error, so
+// never reconstruct the payload from the current item. FOR KEY SHARE
+// orders admission against DELETE without holding locks across network I/O.
+func webhookSourceLock(event string) (string, error) {
+	// Only fixed SQL fragments can reach the query. The failed summary
+	// payload uses summary_id, whereas a successful one is a Summary.
+	switch event {
+	case "audio.completed", "audio.failed":
+		return `SELECT FROM audio_transcriptions WHERE id=(d.payload #>> '{data,id}')::uuid FOR KEY SHARE`, nil
+	case "transcript.completed", "transcript.failed":
+		return `SELECT FROM transcripts WHERE id=(d.payload #>> '{data,id}')::uuid FOR KEY SHARE`, nil
+	case "summary.completed":
+		return `SELECT FROM summaries WHERE id=(d.payload #>> '{data,id}')::uuid FOR KEY SHARE`, nil
+	case "summary.failed":
+		return `SELECT FROM summaries WHERE id=(d.payload #>> '{data,summary_id}')::uuid FOR KEY SHARE`, nil
+	case "batch.completed":
+		return `SELECT FROM batches WHERE id=(d.payload #>> '{data,id}')::uuid FOR KEY SHARE`, nil
+	case "pdf.completed", "pdf.failed":
+		return `SELECT FROM pdf_extractions WHERE id=(d.payload #>> '{data,id}')::uuid FOR KEY SHARE`, nil
+	default:
+		return "", fmt.Errorf("unknown webhook event %q", event)
+	}
+}
+
+// CreateWebhookDelivery returns sql.ErrNoRows if deletion won the race.
 func (db *DB) CreateWebhookDelivery(ctx context.Context, d *models.WebhookDelivery) error {
+	source, err := webhookSourceLock(d.Event)
+	if err != nil {
+		return err
+	}
+	// Set the writer version within this statement only. An older extractor
+	// could ignore a failed publication and still attempt a delivery.
 	query := `
 		INSERT INTO webhook_deliveries (webhook_id, event, payload, status, attempts, last_error, response_code)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		SELECT $1, $2, d.payload, $4, $5, $6, $7
+		FROM (SELECT $3::jsonb AS payload) d, set_config('app.processing_delivery', '061', true)
+		WHERE EXISTS (` + source + `)
 		RETURNING id, created_at`
 
 	return db.QueryRowContext(ctx, query,
 		d.WebhookID, d.Event, d.Payload, d.Status, d.Attempts, d.LastError, d.ResponseCode,
 	).Scan(&d.ID, &d.CreatedAt)
+}
+
+// WebhookDeliveryActive rechecks the stored event after queue and retry
+// delays. A deleted item or a revoked subscription stops further sends.
+func (db *DB) WebhookDeliveryActive(ctx context.Context, d *models.WebhookDelivery) (bool, error) {
+	source, err := webhookSourceLock(d.Event)
+	if err != nil {
+		return false, err
+	}
+	var active bool
+	err = db.GetContext(ctx, &active, `SELECT EXISTS (
+		SELECT FROM webhook_deliveries d JOIN webhooks w ON w.id=d.webhook_id
+		WHERE d.id=$1 AND w.id=$2 AND d.event=$3 AND d.status='pending'
+		  AND w.active AND d.event=ANY(w.events) AND EXISTS (`+source+`)
+	)`, d.ID, d.WebhookID, d.Event)
+	return active, err
 }
 
 // UpdateWebhookDelivery updates a delivery record after an attempt.

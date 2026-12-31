@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 var ErrAccountDeletionAlreadyRequested = errors.New("account deletion already requested")
@@ -69,6 +70,38 @@ func (db *DB) RequestAccountDeletionWithReceipt(
 	receiptToken string,
 	verifiedPassword ...string,
 ) (*models.AccountDeletionRequest, error) {
+	// A late derivative can hold its job lock and be waiting for a parent
+	// in the purge (55P03 from NOWAIT in the final sweep), or a worker
+	// holding a job lock can wait on the user FK for usage while our first
+	// sweep waits on that job (40P01 deadlock). Release all locks and take
+	// a fresh account snapshot rather than failing or deadlocking.
+	const maxRetries = 7
+	for attempt := 0; ; attempt++ {
+		request, err := db.deleteAccountAttempt(ctx, userID, retiredProviderID, cleanupAfter, receiptToken, verifiedPassword...)
+		if !isRetryableAccountDeletionLockErr(err) || attempt >= maxRetries {
+			return request, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After((5 * time.Millisecond) << min(attempt, 5)):
+		}
+	}
+}
+
+func isRetryableAccountDeletionLockErr(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && (pgErr.Code == "55P03" || pgErr.Code == "40P01")
+}
+
+func (db *DB) deleteAccountAttempt(
+	ctx context.Context,
+	userID string,
+	retiredProviderID *string,
+	cleanupAfter time.Time,
+	receiptToken string,
+	verifiedPassword ...string,
+) (*models.AccountDeletionRequest, error) {
 	tx, err := db.BeginTxx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("begin account deletion: %w", err)
@@ -96,6 +129,17 @@ func (db *DB) RequestAccountDeletionWithReceipt(
 		if current != verifiedPassword[0] {
 			return nil, ErrPasswordCredentialChanged
 		}
+	}
+	// Lock owned API keys and auth challenges before reading object keys or
+	// snapshotting child tables so concurrent API-key admissions or outbox
+	// inserts cannot commit outside the purge snapshot.
+	if _, err := tx.ExecContext(ctx, `
+		SELECT id FROM api_keys WHERE user_id = $1 ORDER BY id FOR UPDATE`, userID); err != nil {
+		return nil, fmt.Errorf("lock account API keys for deletion: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		SELECT id FROM auth_email_challenges WHERE user_id = $1 ORDER BY id FOR UPDATE`, userID); err != nil {
+		return nil, fmt.Errorf("lock account auth challenges for deletion: %w", err)
 	}
 	var providerID any
 	var providerHash any
@@ -185,6 +229,10 @@ func (db *DB) RequestAccountDeletionWithReceipt(
 			WHERE user_id = $1
 			   OR api_key_id IN (SELECT id FROM delete_api_keys)
 			   OR id IN (SELECT batch_id FROM delete_transcripts WHERE batch_id IS NOT NULL)`,
+		`CREATE TEMP TABLE delete_auth_emails ON COMMIT DROP AS
+			SELECT id FROM auth_email_outbox
+			WHERE user_id = $1
+			   OR challenge_id IN (SELECT id FROM auth_email_challenges WHERE user_id = $1)`,
 	}
 	for _, statement := range statements {
 		var execErr error
@@ -198,12 +246,33 @@ func (db *DB) RequestAccountDeletionWithReceipt(
 		}
 	}
 
-	purgeStatements := []string{
-		`DELETE FROM background_jobs WHERE
+	// The bulk purge removes the durable job payloads too. Snapshot just
+	// the local uploads owned by this account before dropping those rows.
+	var uploads []localAudioSource
+	if err := tx.SelectContext(ctx, &uploads, `
+		SELECT DISTINCT a.filename, j.payload->>'temp_file_path' AS path
+		FROM delete_audio d
+		JOIN audio_transcriptions a ON a.id = d.id
+		JOIN background_jobs j ON j.resource_id = a.id
+		WHERE j.job_type = 'audio_transcription'
+		  AND COALESCE(a.audio_s3_key, '') = ''
+		  AND COALESCE(j.payload->>'audio_s3_key', '') = ''
+		  AND COALESCE(j.payload->>'temp_file_path', '') <> ''`); err != nil {
+		return nil, fmt.Errorf("collect account local uploads: %w", err)
+	}
+
+	const ownedJobs = `
 			(job_type = 'transcript_extraction' AND resource_id IN (SELECT id FROM delete_transcripts))
 			OR (job_type = 'summary_generation' AND resource_id IN (SELECT id FROM delete_summaries))
 			OR (job_type IN ('audio_transcription', 'audio_summary', 'audio_transcript_formatting', 'audio_waveform')
-				AND resource_id IN (SELECT id FROM delete_audio))`,
+				AND resource_id IN (SELECT id FROM delete_audio))
+			OR (job_type = 'auth_email' AND resource_id IN (SELECT id FROM delete_auth_emails))`
+	purgeStatements := []string{
+		`WITH targets AS MATERIALIZED (
+			SELECT id FROM background_jobs WHERE ` + ownedJobs + `
+			ORDER BY id FOR UPDATE
+		)
+		DELETE FROM background_jobs WHERE id IN (SELECT id FROM targets)`,
 		`DELETE FROM collection_items WHERE
 			(item_type = 'transcript' AND item_id IN (SELECT id FROM delete_transcripts))
 			OR (item_type = 'audio' AND item_id IN (SELECT id FROM delete_audio))
@@ -225,8 +294,35 @@ func (db *DB) RequestAccountDeletionWithReceipt(
 		`DELETE FROM collections WHERE user_id = $1 OR api_key_id IN (SELECT id FROM delete_api_keys)`,
 		`DELETE FROM webhooks WHERE user_id = $1 OR api_key_id IN (SELECT id FROM delete_api_keys)`,
 		`DELETE FROM audio_upload_sessions WHERE user_id = $1 OR api_key_id IN (SELECT id FROM delete_api_keys)`,
+		// Lock owned transcripts before deleting them so any in-flight
+		// summary creation (which holds FOR KEY SHARE on transcripts) or
+		// summary recovery (FOR SHARE) finishes first. Under READ COMMITTED,
+		// refreshing delete_summaries here captures every late summary before
+		// DELETE FROM transcripts cascades those summary rows away.
+		`SELECT id FROM transcripts
+			WHERE id IN (SELECT id FROM delete_transcripts)
+			ORDER BY id FOR UPDATE`,
+		`INSERT INTO delete_summaries (id)
+			SELECT s.id FROM summaries s
+			WHERE s.transcript_id IN (SELECT id FROM delete_transcripts)
+			  AND NOT EXISTS (SELECT 1 FROM delete_summaries d WHERE d.id = s.id)`,
 		`DELETE FROM transcripts WHERE id IN (SELECT id FROM delete_transcripts)`,
+		`SELECT id FROM audio_transcriptions
+			WHERE id IN (SELECT id FROM delete_audio)
+			ORDER BY id FOR UPDATE`,
 		`DELETE FROM audio_transcriptions WHERE id IN (SELECT id FROM delete_audio)`,
+		`DELETE FROM auth_email_outbox WHERE id IN (SELECT id FROM delete_auth_emails)`,
+		// The first pass can wait for a publisher that commits new jobs
+		// outside its snapshot. With the parents locked and gone, a fresh
+		// statement sees every late job (including late summary_generation
+		// rows captured above) and no recovery transaction can add more.
+		// A newly claimed derivative locks its job before its parent.
+		// NOWAIT forces a fresh transaction if the claim is still busy.
+		`WITH late AS MATERIALIZED (
+			SELECT id FROM background_jobs WHERE ` + ownedJobs + `
+			ORDER BY id FOR UPDATE NOWAIT
+		)
+		DELETE FROM background_jobs WHERE id IN (SELECT id FROM late)`,
 		`DELETE FROM pdf_extractions WHERE id IN (SELECT id FROM delete_pdfs)`,
 		`DELETE FROM batches WHERE id IN (SELECT id FROM delete_batches)`,
 		`DELETE FROM api_keys WHERE id IN (SELECT id FROM delete_api_keys)`,
@@ -255,6 +351,7 @@ func (db *DB) RequestAccountDeletionWithReceipt(
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit account deletion: %w", err)
 	}
+	cleanupTrustedLocalAudioSources(uploads)
 	return request, nil
 }
 

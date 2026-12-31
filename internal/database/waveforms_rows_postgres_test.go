@@ -2,7 +2,6 @@ package database
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -16,23 +15,7 @@ import (
 func TestWaveformCompletionFailureAndPriority(t *testing.T) {
 	db := openPostgresIntegrationDB(t)
 	ctx := context.Background()
-	// Freeze unrelated leftovers in this dedicated test DB, then restore them.
-	var baseline []struct {
-		ID    string
-		RunAt time.Time    `db:"run_at"`
-		Lease sql.NullTime `db:"lease_expires_at"`
-	}
-	if err := db.Select(&baseline, `SELECT id,run_at,lease_expires_at FROM background_jobs WHERE status IN ('queued','running')`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`UPDATE background_jobs SET run_at=NOW()+INTERVAL '1 day',lease_expires_at=NOW()+INTERVAL '1 day' WHERE status IN ('queued','running')`); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		for _, job := range baseline {
-			db.Exec(`UPDATE background_jobs SET run_at=$2,lease_expires_at=$3 WHERE id=$1`, job.ID, job.RunAt, job.Lease)
-		}
-	})
+	deferOtherFixtureJobs(t, db)
 	maintenance := insertTestAudio(t, db, "processing")
 	if _, err := db.Exec(`UPDATE audio_transcriptions SET audio_s3_key='test/source',audio_s3_status='uploaded' WHERE id=$1`, maintenance); err != nil {
 		t.Fatal(err)
@@ -195,7 +178,7 @@ func TestBackfillStrictOwnershipAndIdempotency(t *testing.T) {
 		t.Fatalf("library ownership=%+v %d %v", rows, total, err)
 	}
 	for attempt := 0; attempt < 2; attempt++ {
-		queued, err := db.QueueBackfillCandidate(ctx, "enrichment", user, candidates[0], "", true)
+		queued, err := db.QueueBackfillCandidate(ctx, "enrichment", user, candidates[0], "", true, nil)
 		if err != nil || queued != (attempt == 0) {
 			t.Fatalf("attempt=%d queued=%v err=%v", attempt, queued, err)
 		}
@@ -334,17 +317,22 @@ func TestLibraryCoverageWhileSummarizing(t *testing.T) {
 
 func TestLibraryRetryRequiresStoredValidAudio(t *testing.T) {
 	db := openPostgresIntegrationDB(t)
-	user := insertAIReportUser(t, db)
-	id := insertTestAudio(t, db, "failed")
 	for _, tc := range []struct {
 		key, stage string
 		blocked    bool
 	}{
 		{"", "failed", true}, {"saved", "invalid_source", true}, {"saved", "failed", false},
 	} {
-		if _, err := db.Exec("UPDATE audio_transcriptions SET user_id=$1, audio_s3_status='uploaded',audio_s3_key=$2, processing_stage=$3 WHERE id=$4", user, tc.key, tc.stage, id); err != nil {
+		// Seed each terminal state directly. A finished recording rejects
+		// progress changes from workers without a current claim.
+		user := insertAIReportUser(t, db)
+		id := uuid.NewString()
+		if _, err := db.Exec(`INSERT INTO audio_transcriptions
+            (id, user_id, filename, original_name, status, audio_s3_status, audio_s3_key, processing_stage)
+            VALUES ($1, $2, $3, 'fixture.wav', 'failed', 'uploaded', $4, $5)`, id, user, id+".wav", tc.key, tc.stage); err != nil {
 			t.Fatal(err)
 		}
+		cleanupLeaseFixture(t, db, `DELETE FROM audio_transcriptions WHERE id=$1`, id)
 		items, _, err := db.ListLibraryItems(context.Background(), models.LibraryListParams{UserID: &user})
 		if err != nil || len(items) != 1 || items[0].AudioRetryBlocked != tc.blocked {
 			t.Fatalf("key=%q stage=%q rows=%+v err=%v", tc.key, tc.stage, items, err)

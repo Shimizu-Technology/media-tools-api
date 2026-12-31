@@ -72,6 +72,24 @@ func TestUsageAtomicConcurrentCapsMonthAndOwner(t *testing.T) {
 		t.Fatal("owner duration capped")
 	}
 }
+
+// A failure comes from a claimed job. A direct UPDATE on the queued
+// recording would model a stale worker and must be rejected by migration 061.
+func failQueuedUsageAudio(t *testing.T, db *DB, id string) {
+	t.Helper()
+	ctx := context.Background()
+	var lease JobLease
+	if err := db.QueryRowContext(ctx, `UPDATE background_jobs SET status='running', locked_by='usage-fixture',
+		attempts=1, lease_expires_at=NOW()+interval '1 minute'
+		WHERE job_type='audio_transcription' AND resource_id=$1 AND status='queued'
+		RETURNING id,locked_by,lease_token`, id).Scan(&lease.JobID, &lease.Owner, &lease.Token); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := db.FailBackgroundJobWithLease(ctx, lease, "fixture failure"); err != nil || !changed {
+		t.Fatalf("fail queued transcription: changed=%v err=%v", changed, err)
+	}
+}
+
 func TestUsageAdmissionBatchRollbackAndFailedProvisionalRefund(t *testing.T) {
 	db := openPostgresIntegrationDB(t)
 	ctx := context.Background()
@@ -99,12 +117,7 @@ func TestUsageAdmissionBatchRollbackAndFailedProvisionalRefund(t *testing.T) {
 	if usage.TranscriptionSeconds != 60 {
 		t.Fatal("no admission reservation")
 	}
-	audio.OmittedRanges = []byte(`[]`)
-	audio.SummaryEvidence = []byte(`{}`)
-	audio.Status = "failed"
-	if err := db.UpdateAudioTranscription(ctx, audio); err != nil {
-		t.Fatal(err)
-	}
+	failQueuedUsageAudio(t, db, audio.ID)
 	usage, _ = db.AccountUsage(ctx, userID)
 	if usage.TranscriptionSeconds != 0 {
 		t.Fatal("provisional failure not refunded")
@@ -165,9 +178,7 @@ func TestRecoveredPolicyAndPreviousMonthRefund(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `UPDATE account_monthly_usage SET month=(date_trunc('month',NOW() AT TIME ZONE 'UTC')-interval '1 month')::date WHERE user_id=$1`, user); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE audio_transcriptions SET status='failed' WHERE id=$1`, item.ID); err != nil {
-		t.Fatal(err)
-	}
+	failQueuedUsageAudio(t, db, item.ID)
 	var used int64
 	if err := db.GetContext(ctx, &used, `SELECT transcription_seconds FROM account_monthly_usage WHERE user_id=$1`, user); err != nil || used != 0 {
 		t.Fatalf("old month refund: %d %v", used, err)
@@ -208,7 +219,9 @@ func TestRetryKeepsTheChargedTranscriptionDuration(t *testing.T) {
 		t.Fatalf("charged = %d", got)
 	}
 	for _, status := range []string{"failed", "pending", "failed"} {
-		if _, err := db.ExecContext(ctx, `UPDATE audio_transcriptions SET status = $2 WHERE id = $1`, audioID, status); err != nil {
+		if status == "failed" {
+			failQueuedUsageAudio(t, db, audioID)
+		} else if _, err := db.ExecContext(ctx, `UPDATE audio_transcriptions SET status = $2 WHERE id = $1`, audioID, status); err != nil {
 			t.Fatal(err)
 		}
 		if got := seconds(); got != 3600 {

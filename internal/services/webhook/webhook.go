@@ -7,8 +7,10 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -177,6 +179,9 @@ func (s *Service) deliverWithRetry(wh models.Webhook, event string, payloadJSON 
 	}
 
 	if err := s.db.CreateWebhookDelivery(ctx, delivery); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return // The source was deleted before admission.
+		}
 		log.Printf("⚠️  Failed to create webhook delivery record: %v", err)
 		return
 	}
@@ -227,7 +232,16 @@ func (s *Service) deliverWithRetry(wh models.Webhook, event string, payloadJSON 
 		}
 
 		delivery.Attempts = attempt + 1
-		statusCode, err := s.deliver(ctx, wh, payloadJSON)
+		statusCode, err := s.deliver(ctx, wh, delivery, payloadJSON)
+		if errors.Is(err, errDeliveryRevoked) {
+			delivery.Status = "failed"
+			delivery.LastError = err.Error()
+			delivery.Attempts = attempt // This attempt never reached the transport.
+			if updateErr := s.db.UpdateWebhookDelivery(ctx, delivery); updateErr != nil {
+				log.Printf("Failed to close revoked webhook delivery: %v", updateErr)
+			}
+			return
+		}
 		delivery.ResponseCode = statusCode
 
 		if err == nil && statusCode >= 200 && statusCode < 300 {
@@ -266,8 +280,10 @@ func (s *Service) deliverWithRetry(wh models.Webhook, event string, payloadJSON 
 	log.Printf("❌ Webhook delivery failed permanently: %s → %s", event, wh.URL)
 }
 
+var errDeliveryRevoked = errors.New("webhook or source no longer available")
+
 // deliver sends a single webhook HTTP request with context support.
-func (s *Service) deliver(ctx context.Context, wh models.Webhook, payloadJSON []byte) (int, error) {
+func (s *Service) deliver(ctx context.Context, wh models.Webhook, delivery *models.WebhookDelivery, payloadJSON []byte) (int, error) {
 	if err := ValidateWebhookURL(ctx, wh.URL); err != nil {
 		return 0, fmt.Errorf("invalid webhook URL: %w", err)
 	}
@@ -286,6 +302,15 @@ func (s *Service) deliver(ctx context.Context, wh models.Webhook, payloadJSON []
 		req.Header.Set("X-Webhook-Signature", signature)
 	}
 
+	// URL validation can wait on DNS. Check after that wait and before
+	// every attempt, including the first one and retries after backoff.
+	active, err := s.db.WebhookDeliveryActive(ctx, delivery)
+	if err != nil {
+		return 0, fmt.Errorf("check webhook delivery: %w", err)
+	}
+	if !active {
+		return 0, errDeliveryRevoked
+	}
 	resp, err := s.client.Do(req)
 	if err != nil {
 		return 0, fmt.Errorf("request failed: %w", err)

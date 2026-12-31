@@ -271,9 +271,21 @@ func (db *DB) ListTranscripts(ctx context.Context, params models.TranscriptListP
 	return transcripts, total, nil
 }
 
-// DeleteTranscript removes a transcript by ID.
+// DeleteTranscript removes a transcript by ID and revokes active jobs.
 func (db *DB) DeleteTranscript(ctx context.Context, id string) error {
-	result, err := db.ExecContext(ctx, `DELETE FROM transcripts WHERE id = $1`, id)
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin transcript delete: %w", err)
+	}
+	defer tx.Rollback()
+
+	if err := revokeDeletedJobs(ctx, tx, "transcripts", `(
+			(job_type = 'transcript_extraction' AND resource_id = $1)
+			OR (job_type = 'summary_generation' AND resource_id IN (SELECT id FROM summaries WHERE transcript_id = $1))
+		  )`, id); err != nil {
+		return fmt.Errorf("revoke transcript jobs on delete: %w", err)
+	}
+	result, err := tx.ExecContext(ctx, `DELETE FROM transcripts WHERE id = $1`, id)
 	if err != nil {
 		return fmt.Errorf("failed to delete transcript: %w", err)
 	}
@@ -281,7 +293,10 @@ func (db *DB) DeleteTranscript(ctx context.Context, id string) error {
 	if rows == 0 {
 		return fmt.Errorf("transcript not found")
 	}
-	return nil
+	if _, err := tx.ExecContext(ctx, `DELETE FROM media_segments WHERE item_type = 'transcript' AND item_id = $1`, id); err != nil {
+		return fmt.Errorf("delete transcript segments: %w", err)
+	}
+	return tx.Commit()
 }
 
 // --- Summary Operations ---
@@ -847,6 +862,77 @@ func (db *DB) UpdateAudioTranscriptionWithSummary(ctx context.Context, at *model
 // The status predicate is part of the UPDATE transaction so simultaneous
 // re-transcribe clicks cannot enqueue multiple jobs for the same recording.
 func (db *DB) PrepareAudioRetranscriptionForActor(ctx context.Context, at *models.AudioTranscription, userID, apiKeyID *string) (*models.AudioTranscription, bool, error) {
+	return prepareAudioRetranscription(ctx, db, at, userID, apiKeyID)
+}
+
+var ErrLocalAudioSourceUnavailable = errors.New("trusted local audio source is not available")
+
+// Only a local upload needs an extra transaction. The existing owner-scoped
+// UPDATE holds the parent lock while we verify the original server path.
+// A missing file rolls back both the pending state and the new queue row.
+func (db *DB) PrepareLocalAudioRetranscriptionForActor(ctx context.Context, at *models.AudioTranscription, userID, apiKeyID *string) (*models.AudioTranscription, bool, error) {
+	if at == nil || (userID == nil && apiKeyID == nil) {
+		return nil, false, fmt.Errorf("audio and actor are required")
+	}
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	defer tx.Rollback()
+	previous, prepared, err := prepareAudioRetranscription(ctx, tx, at, userID, apiKeyID)
+	if err != nil || !prepared {
+		return nil, false, err
+	}
+	if previous.AudioS3Key != "" {
+		return nil, false, ErrLocalAudioSourceUnavailable
+	}
+	sources, err := collectLocalAudioSources(ctx, tx, previous.ID, previous.Filename)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, source := range sources {
+		path, ok := trustedLocalAudioSourcePath(source.Path, source.Filename)
+		if !ok {
+			continue
+		}
+		nextGen, err := nextLocalAudioSourceGeneration(ctx, tx, previous.ID)
+		if err != nil {
+			return nil, false, err
+		}
+		// The trigger captured the current audio ID, storage key and name.
+		// Add the validated path and monotonic generation before the job becomes
+		// visible so any delayed terminal cleanup from an earlier attempt cannot
+		// delete these accepted local bytes.
+		result, err := tx.ExecContext(ctx, `
+			UPDATE background_jobs
+			SET payload = jsonb_set(
+					jsonb_set(payload, '{temp_file_path}', to_jsonb($2::text), true),
+					'{local_source_generation}', to_jsonb($3::bigint), true
+				),
+				updated_at = NOW()
+			WHERE job_type = 'audio_transcription' AND resource_id = $1::uuid AND status = 'queued'`, previous.ID, path, nextGen)
+		if err != nil {
+			return nil, false, err
+		}
+		rows, err := result.RowsAffected()
+		if err != nil {
+			return nil, false, err
+		}
+		if rows != 1 {
+			return nil, false, fmt.Errorf("missing queued local transcription")
+		}
+		if hook := testHookBeforeLocalRetryCommit; hook != nil {
+			hook(tx, previous.ID)
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, false, err
+		}
+		return previous, true, nil
+	}
+	return nil, false, ErrLocalAudioSourceUnavailable
+}
+
+func prepareAudioRetranscription(ctx context.Context, q sqlx.QueryerContext, at *models.AudioTranscription, userID, apiKeyID *string) (*models.AudioTranscription, bool, error) {
 	if at == nil {
 		return nil, false, fmt.Errorf("audio transcription is required")
 	}
@@ -897,7 +983,7 @@ func (db *DB) PrepareAudioRetranscriptionForActor(ctx context.Context, at *model
 	}
 
 	var previous models.AudioTranscription
-	err := db.GetContext(ctx, &previous, query,
+	err := sqlx.GetContext(ctx, q, &previous, query,
 		at.ID, ownerArg, at.Status, at.ErrorMessage, at.ProcessingStage, at.ProcessingProgress,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -930,81 +1016,6 @@ func (db *DB) UpdateAudioTranscriptionIfActive(ctx context.Context, at *models.A
 	}
 	rows, _ := result.RowsAffected()
 	return rows > 0, nil
-}
-
-// FailAudioTranscriptionAfterProcessingError gives clients a terminal,
-// retriable state when the worker cannot persist its final result. The durable
-// job and audio row transition together: either this worker still owns the job
-// and fails both, or a replacement has claimed it and this worker changes
-// neither. The source recording remains in durable storage for a safe retry.
-func (db *DB) FailAudioTranscriptionAfterProcessingError(
-	ctx context.Context,
-	id, backgroundJobID, workerID, message string,
-) (bool, error) {
-	tx, err := db.BeginTxx(ctx, nil)
-	if err != nil {
-		return false, fmt.Errorf("begin audio transcription persistence failure: %w", err)
-	}
-	defer tx.Rollback()
-
-	jobResult, err := tx.ExecContext(ctx, `
-		UPDATE background_jobs
-		SET status = 'failed',
-			completed_at = NOW(),
-			locked_by = NULL,
-			locked_at = NULL,
-			lease_expires_at = NULL,
-			last_error = $4
-		WHERE id = $2
-		  AND resource_id = $1
-		  AND status = 'running'
-		  AND locked_by = $3`, id, backgroundJobID, workerID, message)
-	if err != nil {
-		return false, fmt.Errorf("fail audio transcription background job: %w", err)
-	}
-	jobRows, err := jobResult.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("inspect audio transcription background job failure: %w", err)
-	}
-	if jobRows == 0 {
-		return false, nil
-	}
-
-	audioResult, err := tx.ExecContext(ctx, `
-		UPDATE audio_transcriptions AS audio
-		SET status = 'failed', error_message = $2,
-			processing_stage = 'failed', processing_progress = 100
-		WHERE audio.id = $1
-		  AND audio.status IN ('pending', 'processing')`, id, message)
-	if err != nil {
-		return false, fmt.Errorf("mark audio transcription persistence failure: %w", err)
-	}
-	audioRows, err := audioResult.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("inspect audio transcription persistence failure: %w", err)
-	}
-	if audioRows == 0 {
-		return false, nil
-	}
-	if err := tx.Commit(); err != nil {
-		return false, fmt.Errorf("commit audio transcription persistence failure: %w", err)
-	}
-	return true, nil
-}
-
-// UpdateAudioProcessing updates processing stage/progress without changing transcript payload.
-func (db *DB) UpdateAudioProcessing(ctx context.Context, id, stage string, progress int) error {
-	if progress < 0 {
-		progress = 0
-	}
-	if progress > 100 {
-		progress = 100
-	}
-	_, err := db.ExecContext(ctx,
-		`UPDATE audio_transcriptions SET processing_stage = $2, processing_progress = $3 WHERE id = $1`,
-		id, stage, progress,
-	)
-	return err
 }
 
 // IncrementAudioRetryCount increments retry_count and returns the new value.
@@ -1213,16 +1224,49 @@ func (db *DB) SearchAudioTranscriptions(ctx context.Context, params models.Audio
 	return results, total, nil
 }
 
-// DeleteAudioTranscription removes an audio transcription by ID.
+// DeleteAudioTranscription removes an audio transcription by ID and revokes
+// any active background jobs so late workers cannot publish or notify.
 func (db *DB) DeleteAudioTranscription(ctx context.Context, id string) error {
-	result, err := db.ExecContext(ctx, `DELETE FROM audio_transcriptions WHERE id = $1`, id)
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin audio transcription delete: %w", err)
+	}
+	defer tx.Rollback()
+
+	if err := revokeDeletedJobs(ctx, tx, "audio_transcriptions", `resource_id = $1
+		  AND job_type IN ('audio_transcription', 'audio_summary', 'audio_transcript_formatting', 'audio_waveform')`, id); err != nil {
+		return fmt.Errorf("revoke audio jobs on delete: %w", err)
+	}
+	var deleted struct {
+		Filename   string `db:"filename"`
+		AudioS3Key string `db:"audio_s3_key"`
+	}
+	err = tx.GetContext(ctx, &deleted, `
+		DELETE FROM audio_transcriptions
+		WHERE id = $1
+		RETURNING filename, COALESCE(audio_s3_key, '') AS audio_s3_key`,
+		id,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("audio transcription not found")
+	}
 	if err != nil {
 		return fmt.Errorf("failed to delete audio transcription: %w", err)
 	}
-	rows, _ := result.RowsAffected()
-	if rows == 0 {
-		return fmt.Errorf("audio transcription not found")
+	var localSources []localAudioSource
+	if deleted.AudioS3Key == "" {
+		localSources, err = collectLocalAudioSources(ctx, tx, id, deleted.Filename)
+		if err != nil {
+			return fmt.Errorf("collect local audio sources on delete: %w", err)
+		}
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM media_segments WHERE item_type = 'audio' AND item_id = $1`, id); err != nil {
+		return fmt.Errorf("delete audio media segments: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	cleanupTrustedLocalAudioSources(localSources)
 	return nil
 }
 

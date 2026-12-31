@@ -353,7 +353,7 @@ func (h *Handler) PostCollectionChat(c *gin.Context) {
 		}
 		if len(segments) == 0 {
 			legacy := evidenceservice.ChunkText(content.Text, 1_200)
-			if len(legacy) > 0 && h.DB.ReplaceMediaSegments(c.Request.Context(), content.ItemType, content.ItemID, legacy) == nil {
+			if len(legacy) > 0 && h.DB.EnsureLegacyMediaSegments(c.Request.Context(), content.ItemType, content.ItemID, content.Text, legacy, nil) == nil {
 				segments, _ = h.DB.SearchMediaSegments(
 					c.Request.Context(), content.ItemType, content.ItemID, req.Message, 6,
 				)

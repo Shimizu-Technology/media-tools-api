@@ -6,10 +6,13 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Shimizu-Technology/media-tools-api/internal/database"
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/audio"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/diagnostics"
@@ -18,6 +21,11 @@ import (
 )
 
 func TestModelRetirementTerminalizesResumedSpeechWithoutCharging(t *testing.T) {
+	t.Run("object storage", func(t *testing.T) { testResumedSpeechRefusal(t, "synthetic-object") })
+	t.Run("local upload", func(t *testing.T) { testResumedSpeechRefusal(t, "") })
+}
+
+func testResumedSpeechRefusal(t *testing.T, storageKey string) {
 	db := backfillDB(t)
 	ctx := context.Background()
 	user, id := uuid.NewString(), uuid.NewString()
@@ -38,11 +46,21 @@ func TestModelRetirementTerminalizesResumedSpeechWithoutCharging(t *testing.T) {
 	if err := transcriber.CheckAvailability(); err != nil {
 		t.Fatal(err)
 	}
+	filename := uuid.NewString() + ".wav"
 	_, err := db.ExecContext(ctx, `INSERT INTO audio_transcriptions
 		(id,filename,original_name,user_id,status,transcript_text,summary_text,audio_s3_key)
-		VALUES($1,'fixture.wav','Fixture',$2,'pending','Earlier transcript','Earlier summary','synthetic-object')`, id, user)
+		VALUES($1,$3,'Fixture',$2,'pending','Earlier transcript','Earlier summary',$4)`, id, user, filename, storageKey)
 	if err != nil {
 		t.Fatal(err)
+	}
+	var localPath string
+	if storageKey == "" {
+		t.Setenv("TMPDIR", t.TempDir())
+		localPath = filepath.Join(os.TempDir(), filename)
+		writeSyntheticWAV(t, localPath)
+		if _, err := db.ExecContext(ctx, `UPDATE background_jobs SET payload=jsonb_set(payload,'{temp_file_path}',to_jsonb($2::text)) WHERE resource_id=$1 AND job_type='audio_transcription'`, id, localPath); err != nil {
+			t.Fatal(err)
+		}
 	}
 	usage, err := db.AccountUsage(ctx, user)
 	if err != nil || usage.TranscriptionSeconds != 60 {
@@ -50,12 +68,17 @@ func TestModelRetirementTerminalizesResumedSpeechWithoutCharging(t *testing.T) {
 	}
 	// The pending insert must enqueue through the real trigger. Simulate an
 	// older worker stopping after it acquired the job, before any paid work.
-	if _, err := db.ExecContext(ctx, `UPDATE audio_transcriptions SET status='processing' WHERE id=$1`, id); err != nil {
+	var legacy database.JobLease
+	if err := db.QueryRowContext(ctx, `UPDATE background_jobs SET status='running', locked_by='legacy-worker', attempts=1, lease_token=gen_random_uuid(),
+		lease_expires_at=NOW()+INTERVAL '1 minute'
+		WHERE job_type='audio_transcription' AND resource_id=$1 RETURNING id,locked_by,lease_token`, id).Scan(
+		&legacy.JobID, &legacy.Owner, &legacy.Token); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE background_jobs SET status='running', locked_by='legacy-worker', attempts=1,
-		lease_expires_at=NOW()-INTERVAL '1 minute'
-		WHERE job_type='audio_transcription' AND resource_id=$1`, id); err != nil {
+	if _, started, err := db.StartAudioTranscription(ctx, legacy, id); err != nil || !started {
+		t.Fatalf("legacy start: started=%v err=%v", started, err)
+	}
+	if err := db.ExpireBackgroundJobLeaseWithLease(ctx, legacy); err != nil {
 		t.Fatal(err)
 	}
 	now = now.Add(time.Second)
@@ -65,7 +88,7 @@ func TestModelRetirementTerminalizesResumedSpeechWithoutCharging(t *testing.T) {
 	// Other package tests may have left eligible jobs in this database.
 	// Reclaim only this fixture, without mutating their leases or priority.
 	var claimed models.BackgroundJob
-	if err := db.GetContext(ctx, &claimed, `UPDATE background_jobs SET locked_by=$2,
+	if err := db.GetContext(ctx, &claimed, `UPDATE background_jobs SET locked_by=$2, lease_token=gen_random_uuid(),
 		lease_expires_at=NOW()+INTERVAL '1 minute', attempts=attempts+1
 		WHERE resource_id=$1 AND job_type='audio_transcription' AND status='running'
 		AND lease_expires_at < NOW() RETURNING *`, id, pool.instanceID); err != nil {
@@ -91,7 +114,7 @@ func TestModelRetirementTerminalizesResumedSpeechWithoutCharging(t *testing.T) {
 
 	saved, err := db.GetAudioTranscription(ctx, id)
 	if err != nil || saved.Status != "failed" || !strings.Contains(saved.ErrorMessage, "Speech transcription is unavailable") ||
-		saved.TranscriptText != "Earlier transcript" || saved.SummaryText != "Earlier summary" || saved.AudioS3Key != "synthetic-object" {
+		saved.TranscriptText != "Earlier transcript" || saved.SummaryText != "Earlier summary" || saved.AudioS3Key != storageKey {
 		t.Fatalf("resumed audio failed to retain the saved result, source and reason: %+v, %v", saved, err)
 	}
 	usage, err = db.AccountUsage(ctx, user)
@@ -101,6 +124,15 @@ func TestModelRetirementTerminalizesResumedSpeechWithoutCharging(t *testing.T) {
 	var status string
 	if err := db.GetContext(ctx, &status, `SELECT status FROM background_jobs WHERE id=$1`, claimed.ID); err != nil || status != "failed" {
 		t.Fatalf("durable job should be terminal: status=%s, err=%v", status, err)
+	}
+	if localPath != "" {
+		if _, err := os.Stat(localPath); err != nil {
+			t.Fatalf("refusal lost accepted local upload: %v", err)
+		}
+		retry := &models.AudioTranscription{ID: id, Status: "pending", ProcessingStage: "queued"}
+		if _, admitted, err := db.PrepareLocalAudioRetranscriptionForActor(ctx, retry, &user, nil); err != nil || !admitted {
+			t.Fatalf("local retry admitted=%v, err=%v", admitted, err)
+		}
 	}
 }
 
@@ -277,6 +309,10 @@ func TestFinalSummaryFailureIsPublicAndOwned(t *testing.T) {
  lease_expires_at=NOW()+interval '1 minute' WHERE resource_id=$1 AND job_type='summary_generation' RETURNING *`, record.ID, owner); err != nil {
 		t.Fatal(err)
 	}
+	// Even an exact owner cannot dispatch without its claim token.
+	missingToken := job
+	missingToken.LeaseToken = nil
+	p.runClaimedJob(0, &missingToken)
 	// A resumed stale claim belongs to this pool, but it no longer owns the row.
 	old := job
 	stale := p.instanceID + "/old"

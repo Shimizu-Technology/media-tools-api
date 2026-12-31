@@ -114,6 +114,8 @@ type reserveKey struct{}
 
 type dispatchCheckKey struct{}
 
+type dispatchGuardKey struct{}
+
 type reservation struct {
 	once    sync.Once
 	reserve func(context.Context) error
@@ -125,6 +127,26 @@ type reservation struct {
 // The callback receives a context with the policy for that specific route.
 func WithReservation(ctx context.Context, reserve func(context.Context) error) context.Context {
 	return context.WithValue(ctx, reserveKey{}, &reservation{reserve: reserve})
+}
+
+// WithDispatchGuard attaches a check that runs before every actual provider
+// dispatch, including retries, fallback routes, and parallel or later chunks.
+// Wrapping a context that already carries a guard runs both in outer-to-inner
+// order. Guards must not hold database locks across provider I/O.
+func WithDispatchGuard(ctx context.Context, guard func(context.Context) error) context.Context {
+	if guard == nil {
+		return ctx
+	}
+	prev, _ := ctx.Value(dispatchGuardKey{}).(func(context.Context) error)
+	if prev == nil {
+		return context.WithValue(ctx, dispatchGuardKey{}, guard)
+	}
+	return context.WithValue(ctx, dispatchGuardKey{}, func(c context.Context) error {
+		if err := prev(c); err != nil {
+			return err
+		}
+		return guard(c)
+	})
 }
 
 // CheckDispatch lets a quota transaction recheck after waiting on row locks.
@@ -148,8 +170,8 @@ func OnRefusal(ctx context.Context, undo func(context.Context) error) {
 	}
 }
 
-// ReserveForDispatch checks each actual route, even a fallback or later chunk.
-// Recheck after waiting for another caller or the database before doing I/O.
+// ReserveForDispatch checks each actual route, even a fallback, retry, or later
+// chunk. Recheck after waiting for another caller or the database before doing I/O.
 func ReserveForDispatch(ctx context.Context, check func() error) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -157,25 +179,51 @@ func ReserveForDispatch(ctx context.Context, check func() error) error {
 	if err := check(); err != nil {
 		return err
 	}
-	if slot, ok := ctx.Value(reserveKey{}).(*reservation); ok {
-		first := false
-		slot.once.Do(func() {
-			first = true
-			slot.err = slot.reserve(context.WithValue(ctx, dispatchCheckKey{}, check))
-			if slot.err != nil {
-				return
+	guard, _ := ctx.Value(dispatchGuardKey{}).(func(context.Context) error)
+	// A live-lease query can itself wait past the model cutoff.
+	verify := func() error {
+		if guard != nil {
+			if err := guard(ctx); err != nil {
+				return err
 			}
-			slot.err = check()
-			if slot.err != nil && slot.undo != nil {
-				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				defer cancel()
-				slot.err = errors.Join(slot.err, slot.undo(cleanup))
-			}
-		})
-		if first || slot.err != nil {
-			return slot.err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		return check()
 	}
-	return nil
+	slot, ok := ctx.Value(reserveKey{}).(*reservation)
+	if !ok {
+		if guard == nil {
+			return nil
+		}
+		return verify()
+	}
+	first := false
+	slot.once.Do(func() {
+		first = true
+		if guard != nil {
+			if slot.err = verify(); slot.err != nil {
+				return
+			}
+		}
+		slot.err = slot.reserve(context.WithValue(ctx, dispatchCheckKey{}, check))
+		if slot.err != nil {
+			return
+		}
+		// No caller can have sent a request yet. Release this attempt's
+		// reservation if the claim or model expired during commit.
+		slot.err = verify()
+		if slot.err != nil && slot.undo != nil {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			slot.err = errors.Join(slot.err, slot.undo(cleanup))
+		}
+	})
+	if first || slot.err != nil {
+		return slot.err
+	}
+	// Waiters, retries and later chunks must still own the job. Never
+	// refund here because the first request may already have been sent.
+	return verify()
 }

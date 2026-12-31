@@ -9,13 +9,11 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"time"
 
 	"github.com/gin-gonic/gin"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/transcript"
-	"github.com/Shimizu-Technology/media-tools-api/internal/services/worker"
 )
 
 // CreateBatch starts transcript extraction for multiple video URLs.
@@ -152,11 +150,11 @@ func (h *Handler) CreateBatch(c *gin.Context) {
 		authError(c, 503, "database_error", "Could not queue the batch; retry")
 		return
 	}
+	// Each pending transcript already has a durable job from the batch
+	// transaction. A delayed handler must never reinsert a revoked job.
 	for _, t := range transcripts {
 		if t.Status == models.StatusPending && h.Worker != nil {
-			if err := h.Worker.Submit(worker.Job{ID: t.ID, Type: worker.JobTranscriptExtraction, CreatedAt: time.Now()}); err != nil {
-				log.Printf("Batch transcript %s queued durably; worker recovery signaled", t.ID)
-			}
+			h.Worker.Wake()
 		}
 	}
 
