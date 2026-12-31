@@ -446,6 +446,10 @@ func TestEvaluateSpeechRetention(t *testing.T) {
 		// split pause 34s later: the pause kept its words, so its time must
 		// not push the loss over the cumulative minimum.
 		{"a kept split pause does not add to lost time", 130, []MediaSegment{textSeg(0, 10, words(20)), textSeg(10, 16, words(20)), textSeg(16, 30, words(20)), textSeg(30, 45, words(30)), textSeg(45, 65, words(40))}, []MediaSegment{textSeg(0, 10, words(20)), textSeg(16, 30, words(20)), textSeg(30, 45, words(30)), textSeg(45, 50, words(20)), textSeg(59, 65, words(20))}, 110, true, ""},
+		// A whole 10s drop between two kept pauses, with sparse stretches
+		// more than 15s away that the retry filled in: their extra words
+		// share the drop's group but must not cancel the drop itself.
+		{"repaired stretches further away do not cancel a real loss", 471, []MediaSegment{textSeg(0, 75, words(188)), textSeg(75, 85, words(10)), textSeg(85, 100, words(38)), textSeg(100, 110, words(25)), textSeg(110, 125, words(38)), textSeg(125, 135, words(10)), textSeg(135, 200, words(162))}, []MediaSegment{textSeg(0, 75, words(188)), textSeg(75, 85, words(25)), textSeg(85, 91, words(19)), textSeg(95, 100, words(19)), textSeg(110, 115, words(19)), textSeg(119, 125, words(19)), textSeg(125, 135, words(25)), textSeg(135, 200, words(162))}, 476, false, "1:40–1:50"},
 		{"unspaced script regrouped into longer segments", 100, japaneseFive, regrouped, 25, true, ""},
 		{"unspaced script collapsing to one word in a short recording", 1, []MediaSegment{textSeg(0, 20, strings.Repeat("今日は会議の議題について話します", 4))}, []MediaSegment{textSeg(0, 20, "はい")}, 1, false, "words where your earlier transcript had"},
 		{"short speech after leading silence", 60, []MediaSegment{textSeg(10, 35, words(60))}, []MediaSegment{textSeg(10, 110, words(60))}, 60, true, ""},

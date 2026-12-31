@@ -309,6 +309,10 @@ const (
 //     alone, so a correct retry of an untimed stored loop can be rejected.
 //   - Filler over less than about 20s of steady speech can pass (not safe:
 //     the retry is accepted).
+//   - A dropped stretch of about 10s can pass when, within
+//     lostSpeechContextSeconds of it, the retry heard many more words in a
+//     sparse stretch than the earlier transcript did (not safe: counts
+//     cannot tell new words from moved ones).
 //   - Stored loops shorter than storedRepeatRunMin, or inside one segment,
 //     still count as speech.
 //   - Sparse speech just above minLostSpeechWordsPerSecond next to a long
@@ -422,13 +426,21 @@ func lostSpeechSpans(prior, candidate timedWordIndex, priorSpeech, candidateSpee
 		for _, s := range spans[i:j] {
 			groupLost += s.lost
 		}
+		// The group's net shortfall caps only the summed loss, so words
+		// counted by several spans add up once. A long span is judged on
+		// its own context: surpluses further away in the group must not
+		// cancel it.
 		groupLost = math.Min(groupLost, net)
-		lostWords += groupLost
 		for _, s := range spans[i:j] {
-			counted = append(counted, s.span)
-			lostSeconds += s.span.End - s.span.Start
-			if s.span.End-s.span.Start >= minLostSpeechSeconds && math.Min(s.lost, net) >= minLostWords {
+			if s.span.End-s.span.Start >= minLostSpeechSeconds && s.lost >= minLostWords {
 				single = append(single, s.span)
+			}
+		}
+		if groupLost > 0 {
+			lostWords += groupLost
+			for _, s := range spans[i:j] {
+				counted = append(counted, s.span)
+				lostSeconds += s.span.End - s.span.Start
 			}
 		}
 		i = j
