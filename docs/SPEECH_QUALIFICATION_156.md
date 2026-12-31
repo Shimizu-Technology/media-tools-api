@@ -78,8 +78,10 @@ The generator synthesizes local audio offline using macOS `say` + `ffmpeg`/`ffpr
 zero network calls and enforces strict path safety:
 - Creates an owner-only directory outside Git. Intermediate audio stays
   inside it even if the system temporary directory points into a checkout.
-- Rejects preexisting paths, symlinks (including symlinked parents), and any
-  path inside any Git checkout before creating or modifying any files.
+- Rejects existing targets and symlinks, including parent links except
+  macOS system aliases for /tmp, /var and /etc. It detects a Git checkout by
+  an ancestor's `.git` file or directory. Keep output out of bare repositories
+  and custom work trees that lack that marker.
 - Never deletes caller paths (`shutil.rmtree` is not used) and has no in-repo
   bypass flag.
 
@@ -133,7 +135,8 @@ below tests scoring only.
   before replay. A changed output can change a score under the same pin.
 - **Replay window** — The CLI rejects a pack at its manifest's UTC
   `expires_at`. Revision 1 expires on February 26, 2027 at 00:00 UTC.
-  New revision 2 synthetic packs last 30 days from generation. After expiry,
+  New revision 2 synthetic packs last 30 days from generation. The revision
+  describes the fixture design. Identify each pack by its pin. After expiry,
   generate a fresh pack with a new pin. This window applies only to offline
   controls and has no effect on provider cutoffs or authorization.
 - **Held-out set is NOT a blind live set:** Because these synthetic fixtures

@@ -67,7 +67,7 @@ class EntitySpec:
 class SilenceSpec:
     start: float
     end: float
-    reason: str = "checked silence control"
+    reason: str = "silence control"
 
 
 @dataclass
@@ -217,8 +217,8 @@ SAMPLE_SPECS: list[SampleSpec] = [
             EntitySpec("May 19", True),
         ],
         silence=[
-            SilenceSpec(40.0, 72.0, "checked silence control 1"),
-            SilenceSpec(120.0, 140.0, "checked silence control 2"),
+            SilenceSpec(40.0, 72.0, "silence control 1"),
+            SilenceSpec(120.0, 140.0, "silence control 2"),
         ],
     ),
     SampleSpec(
@@ -257,7 +257,7 @@ SAMPLE_SPECS: list[SampleSpec] = [
             EntitySpec("Marcus", False),
         ],
         silence=[
-            SilenceSpec(50.0, 85.0, "checked silence control"),
+            SilenceSpec(50.0, 85.0, "silence control"),
         ],
     ),
     # Group C: Overlapping multi-speaker meetings with dates and assignments (65-75s)
@@ -496,11 +496,11 @@ def validate_output_dir(raw_out: str | Path) -> Path:
     raw = Path(raw_out).expanduser()
     anchored = raw if raw.is_absolute() else Path.cwd() / raw
 
-    # Check every raw path component before collapsing `..` so symlinks cannot be
-    # traversed or masked by parent-directory segments.
+    # Check each component before a later ".." can hide it. Collapse ".."
+    # as we go so a missing directory cannot mask a subsequent symlink.
     cur = Path(anchored.anchor)
     for part in anchored.parts[1:]:
-        cur = cur / part
+        cur = cur.parent if part == ".." else cur / part
         if cur.is_symlink() and not _is_allowed_system_symlink(cur):
             raise ValueError(f"refusing symlink in output path: {cur}")
 

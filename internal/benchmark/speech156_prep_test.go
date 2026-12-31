@@ -201,7 +201,7 @@ func writeSpeech156FixturePack(t *testing.T, checked bool) (string, string) {
 				{Start: 152, End: 170, Text: "Final notes are due by May 19.", Speaker: "S1"},
 			},
 			entities: []benchmark.Entity{{Text: "Tamuning"}, {Text: "42", Critical: true}, {Text: "48,750", Critical: true}, {Text: "Barrigada"}, {Text: "May 19", Critical: true}},
-			silence:  []benchmark.Span{{Start: 40, End: 72, Reason: "checked silence control"}},
+			silence:  []benchmark.Span{{Start: 40, End: 72, Reason: "silence control"}},
 		},
 		{
 			code: "B2", group: "B", split: "heldout", format: "wav", dur: 150, speakers: 1,
@@ -210,7 +210,7 @@ func writeSpeech156FixturePack(t *testing.T, checked bool) (string, string) {
 				{Start: 122, End: 140, Text: "Inspect fuel tanks on June 18.", Speaker: "S1"},
 			},
 			entities: []benchmark.Entity{{Text: "Mangilao"}, {Text: "19,200", Critical: true}, {Text: "June 18", Critical: true}},
-			silence:  []benchmark.Span{{Start: 50, End: 85, Reason: "checked silence control"}},
+			silence:  []benchmark.Span{{Start: 50, End: 85, Reason: "silence control"}},
 		},
 		{
 			code: "C1", group: "C", split: "dev", format: "m4a", dur: 75, speakers: 2,

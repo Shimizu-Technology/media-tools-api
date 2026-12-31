@@ -164,6 +164,17 @@ class TestSpeech156GeneratorSafety(unittest.TestCase):
             self.assertFalse((real_dir / "brand-new-child").exists())
             self.assertEqual(sentinel.read_text(encoding="utf-8"), "safe\n")
 
+    def test_rejects_symlink_after_missing_component_is_normalized(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            target = base / "target"
+            target.mkdir()
+            (base / "link").symlink_to(target)
+            masked = base / "missing" / ".." / "link" / "pack"
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                GEN.generate_pack(masked, synth=StubSynthesizer())
+            self.assertFalse((target / "pack").exists())
+
     def test_rejects_any_git_checkout_dir_or_worktree_file(self) -> None:
         with tempfile.TemporaryDirectory(prefix="speech156-safety-") as tmp:
             tmp_path = Path(tmp)
@@ -304,7 +315,8 @@ class TestSpeech156GeneratorPackAndInvariants(unittest.TestCase):
             retry_view = invoke("show", "--candidate", "control-exact", "--sample", "A2")
             self.assertIn("elapsed 8.250s  extra processing 1.250s", retry_view)
             report = out / "report.json"
-            invoke("run", "--split", "all", "--unseal-heldout", "--json", str(report))
+            output = invoke("run", "--split", "all", "--unseal-heldout", "--json", str(report))
+            self.assertIn("extra 1.250s", output)
             data = json.loads(report.read_text())
             self.assertEqual(len(data["runs"]), 36)
             splits = {sp["split"]: sp for sp in data["splits"]}

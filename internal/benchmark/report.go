@@ -520,7 +520,7 @@ func (r *Report) WriteText(dst io.Writer) error {
 			fmt.Fprintf(w, "- %s  pinned %s@%s  actual %s\n", c.ID, c.PinnedModel, c.PinnedVersion, strings.Join(orNone(c.ActualModels), ", "))
 			fmt.Fprintf(w, "    total %.1f  eligible %v  complete %v  first-pass %d/%d  eventual %d/%d  failed %d  ambiguous %d  absent %d  duplicates %d\n",
 				c.Total, c.Eligible, c.Complete, c.FirstPass, c.Runs, c.Eventual, c.Runs, c.Failed, c.Ambiguous, c.Absent, c.Duplicates)
-			fmt.Fprintf(w, "    timing n=%d median %.1fs p90 %.1fs max %.1fs  extra %.1fs  cost %s\n",
+			fmt.Fprintf(w, "    timing n=%d median %.1fs p90 %.1fs max %.1fs  extra %.3fs  cost %s\n",
 				c.Timing.N, c.Timing.MedianSec, c.Timing.P90Sec, c.Timing.MaxSec, c.ExtraSec, cost)
 			var failures []string
 			for category, count := range c.FailedAttempts {
