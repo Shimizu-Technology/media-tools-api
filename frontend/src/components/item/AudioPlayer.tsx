@@ -137,26 +137,32 @@ export function AudioPlayer({ src, fallbackDuration, waveform, handleRef, onExpi
     onPlaybackError?.();
   }
 
+  // Citations and the scrubber must update the same target, including
+  // while the media element still has metadata for a failed URL.
+  const seek = useCallback((seconds: number, play = true) => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    const target = clampSeekTarget(seconds);
+    if (retryPosition.current !== null && !refreshInFlightRef.current) {
+      retryPosition.current = target;
+      setTime(target);
+      return;
+    }
+    setPlaybackError('');
+    if (audio.readyState >= 1 && !refreshInFlightRef.current) {
+      applyImmediateSeek(audio, target, play);
+      return;
+    }
+    // Before metadata loads, browsers ignore or clamp currentTime to 0.
+    pendingSeekRef.current = { seconds: target, play };
+    setTime(target);
+    if (audio.networkState === 0 && !refreshInFlightRef.current) audio.load();
+  }, [applyImmediateSeek]);
+
   useEffect(() => {
-    handleRef.current = {
-      seek: (seconds, play = true) => {
-        const audio = audioRef.current;
-        if (!audio) return;
-        const target = clampSeekTarget(seconds);
-        setPlaybackError('');
-        if (audio.readyState >= 1 && !refreshInFlightRef.current) {
-          applyImmediateSeek(audio, target, play);
-          return;
-        }
-        // Before metadata loads, browsers ignore or clamp currentTime=target to 0.
-        // Queue the seek so loadedmetadata/canplay lands on the exact range start.
-        pendingSeekRef.current = { seconds: target, play };
-        setTime(target);
-        if (audio.networkState === 0 && !refreshInFlightRef.current) audio.load();
-      },
-    };
+    handleRef.current = { seek };
     return () => { handleRef.current = null; };
-  }, [applyImmediateSeek, handleRef]);
+  }, [seek, handleRef]);
 
   // As many bars as fit, so a phone and a wide window both read cleanly.
   useEffect(() => {
@@ -194,18 +200,7 @@ export function AudioPlayer({ src, fallbackDuration, waveform, handleRef, onExpi
   const total = duration || fallbackDuration || 0;
   const position = Math.min(time, total || 1);
 
-  const seekTo = (seconds: number) => {
-    const audio = audioRef.current;
-    if (!audio) return;
-    setPlaybackError('');
-    if (audio.readyState >= 1 && !refreshInFlightRef.current) {
-      applyImmediateSeek(audio, seconds, false);
-    } else {
-      const target = clampSeekTarget(seconds);
-      pendingSeekRef.current = { seconds: target, play: false };
-      setTime(target);
-    }
-  };
+  const seekTo = (seconds: number) => seek(seconds, false);
 
   const seekToPointer = (clientX: number) => {
     const rect = surfaceRef.current?.getBoundingClientRect();

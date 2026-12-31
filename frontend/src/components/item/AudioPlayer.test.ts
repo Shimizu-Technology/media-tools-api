@@ -248,6 +248,40 @@ describe('AudioPlayer recovery and lifecycle regressions', () => {
     expect(onExpired).toHaveBeenCalledTimes(2);
   });
 
+  it.each(['citation', 'scrubber'])('keeps the latest %s seek through repeated signing failures', async (source) => {
+    dom = createTestDom();
+    const src = 'https://example.test/audio.wav';
+    const handleRef: MutableRefObject<PlayerHandle | null> = { current: null };
+    const onExpired = vi.fn<() => Promise<AudioExpiredResult>>()
+      .mockResolvedValueOnce({ status: 'failed' })
+      .mockResolvedValueOnce({ status: 'failed' })
+      .mockResolvedValueOnce({ status: 'refreshed', url: src });
+    await dom.render(createElement(AudioPlayer, { src, fallbackDuration: 90, handleRef, onExpired }));
+    const audio = dom.container.querySelector('audio')!;
+    Object.defineProperty(audio, 'readyState', { value: 1 });
+    audio.currentTime = 18;
+    await act(async () => { audio.dispatchEvent(new Event('error')); });
+    const play = dom.container.querySelector<HTMLButtonElement>('[aria-label="Play recording"]')!;
+    const slider = dom.container.querySelector<HTMLInputElement>('input[type=range]')!;
+    await act(async () => {
+      if (source === 'citation') {
+        handleRef.current!.seek(42);
+      } else {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(slider, '42');
+        slider.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    });
+    expect(dom.play).not.toHaveBeenCalled();
+    expect(slider.value).toBe('42');
+    expect(dom.container.textContent).toContain('Press Play to try again');
+    await act(async () => { play.click(); });
+    await act(async () => { play.click(); });
+    await act(async () => { audio.dispatchEvent(new Event('loadedmetadata')); });
+    expect(audio.currentTime).toBe(42);
+    expect(dom.play).toHaveBeenCalledOnce();
+    expect(onExpired).toHaveBeenCalledTimes(3);
+  });
+
   it('ignores stale onExpired results after unmount so cross-route switches never leak errors', async () => {
     dom = createTestDom();
     const handleRef: MutableRefObject<PlayerHandle | null> = { current: null };
