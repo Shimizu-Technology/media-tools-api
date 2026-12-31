@@ -26,10 +26,14 @@ export function itemTypeLabel(itemType: LibraryItem['item_type'] | ItemDetailTyp
  * Status only shows when something needs attention or is still moving. A
  * finished item shows nothing at all.
  */
-export function itemAttention(item: Pick<LibraryItem, 'item_type' | 'status' | 'summary_status' | 'word_count'>): { kind: 'processing' | 'failed'; label: string } | null {
+export function itemAttention(item: Pick<LibraryItem, 'item_type' | 'status' | 'summary_status' | 'word_count'> & Partial<Pick<LibraryItem, 'coverage'>>): { kind: 'processing' | 'failed'; label: string } | null {
   if (item.status === 'failed') {
     // A failed or rejected retry keeps the earlier words, matching the detail page (#150).
-    if (item.item_type === 'audio' && item.word_count > 0) return { kind: 'failed', label: 'Earlier transcript kept' };
+    // Collection rows carry no word count, so the server's coverage for the
+    // kept version ("complete" or "partial") counts too; a failure with no
+    // words reports "unknown".
+    const keptCoverage = item.coverage?.status === 'complete' || item.coverage?.status === 'partial';
+    if (item.item_type === 'audio' && (item.word_count > 0 || keptCoverage)) return { kind: 'failed', label: 'Earlier transcript kept' };
     return { kind: 'failed', label: item.item_type === 'audio' ? 'Transcription failed' : item.item_type === 'pdf' ? 'Could not read this PDF' : 'Could not get the transcript' };
   }
   if (item.status !== 'pending' && item.status !== 'processing') return null;

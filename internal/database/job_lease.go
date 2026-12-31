@@ -328,7 +328,7 @@ func (db *DB) CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome(
 	if strings.TrimSpace(prior.TranscriptText) != "" {
 		var priorSegments []models.MediaSegment
 		if err := tx.SelectContext(ctx, &priorSegments, `
-			SELECT start_ms, end_ms FROM media_segments
+			SELECT start_ms, end_ms, text FROM media_segments
 			WHERE item_type = 'audio' AND item_id = $1`, audio.ID); err != nil {
 			return AudioCompletionOutcome{}, fmt.Errorf("load prior audio segments: %w", err)
 		}
@@ -573,7 +573,7 @@ func (db *DB) FailAudioTranscriptionAfterProcessingErrorWithLeaseSnapshot(
 		UPDATE audio_transcriptions
 		SET status = 'failed',
 			error_message = CASE
-				WHEN transcript_text <> '' AND POSITION('earlier transcript' IN LOWER($2)) = 0
+				WHEN btrim(transcript_text, E' \t\n\r') <> '' AND POSITION('earlier transcript' IN LOWER($2)) = 0
 					THEN TRIM($2) || ' Your earlier transcript was kept.'
 				ELSE $2
 			END,

@@ -220,7 +220,7 @@ func (db *DB) CancelAudioTranscriptionForActor(ctx context.Context, id string, u
 		UPDATE audio_transcriptions
 		SET status = 'failed',
 			error_message = CASE
-				WHEN transcript_text <> '' THEN 'Processing was stopped. Your earlier transcript was kept.'
+				WHEN btrim(transcript_text, E' \t\n\r') <> '' THEN 'Processing was stopped. Your earlier transcript was kept.'
 				ELSE $4
 			END,
 			processing_stage = 'failed',

@@ -384,6 +384,11 @@ func runAudioReplacementCoverageSuite(t *testing.T, db *DB) {
 		if len(contents) != 1 || contents[0].ItemID != audioID || contents[0].Text != v1.TranscriptText {
 			t.Fatalf("collection evidence dropped the kept transcript: %+v", contents)
 		}
+		listed, err := db.GetCollectionItems(ctx, collection.ID, &userID, nil)
+		must(err)
+		if len(listed) != 1 || listed[0].ItemStatus != "failed" || listed[0].Coverage == nil || listed[0].Coverage.Status != "complete" {
+			t.Fatalf("collection row must report the kept transcript's coverage: %+v", listed)
+		}
 
 		// A queued title job is held by its writer, which will then wait for
 		// the audio row. Publication must release that row between its
@@ -514,6 +519,88 @@ func runAudioReplacementCoverageSuite(t *testing.T, db *DB) {
 			_, err := db.RejectAudioReplacementWithLease(ctx, lease, audioID, models.EmptyReplacementReason)
 			must(err)
 		})
+	})
+
+	// 3c. A lease that runs out while publication waits on a derivative job
+	// trips the database fence on the transcript write. That must surface as
+	// ErrJobLeaseLost, so the worker stands down instead of reporting a save
+	// failure, and the earlier transcript stays.
+	t.Run("lease_expiring_during_publication_reports_lease_lost", func(t *testing.T) {
+		audioID := insertTestAudioCtx(ctx, t, db, "pending")
+		_, err := db.ExecContext(ctx, `UPDATE audio_transcriptions SET user_id=$2, audio_s3_key='recordings/expiry.m4a', audio_s3_status='uploaded' WHERE id=$1`, audioID, userID)
+		must(err)
+		lease1 := claimAudioLeaseForTestCtx(ctx, t, db, audioID, "x1/"+uuid.NewString())
+		_, started, err := db.StartAudioTranscription(ctx, lease1, audioID)
+		must(err)
+		if !started {
+			t.Fatal("start x1")
+		}
+		s0, e0 := int64(0), int64(10000)
+		v1 := &models.AudioTranscription{
+			ID: audioID, Duration: 10, Language: "en",
+			TranscriptText: "Earlier words that must survive a lost lease.", WordCount: 8,
+			Status: "completed", ProcessingStage: "completed", ProcessingProgress: 100,
+			OmittedRanges: json.RawMessage(`[]`), FormattingStatus: "none",
+		}
+		out, err := db.CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome(ctx, lease1, v1, []models.MediaSegment{
+			{StartMS: &s0, EndMS: &e0, Text: v1.TranscriptText},
+		})
+		must(err)
+		if !out.Published {
+			t.Fatal("initial publish failed")
+		}
+
+		leaseV2 := startRetry(audioID, "x2-expire")
+		var titleJobID string
+		must(db.QueryRowContext(ctx, `INSERT INTO background_jobs(job_type,resource_id,payload) VALUES ('audio_summary',$1,'{"title_source":"fixture"}') RETURNING id`, audioID).Scan(&titleJobID))
+		writer, err := db.BeginTxx(ctx, nil)
+		must(err)
+		defer func() {
+			if err := writer.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+				t.Errorf("roll back title writer: %v", err)
+			}
+		}()
+		_, err = writer.ExecContext(ctx, `SELECT id FROM background_jobs WHERE id=$1 FOR UPDATE`, titleJobID)
+		must(err)
+		// The lease is still valid when publication locks it, then runs out
+		// while revocation retries against the held title job.
+		_, err = db.ExecContext(ctx, `UPDATE background_jobs SET lease_expires_at = clock_timestamp() + INTERVAL '300 milliseconds' WHERE id=$1`, leaseV2.JobID)
+		must(err)
+
+		contended := make(chan struct{})
+		var contendedOnce sync.Once
+		testHookAfterRevokeContention = func() { contendedOnce.Do(func() { close(contended) }) }
+		defer func() { testHookAfterRevokeContention = nil }()
+		done := make(chan error, 1)
+		v2 := *v1
+		v2.TranscriptText = "Replacement words written after the lease ran out."
+		v2.WordCount = 8
+		go func() {
+			_, err := db.CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome(ctx, leaseV2, &v2, []models.MediaSegment{
+				{StartMS: &s0, EndMS: &e0, Text: v2.TranscriptText},
+			})
+			done <- err
+		}()
+		select {
+		case <-contended:
+		case err := <-done:
+			t.Fatalf("publication finished before meeting the held title job: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		// Hold the title job until the lease has expired, then let
+		// revocation finish so the transcript write meets the fence.
+		time.Sleep(600 * time.Millisecond)
+		must(writer.Commit())
+		err = <-done
+		if !errors.Is(err, ErrJobLeaseLost) {
+			t.Fatalf("publication after lease expiry returned %v, want ErrJobLeaseLost", err)
+		}
+		got, err := db.GetAudioTranscription(ctx, audioID)
+		must(err)
+		if got.TranscriptText != v1.TranscriptText {
+			t.Fatalf("expired lease replaced the earlier transcript: %q", got.TranscriptText)
+		}
 	})
 
 	// 3. In-flight failure, cancellation, stale lease, and deletion preserve invariants.

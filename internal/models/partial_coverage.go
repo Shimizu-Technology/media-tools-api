@@ -155,14 +155,19 @@ func FormatRangeClock(seconds float64) string {
 
 // EffectiveCoverage derives the TranscriptCoverage for an AudioTranscription.
 func (a AudioTranscription) EffectiveCoverage() TranscriptCoverage {
-	status := a.Status
-	// A failed, stopped or rejected retry keeps the earlier transcript and its
-	// stored warning and ranges, so report that version's coverage instead of
-	// "unknown" (#150). The item status itself stays failed.
-	if status == "failed" && a.HasUsableTranscript() {
-		status = "completed"
-	}
+	status := keptTranscriptCoverageStatus(a.Status, a.HasUsableTranscript())
 	return BuildTranscriptCoverage(a.ID, status, a.QualityWarning, a.OmittedRanges)
+}
+
+// keptTranscriptCoverageStatus reports a failed, stopped or rejected retry
+// that kept its earlier transcript as that version's coverage instead of
+// "unknown" (#150). The item status itself stays failed. Detail, Library and
+// Collection responses share it so they describe the same row the same way.
+func keptTranscriptCoverageStatus(status string, hasTranscript bool) string {
+	if status == "failed" && hasTranscript {
+		return "completed"
+	}
+	return status
 }
 
 // CompatibilityDisplayTitle returns the decorated display title when the recording
@@ -229,6 +234,9 @@ func (li *LibraryItem) ApplyAudioCoverage() {
 	if status == "" {
 		status = li.Status
 	}
+	// Library rows carry no transcript text; word_count is the stored count
+	// of the kept transcript and stays 0 when no attempt ever produced words.
+	status = keptTranscriptCoverageStatus(status, li.WordCount > 0)
 	cov := BuildTranscriptCoverage(li.ID, status, li.QualityWarning, li.OmittedRanges)
 	li.Coverage = &cov
 	li.CanonicalTitle = li.Title
@@ -240,12 +248,14 @@ func (li *LibraryItem) ApplyAudioCoverage() {
 }
 
 // ApplyAudioCoverage populates additive coverage and compatibility display title
-// on a CollectionItem representing an audio recording.
-func (ci *CollectionItem) ApplyAudioCoverage(qualityWarning string, omittedRaw json.RawMessage) {
+// on a CollectionItem representing an audio recording. hasTranscript reports
+// whether the row still holds non-blank transcript text.
+func (ci *CollectionItem) ApplyAudioCoverage(qualityWarning string, omittedRaw json.RawMessage, hasTranscript bool) {
 	if ci == nil || ci.ItemType != "audio" {
 		return
 	}
-	cov := BuildTranscriptCoverage(ci.ItemID, ci.ItemStatus, qualityWarning, omittedRaw)
+	status := keptTranscriptCoverageStatus(ci.ItemStatus, hasTranscript)
+	cov := BuildTranscriptCoverage(ci.ItemID, status, qualityWarning, omittedRaw)
 	ci.Coverage = &cov
 	ci.CanonicalTitle = ci.ItemTitle
 	if cov.IsPartial {

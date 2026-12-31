@@ -862,7 +862,7 @@ func failJobResource(ctx context.Context, tx *sqlx.Tx, kind, id, message string)
 			SET status='failed', processing_stage=$3, processing_progress=100,
 				`+settleFormattingAfterFailedAttempt+`,
 				error_message=CASE
-					WHEN transcript_text <> '' AND $3 <> 'invalid_source' AND POSITION('earlier transcript' IN LOWER($2)) = 0
+					WHEN btrim(transcript_text, E' \t\n\r') <> '' AND $3 <> 'invalid_source' AND POSITION('earlier transcript' IN LOWER($2)) = 0
 						THEN TRIM($2) || ' Your earlier transcript was kept.'
 					ELSE $2
 				END

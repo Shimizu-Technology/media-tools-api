@@ -268,31 +268,57 @@ func TestEffectiveCoverageReportsKeptTranscript(t *testing.T) {
 }
 
 func TestEvaluateSpeechRetention(t *testing.T) {
-	seg := func(startS, endS float64) MediaSegment {
+	// words returns n placeholder words.
+	words := func(n int) string { return strings.TrimSpace(strings.Repeat("word ", n)) }
+	textSeg := func(startS, endS float64, text string) MediaSegment {
 		a, b := int64(startS*1000), int64(endS*1000)
-		return MediaSegment{StartMS: &a, EndMS: &b}
+		return MediaSegment{StartMS: &a, EndMS: &b, Text: text}
 	}
-	// Earlier: continuous speech across a minute with short natural pauses.
+	// seg is speech at a conversational 1.5 words per second.
+	seg := func(startS, endS float64) MediaSegment {
+		return textSeg(startS, endS, words(int((endS-startS)*1.5)))
+	}
+	// Earlier: continuous speech across a minute with short natural pauses
+	// (78 words).
 	prior := []MediaSegment{seg(0, 9), seg(10, 19.5), seg(21, 30), seg(31, 40), seg(42, 50), seg(51, 60)}
+	// Many short losses: 100s of steady speech at 2.4 words per second.
+	steady := make([]MediaSegment, 0, 20)
+	for i := 0; i < 20; i++ {
+		steady = append(steady, textSeg(float64(i*5), float64(i*5+5), words(12)))
+	}
+	holes := make([]MediaSegment, 0, 10)
+	for i := 0; i < 10; i++ {
+		holes = append(holes, seg(float64(i*10), float64(i*10+3)))
+	}
+	// An earlier segment stretched over 17s of silence, and an earlier
+	// "Thank you." hallucination over 30s of music.
+	stretched := []MediaSegment{textSeg(0, 20, "Okay so let's start the meeting now."), textSeg(20, 30, words(15))}
+	hallucinated := []MediaSegment{textSeg(0, 10, words(20))}
+	for i := 0; i < 6; i++ {
+		hallucinated = append(hallucinated, textSeg(10+float64(i*5), 15+float64(i*5), "Thank you."))
+	}
+	hallucinated = append(hallucinated, textSeg(40, 50, words(20)))
 	for _, tc := range []struct {
 		name       string
 		priorWords int
+		prior      []MediaSegment
 		segments   []MediaSegment
 		words      int
 		accept     bool
 		reasonHas  string
 	}{
-		{"same speech with shifted boundaries", 84, []MediaSegment{seg(0.4, 8.6), seg(10.5, 20), seg(20.8, 29.2), seg(31.5, 40.4), seg(41.2, 49.6), seg(51.3, 59.7)}, 80, true, ""},
-		{"loop cleanup left one real segment", 84, []MediaSegment{seg(0, 5)}, 9, false, "0:05–1:00"},
-		{"single word", 84, []MediaSegment{seg(0, 0.6)}, 1, false, "left out speech"},
-		{"middle section lost", 84, []MediaSegment{seg(0, 19.5), seg(42, 60)}, 70, false, "0:19–0:42"},
-		{"short gap within tolerance", 84, []MediaSegment{seg(0, 30), seg(36, 60)}, 78, true, ""},
-		{"untimed candidate with far fewer words", 84, nil, 30, false, "30 words where your earlier transcript had 84"},
-		{"untimed candidate with similar words", 84, nil, 70, true, ""},
-		{"tiny earlier transcript", 4, nil, 1, true, ""},
+		{"same speech with shifted boundaries", 78, prior, []MediaSegment{seg(0.4, 8.6), seg(10.5, 20), seg(20.8, 29.2), seg(31.5, 40.4), seg(41.2, 49.6), seg(51.3, 59.7)}, 76, true, ""},
+		{"loop cleanup left one real segment", 78, prior, []MediaSegment{seg(0, 5)}, 9, false, "0:05–1:00"},
+		{"single word", 78, prior, []MediaSegment{seg(0, 0.6)}, 1, false, "left out speech"},
+		{"middle section lost", 78, prior, []MediaSegment{seg(0, 19.5), seg(42, 60)}, 70, false, "0:19–0:42"},
+		{"short gap within tolerance", 78, prior, []MediaSegment{seg(0, 30), seg(36, 60)}, 72, true, ""},
+		{"many short losses add up", 240, steady, holes, 130, false, "left out speech"},
+		{"tighter timestamps around stretched silence", 22, stretched, []MediaSegment{textSeg(0, 3, "Okay so let's start the meeting now."), textSeg(20, 30, words(15))}, 22, true, ""},
+		{"retry drops a hallucination over music", 52, hallucinated, []MediaSegment{textSeg(0, 10, words(20)), textSeg(40, 50, words(20))}, 40, true, ""},
+		{"untimed candidate replacing timed segments", 78, prior, nil, 70, false, "without timestamps"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := EvaluateSpeechRetention(tc.priorWords, prior, tc.words, tc.segments)
+			got := EvaluateSpeechRetention(tc.priorWords, tc.prior, tc.words, tc.segments)
 			if got.Accepted != tc.accept {
 				t.Fatalf("accepted = %v, want %v (%s)", got.Accepted, tc.accept, got.Reason)
 			}
@@ -307,5 +333,11 @@ func TestEvaluateSpeechRetention(t *testing.T) {
 	// An earlier transcript without timestamps falls back to word counts.
 	if got := EvaluateSpeechRetention(84, nil, 9, []MediaSegment{seg(0, 5)}); got.Accepted {
 		t.Fatalf("untimed earlier transcript accepted a 9-word replacement")
+	}
+	if got := EvaluateSpeechRetention(84, nil, 70, nil); !got.Accepted {
+		t.Fatalf("untimed earlier transcript rejected a similar untimed replacement: %s", got.Reason)
+	}
+	if got := EvaluateSpeechRetention(4, nil, 1, nil); !got.Accepted {
+		t.Fatalf("tiny earlier transcript rejected: %s", got.Reason)
 	}
 }
