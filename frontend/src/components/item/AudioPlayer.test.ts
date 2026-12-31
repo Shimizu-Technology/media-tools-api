@@ -112,6 +112,44 @@ describe('AudioPlayer recovery and lifecycle regressions', () => {
     expect(dom.container.textContent).toContain('could not be played');
   });
 
+  it('stops on corrupt frames even after playback has started', async () => {
+    dom = createTestDom();
+    const src = 'https://example.test/broken.wav';
+    const onExpired = vi.fn(async (): Promise<AudioExpiredResult> => ({ status: 'refreshed', url: src }));
+    const onPlaybackError = vi.fn();
+    await dom.render(createElement(AudioPlayer, { src, handleRef: { current: null }, onExpired, onPlaybackError }));
+    const audio = dom.container.querySelector('audio')!;
+    Object.defineProperty(audio, 'error', { value: { code: 3 } });
+    await act(async () => {
+      audio.currentTime = 30;
+      audio.dispatchEvent(new Event('playing'));
+      audio.dispatchEvent(new Event('error'));
+    });
+    expect(onExpired).not.toHaveBeenCalled();
+    expect(onPlaybackError).toHaveBeenCalledOnce();
+  });
+
+  it('allows one refresh per signed-link lifetime even if playing fires between errors', async () => {
+    dom = createTestDom();
+    const src = 'https://example.test/audio.wav';
+    const onExpired = vi.fn(async (): Promise<AudioExpiredResult> => ({ status: 'refreshed', url: src }));
+    const onPlaybackError = vi.fn();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    await dom.render(createElement(AudioPlayer, { src, handleRef: { current: null }, onExpired, onPlaybackError }));
+    const audio = dom.container.querySelector('audio')!;
+    const fail = () => act(async () => {
+      audio.dispatchEvent(new Event('playing'));
+      audio.dispatchEvent(new Event('error'));
+    });
+    await fail();
+    await fail();
+    expect(onExpired).toHaveBeenCalledOnce();
+    expect(onPlaybackError).toHaveBeenCalledOnce();
+    now.mockReturnValue(1000 + 60 * 60 * 1000);
+    await fail();
+    expect(onExpired).toHaveBeenCalledTimes(2);
+  });
+
   it('marks playback failed immediately when onExpired fails instead of deadlocking', async () => {
     dom = createTestDom();
     const handleRef: MutableRefObject<PlayerHandle | null> = { current: null };

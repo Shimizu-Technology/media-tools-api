@@ -12,6 +12,9 @@ export type AudioExpiredResult =
   | { status: 'refreshed'; url: string }
   | { status: 'failed' };
 
+// GetAudioPlaybackURL signs links for 60 minutes. Brief playback after a
+// refresh does not mean the same broken byte range is safe to fetch again.
+const PLAYBACK_LINK_LIFETIME_MS = 60 * 60 * 1000;
 const SPEEDS = [1, 1.25, 1.5, 2, 0.75];
 const BAR_SPACING_PX = 5;
 const TOUCH_SLOP_PX = 6;
@@ -34,7 +37,7 @@ export function AudioPlayer({ src, fallbackDuration, waveform, handleRef, onExpi
 }) {
   const audioRef = useRef<HTMLAudioElement>(null);
   const pendingSeekRef = useRef<PendingSeek | null>(null);
-  const retriedExpiredRef = useRef(false);
+  const nextRefreshAt = useRef(0);
   const refreshInFlightRef = useRef(false);
   const surfaceRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{ startX: number; touch: boolean; moved: boolean } | null>(null);
@@ -75,8 +78,12 @@ export function AudioPlayer({ src, fallbackDuration, waveform, handleRef, onExpi
   async function handleAudioError() {
     const audio = audioRef.current;
     if (!audio || refreshInFlightRef.current) return;
-    if (!retriedExpiredRef.current) {
-      retriedExpiredRef.current = true;
+    // Aborts and decode errors cannot be fixed by signing another URL.
+    // Browsers report HTTP failures as network or unsupported source errors.
+    const code = audio.error?.code;
+    const now = Date.now();
+    if (code !== 1 && code !== 3 && now >= nextRefreshAt.current) {
+      nextRefreshAt.current = now + PLAYBACK_LINK_LIFETIME_MS;
       refreshInFlightRef.current = true;
       // Save the seek before asking for a new source. Even a cached response
       // can deliver metadata before a React effect watching src would run.
@@ -219,9 +226,6 @@ export function AudioPlayer({ src, fallbackDuration, waveform, handleRef, onExpi
         src={src}
         preload="metadata"
         onPlay={(event) => { setPlaying(true); setPlaybackError(''); onTime?.(event.currentTarget.currentTime, true); }}
-        // A broken file may repeatedly expose metadata and then fail to
-        // decode. Only successful playback earns a new recovery attempt.
-        onPlaying={() => { retriedExpiredRef.current = false; }}
         onPause={(event) => { setPlaying(false); onTime?.(event.currentTarget.currentTime, false); }}
         onEnded={() => setPlaying(false)}
         onTimeUpdate={(event) => { setTime(event.currentTarget.currentTime); onTime?.(event.currentTarget.currentTime, !event.currentTarget.paused); }}
