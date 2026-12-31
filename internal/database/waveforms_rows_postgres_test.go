@@ -317,17 +317,22 @@ func TestLibraryCoverageWhileSummarizing(t *testing.T) {
 
 func TestLibraryRetryRequiresStoredValidAudio(t *testing.T) {
 	db := openPostgresIntegrationDB(t)
-	user := insertAIReportUser(t, db)
-	id := insertTestAudio(t, db, "failed")
 	for _, tc := range []struct {
 		key, stage string
 		blocked    bool
 	}{
 		{"", "failed", true}, {"saved", "invalid_source", true}, {"saved", "failed", false},
 	} {
-		if _, err := db.Exec("UPDATE audio_transcriptions SET user_id=$1, audio_s3_status='uploaded',audio_s3_key=$2, processing_stage=$3 WHERE id=$4", user, tc.key, tc.stage, id); err != nil {
+		// Seed each terminal state directly. A finished recording rejects
+		// progress changes from workers without a current claim.
+		user := insertAIReportUser(t, db)
+		id := uuid.NewString()
+		if _, err := db.Exec(`INSERT INTO audio_transcriptions
+            (id, user_id, filename, original_name, status, audio_s3_status, audio_s3_key, processing_stage)
+            VALUES ($1, $2, $3, 'fixture.wav', 'failed', 'uploaded', $4, $5)`, id, user, id+".wav", tc.key, tc.stage); err != nil {
 			t.Fatal(err)
 		}
+		cleanupLeaseFixture(t, db, `DELETE FROM audio_transcriptions WHERE id=$1`, id)
 		items, _, err := db.ListLibraryItems(context.Background(), models.LibraryListParams{UserID: &user})
 		if err != nil || len(items) != 1 || items[0].AudioRetryBlocked != tc.blocked {
 			t.Fatalf("key=%q stage=%q rows=%+v err=%v", tc.key, tc.stage, items, err)
