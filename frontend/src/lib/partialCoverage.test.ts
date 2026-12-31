@@ -144,6 +144,7 @@ describe('partialCoverage', () => {
   it('blocks one-tap retry for partial items and items with existing results, while keeping safe retries for ordinary failures', () => {
     // Ordinary failed recording with no existing results -> safe to retry
     expect(evaluateAudioRetry(baseAudio)).toEqual({ allowed: true });
+    expect(evaluateAudioRetry({ ...baseAudio, audio_s3_key: '', audio_s3_status: 'uploaded' }).allowed).toBe(false);
 
     // Partial completed recording -> blocked
     const partialCompleted = evaluateAudioRetry({
@@ -191,6 +192,7 @@ describe('partialCoverage', () => {
 
   it('guards Library and Home quick retry against partial or existing-result audio rows', () => {
     expect(canQuickRetryLibraryAudio(baseLibraryAudio)).toBe(true);
+    expect(canQuickRetryLibraryAudio({ ...baseLibraryAudio, audio_retry_blocked: true })).toBe(false);
     expect(canQuickRetryLibraryAudio({ ...baseLibraryAudio, quality_warning: 'Missing range' })).toBe(false);
     expect(canQuickRetryLibraryAudio({ ...baseLibraryAudio, omitted_ranges: [{ start: 5, end: 10 }] })).toBe(false);
     expect(canQuickRetryLibraryAudio({ ...baseLibraryAudio, word_count: 42 })).toBe(false);

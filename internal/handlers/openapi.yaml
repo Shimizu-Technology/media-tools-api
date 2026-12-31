@@ -92,6 +92,7 @@ components:
         id: {type: string, format: uuid}
         item_type: {type: string, enum: [audio, youtube, pdf]}
         title: {type: string}
+        audio_retry_blocked: {type: boolean, description: Failed recording has an invalid or unavailable source.}
         canonical_title: {type: string, description: Stored canonical title without compatibility partial-transcript display decoration (audio items).}
         quality_warning: {type: string, description: Stored partial transcript warning for audio items when present.}
         omitted_ranges:

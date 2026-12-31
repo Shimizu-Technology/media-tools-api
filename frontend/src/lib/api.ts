@@ -403,6 +403,7 @@ export interface LibraryItem {
   item_type: 'youtube' | 'audio' | 'pdf';
   title: string;
   canonical_title?: string;
+  audio_retry_blocked?: boolean;
   subtitle: string;
   status: string;
   word_count: number;

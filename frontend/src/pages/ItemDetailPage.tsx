@@ -680,7 +680,7 @@ function PartialCoverageBanner({
         {ranges.length > 0 ? (
           <div className="mt-3">
             <p className="text-meta font-semibold text-text-secondary">
-              {canSeek ? 'Missing sections (select a range to listen):' : 'Missing sections:'}
+              {canSeek ? 'Select a missing section to listen' : 'Missing sections'}
             </p>
             <div data-scroll-row className="no-scrollbar -mx-1 mt-1.5 flex flex-nowrap items-center gap-2 overflow-x-auto px-1">
               {ranges.map((range, index) => {

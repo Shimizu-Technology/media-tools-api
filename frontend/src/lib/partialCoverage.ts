@@ -141,7 +141,7 @@ export function hasExistingAudioResults(item: ExistingResultCandidate | null | u
  */
 export function canQuickRetryLibraryAudio(item: LibraryItem | null | undefined): boolean {
   if (!item || item.item_type !== 'audio' || item.status !== 'failed') return false;
-  if (isPartialItem(item) || hasExistingAudioResults(item)) return false;
+  if (item.audio_retry_blocked || isPartialItem(item) || hasExistingAudioResults(item)) return false;
   if (item.summary_status === 'pending' || item.summary_status === 'processing') return false;
   return true;
 }
@@ -159,7 +159,7 @@ export function evaluateAudioRetry(audio: AudioTranscription | null | undefined)
   if (isPartialItem(audio) || hasExistingAudioResults(audio)) {
     return {
       allowed: false,
-      reason: 'One-tap re-transcription is unavailable for recordings with existing transcript or summary results because starting over would replace the current transcript, summary, and conversation.',
+      reason: 'Retry is off because it could replace your transcript, summary and conversation.',
     };
   }
   if (audio.summary_status === 'pending' || audio.summary_status === 'processing') {
@@ -174,7 +174,7 @@ export function evaluateAudioRetry(audio: AudioTranscription | null | undefined)
       reason: 'This recording file could not be read as valid audio, so retrying it automatically will not succeed.',
     };
   }
-  if (audio.audio_s3_status === 'not_configured' || audio.audio_s3_status === 'failed' || (!audio.audio_s3_key && audio.audio_s3_status !== 'uploaded')) {
+  if (audio.audio_s3_status === 'not_configured' || audio.audio_s3_status === 'failed' || !audio.audio_s3_key) {
     return {
       allowed: false,
       reason: 'The saved audio file is unavailable for this recording, so it cannot be retried automatically.',

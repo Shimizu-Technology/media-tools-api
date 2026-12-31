@@ -180,6 +180,8 @@ func libraryPageQuery(sortDir string) string {
  WHEN 'youtube' THEN (SELECT left(t.transcript_text,4096) FROM transcripts t WHERE t.id=page.id)
  ELSE '' END AS excerpt_fallback,
  COALESCE(a.status::text,'') AS audio_status,
+ COALESCE(a.status='failed' AND (a.processing_stage='invalid_source'
+   OR COALESCE(a.audio_s3_key,'')='' OR a.audio_s3_status IN ('not_configured','failed')), false) AS audio_retry_blocked,
  COALESCE(a.quality_warning,'') AS quality_warning,
  COALESCE(a.omitted_ranges,'[]'::jsonb) AS omitted_ranges,
  COALESCE(a.waveform::text,'')::bytea AS waveform,
