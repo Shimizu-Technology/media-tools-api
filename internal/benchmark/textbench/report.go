@@ -83,6 +83,7 @@ type CandidateSummary struct {
 	HumanReviewComplete    bool                `json:"human_review_complete"`
 	FailedAttempts         map[string]int      `json:"failed_attempts"`
 	Latency                Latency             `json:"latency"`
+	ExtraLowerBound        bool                `json:"extra_processing_is_lower_bound"`
 	ExtraMs                float64             `json:"extra_processing_ms"`
 	CostKnown              bool                `json:"cost_known"`
 	TotalCostMicro         int64               `json:"total_cost_micro_usd"`
@@ -266,6 +267,10 @@ func summarize(m *Manifest, cs *CandidateSummary, inSplit map[string]bool, codes
 			models[run.ActualModel+"@"+run.ActualVersion] = true
 		}
 		cs.ExtraMs += run.ExtraMs
+		cs.ExtraLowerBound = cs.ExtraLowerBound || run.ExtraLowerBound
+		if run.Score != nil && run.Score.ReviewFigure {
+			cs.Flags = append(cs.Flags, fmt.Sprintf("%s repeat %d: verify the figure in the abstention reason", run.CaseCode, run.Repeat))
+		}
 		if run.Attempts > 0 {
 			if run.CostMicro == nil {
 				costKnown = false
@@ -502,6 +507,14 @@ func sortedBoolKeys(m map[string]bool) []string {
 	return out
 }
 
+// FormatExtra shows when missing attempt timings make a sum incomplete.
+func FormatExtra(ms float64, lowerBound bool) string {
+	if lowerBound {
+		return fmt.Sprintf("at least %.0fms (incomplete)", math.Floor(ms))
+	}
+	return fmt.Sprintf("%.0fms", ms)
+}
+
 func usd(micro float64) string { return fmt.Sprintf("$%.7f", micro/1e6) }
 
 func orNone(xs []string) []string {
@@ -539,8 +552,8 @@ func (r *Report) WriteText(dst io.Writer) error {
 				c.Total, c.Eligible, c.Complete, c.FirstPass, c.Runs, c.Eventual, c.Runs, c.Failed, c.Ambiguous, c.Absent)
 			fmt.Fprintf(w, "    abstention correct=%d missed=%d unjustified=%d  human-review pass=%d fail=%d missing=%d\n",
 				c.AbstentionsCorrect, c.AbstentionsMissed, c.AbstentionsUnjustified, c.HumanReviewsPassed, c.HumanReviewsFailed, c.HumanReviewsMissing)
-			fmt.Fprintf(w, "    latency n=%d median %.0fms p90 %.0fms max %.0fms  extra %.0fms  cost %s\n",
-				c.Latency.N, c.Latency.MedianMs, c.Latency.P90Ms, c.Latency.MaxMs, c.ExtraMs, cost)
+			fmt.Fprintf(w, "    latency n=%d median %.0fms p90 %.0fms max %.0fms  extra %s  cost %s\n",
+				c.Latency.N, c.Latency.MedianMs, c.Latency.P90Ms, c.Latency.MaxMs, FormatExtra(c.ExtraMs, c.ExtraLowerBound), cost)
 			var failures []string
 			for cat, cnt := range c.FailedAttempts {
 				failures = append(failures, fmt.Sprintf("%s=%d", cat, cnt))

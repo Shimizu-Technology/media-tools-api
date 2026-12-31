@@ -41,8 +41,8 @@ go run ./internal/benchmark/textbench/testdata/synthetic/gen.go
   Every recorded attempt output must also record `source_sha256` matching the
   case's pinned source digest, or it fails as `input_mismatch` and disqualifies
   the route. Held-out verification, scoring and inspection reject shared item IDs,
-  identical meeting text and identical passages of six or more words across
-  splits. Check shorter overlaps and paraphrases manually.
+  identical meeting text and identical whole segments of six or more words across
+  splits. The match is case and punctuation sensitive. Check partial overlaps and paraphrases manually.
 - **Citations and abstention:** Material claims in summaries and Q&A must cite
   valid supplied evidence segment IDs. Broken IDs, uncited material claims,
   forbidden/superseded citations, leaked partial-status prefixes in titles,
@@ -62,7 +62,7 @@ go run ./internal/benchmark/textbench/testdata/synthetic/gen.go
   Any critical omission also excludes the route. An abstention needs a reason
   and cannot include an answer or other material claims. Screening flags new
   figures in a reason, permitting numbers from the prompt, passages and gap
-  times in minutes and seconds. Reviewers must check their meaning.
+  times in minutes and seconds. Reviewers must check their meaning. An unfamiliar number alone requires inspection. A forbidden claim or failed human review disqualifies the route.
 - **Retention and unavailable routes:** Each candidate records its
   `retention_check` (`zero_data_retention_required`,
   `zero_data_retention_verified`, `direct_fallback_policy`, `policy_ref`).
@@ -72,7 +72,7 @@ go run ./internal/benchmark/textbench/testdata/synthetic/gen.go
 - **Model, latency, and cost integrity:** Unrecorded `actual_model` or
   `actual_version` marks a run `unverified_model`; a mismatch fails as
   `model_substituted`. Unknown cost (`cost_micro_usd: null`) or missing latency
-  marks the candidate incomplete rather than imputing zero.
+  marks the candidate incomplete. When a timing is missing, reported extra processing time is a lower bound.
 - **No production recommendation without live evidence:** Synthetic runs always
   print `SYNTHETIC TEXT FIXTURES - not provider evidence; no production route recommendation`.
   Each ranking describes one split only. Offline replay cannot verify provider

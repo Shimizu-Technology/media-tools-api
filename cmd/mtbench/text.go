@@ -141,13 +141,13 @@ func cmdTextShow(args []string, out io.Writer) error {
 	}
 	cost := "unknown"
 	if r.CostMicro != nil {
-		cost = fmt.Sprintf("$%.5f (all attempts)", float64(*r.CostMicro)/1e6)
+		cost = fmt.Sprintf("$%.7f (all attempts)", float64(*r.CostMicro)/1e6)
 	}
 	lat := "unknown"
 	if r.ElapsedMs != nil {
 		lat = fmt.Sprintf("%.0fms", *r.ElapsedMs)
 	}
-	fmt.Fprintf(out, "latency %s  extra %.0fms  cost %s\n", lat, r.ExtraMs, cost)
+	fmt.Fprintf(out, "latency %s  extra %s  cost %s\n", lat, textbench.FormatExtra(r.ExtraMs, r.ExtraLowerBound), cost)
 	for _, f := range r.Failures {
 		fmt.Fprintf(out, "failed attempt %d: %s\n", f.Attempt, f.Category)
 	}
@@ -211,6 +211,9 @@ func cmdTextShow(args []string, out io.Writer) error {
 		fmt.Fprintf(out, "\nautomated screening: citations=%.1f facts=%.1f (%d/%d) abstention=%.1f\n",
 			r.Score.Categories[textbench.CatCitations], r.Score.Categories[textbench.CatFacts],
 			r.Score.MatchedFacts, r.Score.TotalFacts, r.Score.Categories[textbench.CatAbstention])
+		if r.Score.ReviewFigure {
+			fmt.Fprintln(out, "  Verify the figure in the abstention reason against the source.")
+		}
 		for _, d := range r.Score.Disqualify {
 			fmt.Fprintf(out, "  DISQUALIFIED: %s\n", d)
 		}

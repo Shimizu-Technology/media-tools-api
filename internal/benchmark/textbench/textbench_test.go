@@ -490,15 +490,21 @@ func TestRouteAndTitleChecks(t *testing.T) {
 func TestScreenWrongPayloadAndNovelFigures(t *testing.T) {
 	sp := SourcePack{Prompt: "What was the wind speed at minute 15?", Gaps: []TranscriptGap{{StartMS: 900000, EndMS: 960000}}}
 	ref := Reference{Task: TaskItemQA, ExpectAbstention: true}
-	for reason, want := range map[string]float64{
-		"No measurement at minute 15.":                                       100,
-		"The gap spans 15:00 to 16:00.":                                      100,
-		"Wind was 25 knots at minute 15, but the gap prevents confirmation.": 0,
+	for reason, flag := range map[string]bool{
+		"No measurement at minute 15.":                                       false,
+		"The gap spans 15:00-16:00.":                                         false,
+		"Wind was 25 knots at minute 15, but the gap prevents confirmation.": true,
+		"Neither of the 2 meetings has a measurement.":                       true,
 	} {
 		sc := ScoreCase(sp, ref, TextPayload{Abstained: true, AbstentionReason: reason})
-		if sc.Categories[CatAbstention] != want {
+		if sc.ReviewFigure != flag || len(sc.Disqualify) > 0 {
 			t.Errorf("reason %q scored %+v", reason, sc)
 		}
+	}
+	ref.ForbiddenClaims = []string{"25 knots"}
+	bad := ScoreCase(sp, ref, TextPayload{Abstained: true, AbstentionReason: "Wind was 25 knots."})
+	if len(bad.Disqualify) == 0 || bad.Categories[CatAbstention] != 0 {
+		t.Fatal("confirmed invention escaped screening")
 	}
 	sc := ScoreCase(sp, Reference{Task: TaskSummary}, TextPayload{Answer: &CitedClaim{Text: "An answer."}})
 	if !hasPrefix(sc.Disqualify, "missing_summary") {
@@ -594,5 +600,20 @@ func TestInspectRejectsOverlappingSplits(t *testing.T) {
 	})
 	if _, err := Inspect(m, "baseline-current", cs.Code, 1, true); !errors.Is(err, ErrManifestInvalid) || !strings.Contains(err.Error(), "shares an item") {
 		t.Fatalf("overlap not rejected: %v", err)
+	}
+}
+
+func TestIncompleteExtraProcessingTime(t *testing.T) {
+	m := loadSynthetic(t)
+	dir, _ := copySynthetic(t)
+	m.Dir = dir
+	writeMutatedManifest(t, filepath.Join(dir, "outputs", "baseline-current", "ITEM-QA", "r1-a1.json"), func(doc map[string]any) { delete(doc, "elapsed_ms") })
+	rep, err := Run(m, RunOptions{Split: SplitDev, Clock: fixedClock{testNow}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := rep.Splits[0].Candidates[0]
+	if cs.Complete || !cs.ExtraLowerBound || !strings.Contains(FormatExtra(cs.ExtraMs, cs.ExtraLowerBound), "incomplete") {
+		t.Fatalf("missing timing counted as measured: %+v", cs)
 	}
 }

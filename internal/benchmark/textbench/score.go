@@ -142,6 +142,7 @@ type CaseScore struct {
 	TotalFacts       int                `json:"total_facts"`
 	Critical         []string           `json:"critical,omitempty"`
 	Disqualify       []string           `json:"disqualify,omitempty"`
+	ReviewFigure     bool               `json:"review_abstention_figure,omitempty"`
 	ScreeningNote    string             `json:"screening_note"`
 }
 
@@ -286,7 +287,7 @@ func loadHumanReview(m *Manifest, c *Candidate, run *RunResult) (*HumanReview, e
 // Permit a reason to quote a time or figure in the question or excerpts.
 // Novel numbers in a refusal need scrutiny even if no answer field is set.
 // This lexical check cannot establish what a repeated number refers to.
-var figurePattern = regexp.MustCompile(`[+-]?\p{N}+(?:[.,:]\p{N}+)*`)
+var figurePattern = regexp.MustCompile(`\p{N}+(?:[.,:]\p{N}+)*`)
 
 func novelFigure(sp SourcePack, reason string) bool {
 	known := map[string]bool{}
@@ -372,9 +373,9 @@ func ScoreCase(sp SourcePack, ref Reference, p TextPayload) CaseScore {
 		if strings.TrimSpace(p.AbstentionReason) == "" {
 			sc.Disqualify = append(sc.Disqualify, "abstention_missing_reason")
 		}
-		if novelFigure(sp, p.AbstentionReason) {
-			sc.Disqualify = append(sc.Disqualify, "unsupported_figure_in_abstention")
-		}
+		// A gap time can be expressed in multiple ways. Flag unfamiliar
+		// figures for the mandatory review instead of guessing their meaning.
+		sc.ReviewFigure = novelFigure(sp, p.AbstentionReason)
 		if len(claims) != 0 || p.Answer != nil || p.Summary != nil || strings.TrimSpace(p.Title) != "" {
 			sc.Disqualify = append(sc.Disqualify, "abstention_contains_claim")
 		}

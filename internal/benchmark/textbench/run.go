@@ -56,26 +56,27 @@ type AttemptFailure struct {
 
 // RunResult is one (candidate, case, repeat) result across its attempts.
 type RunResult struct {
-	AttemptSHA256 string           `json:"attempt_sha256,omitempty"`
-	Order         int              `json:"order"`
-	Candidate     string           `json:"candidate"`
-	CaseCode      string           `json:"case_code"`
-	Task          string           `json:"task"`
-	Split         string           `json:"split"`
-	Group         string           `json:"group"`
-	Repeat        int              `json:"repeat"`
-	Status        string           `json:"status"`
-	FirstPass     bool             `json:"first_pass"`
-	Attempts      int              `json:"attempts"`
-	Failures      []AttemptFailure `json:"failures,omitempty"`
-	ElapsedMs     *float64         `json:"elapsed_ms"`
-	ExtraMs       float64          `json:"extra_processing_ms"`
-	CostMicro     *int64           `json:"cost_micro_usd"`
-	ActualModel   string           `json:"actual_model"`
-	ActualVersion string           `json:"actual_version"`
-	Score         *CaseScore       `json:"score,omitempty"`
-	HumanReview   *HumanReview     `json:"human_review,omitempty"`
-	Flags         []string         `json:"flags,omitempty"`
+	AttemptSHA256   string           `json:"attempt_sha256,omitempty"`
+	Order           int              `json:"order"`
+	Candidate       string           `json:"candidate"`
+	CaseCode        string           `json:"case_code"`
+	Task            string           `json:"task"`
+	Split           string           `json:"split"`
+	Group           string           `json:"group"`
+	Repeat          int              `json:"repeat"`
+	Status          string           `json:"status"`
+	FirstPass       bool             `json:"first_pass"`
+	Attempts        int              `json:"attempts"`
+	Failures        []AttemptFailure `json:"failures,omitempty"`
+	ElapsedMs       *float64         `json:"elapsed_ms"`
+	ExtraLowerBound bool             `json:"extra_processing_is_lower_bound"`
+	ExtraMs         float64          `json:"extra_processing_ms"`
+	CostMicro       *int64           `json:"cost_micro_usd"`
+	ActualModel     string           `json:"actual_model"`
+	ActualVersion   string           `json:"actual_version"`
+	Score           *CaseScore       `json:"score,omitempty"`
+	HumanReview     *HumanReview     `json:"human_review,omitempty"`
+	Flags           []string         `json:"flags,omitempty"`
 }
 
 // RunOptions controls an offline text benchmark run.
@@ -231,6 +232,7 @@ func runFixture(m *Manifest, c *Candidate, cs *CaseSpec, repeat int) (runWork, e
 			elapsed = float64(*out.ElapsedMs)
 		} else {
 			timingKnown = false
+			rw.ExtraLowerBound = true
 			rw.Flags = append(rw.Flags, fmt.Sprintf("attempt %d latency absent", attempt))
 		}
 		totalMs += elapsed
