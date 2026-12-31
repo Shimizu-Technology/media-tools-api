@@ -190,9 +190,9 @@ func TestStripServerPartialDecorationEdgeCases(t *testing.T) {
 	decorated := DecoratePartialDisplayTitle("Weekly Standup")
 
 	tests := []struct {
-		name        string
-		input       string
-		want        string
+		name         string
+		input        string
+		want         string
 		wantStripped bool
 	}{
 		{
@@ -263,11 +263,11 @@ func TestStripServerPartialDecorationEdgeCases(t *testing.T) {
 
 func TestLibraryAndCollectionItemApplyAudioCoverage(t *testing.T) {
 	li := LibraryItem{
-		ID:             "44444444-4444-4444-4444-444444444444",
-		ItemType:       "audio",
-		Title:          "Client call.m4a",
-		Status:         "completed",
-		OmittedRanges:  json.RawMessage(`[{"start":5,"end":20,"reason":"silence"}]`),
+		ID:            "44444444-4444-4444-4444-444444444444",
+		ItemType:      "audio",
+		Title:         "Client call.m4a",
+		Status:        "completed",
+		OmittedRanges: json.RawMessage(`[{"start":5,"end":20,"reason":"silence"}]`),
 	}
 	li.ApplyAudioCoverage()
 	if li.CanonicalTitle != "Client call.m4a" {
