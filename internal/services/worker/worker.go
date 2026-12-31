@@ -106,12 +106,16 @@ func requiresWhisperTranscode(path string) bool {
 
 // Job represents a unit of work to be processed by a worker.
 type Job struct {
-	leaseOwner string // Unique to one claim, even for retries within this pool.
-	QueueID    string // Durable background_jobs row ID once claimed
-	ID         string // The database record ID
-	Type       JobType
-	Payload    json.RawMessage // Flexible payload — different job types need different data
-	CreatedAt  time.Time
+	// Shared only between this claim's dispatch and its durable outcome.
+	timing      *diagnostics.Attempt
+	claimedAt   time.Time
+	claimNumber int
+	leaseOwner  string // Unique to one claim, even for retries within this pool.
+	QueueID     string // Durable background_jobs row ID once claimed
+	ID          string // The database record ID
+	Type        JobType
+	Payload     json.RawMessage // Flexible payload — different job types need different data
+	CreatedAt   time.Time
 }
 
 type omittedAudioRange struct {
@@ -836,13 +840,17 @@ func (p *Pool) runClaimedJob(workerNumber int, claimed *models.BackgroundJob) {
 		return
 	}
 	leaseRecovery := p.startLeaseRecoverySignal()
+	var timing diagnostics.Attempt
 	job := Job{
-		leaseOwner: *claimed.LockedBy,
-		QueueID:    claimed.ID,
-		ID:         claimed.ResourceID,
-		Type:       JobType(claimed.JobType),
-		Payload:    claimed.Payload,
-		CreatedAt:  claimed.CreatedAt,
+		timing:      &timing,
+		claimedAt:   p.timings.Now(),
+		claimNumber: claimed.Attempts,
+		leaseOwner:  *claimed.LockedBy,
+		QueueID:     claimed.ID,
+		ID:          claimed.ResourceID,
+		Type:        JobType(claimed.JobType),
+		Payload:     claimed.Payload,
+		CreatedAt:   claimed.CreatedAt,
 	}
 	started := time.Now()
 	log.Printf("👷 Worker %d processing durable job %s: %s (type: %s, attempt: %d)",
@@ -858,13 +866,13 @@ func (p *Pool) runClaimedJob(workerNumber int, claimed *models.BackgroundJob) {
 	close(heartbeatDone)
 	<-heartbeatStopped
 	if errors.Is(err, database.ErrSummaryLeaseLost) || errors.Is(err, database.ErrUsageClaimLost) {
-		p.recordClaimedJobOutcome(job, diagnostics.OutcomeFailed, diagnostics.ErrorLeaseLost)
+		timing.Refine(diagnostics.OutcomeFailed, diagnostics.ErrorLeaseLost, false)
 		leaseRecovery.stopSignaling()
 		return
 	}
 
 	if p.ctx.Err() != nil {
-		p.recordClaimedJobOutcome(job, diagnostics.OutcomeCancelled, diagnostics.ErrorCancelled)
+		timing.Refine(diagnostics.OutcomeCancelled, diagnostics.ErrorCancelled, false)
 		releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		releaseErr := p.db.ExpireBackgroundJobLease(releaseCtx, job.QueueID, job.leaseOwner)
 		releaseCancel()
@@ -907,7 +915,7 @@ func (p *Pool) runClaimedJob(workerNumber int, claimed *models.BackgroundJob) {
 			if markErr := p.db.RequeueBackgroundJob(markCtx, job.QueueID, job.leaseOwner, failureMessage, retryable.delay, resetAttempts); markErr != nil {
 				log.Printf("⚠️  Failed to requeue durable job %s: %v", job.QueueID, markErr)
 			} else {
-				p.recordClaimedJobRequeued(job)
+				timing.Refine(diagnostics.OutcomeRetryableError, diagnostics.ErrorNone, true)
 				leaseRecovery.stopSignaling()
 				p.signalWorkers()
 				log.Printf("↻ Worker %d: job %s will retry in %s: %v", workerNumber, job.ID, retryable.delay.Round(time.Second), err)
@@ -922,7 +930,9 @@ func (p *Pool) runClaimedJob(workerNumber int, claimed *models.BackgroundJob) {
 		if changed, markErr := p.db.FailBackgroundJobWithResult(markCtx, job.QueueID, job.leaseOwner, failureMessage); markErr != nil {
 			log.Printf("⚠️  Failed to mark durable job %s failed: %v", job.QueueID, markErr)
 		} else {
-			p.recordClaimedJobTerminalFailure(job, err)
+			if changed {
+				timing.Refine(diagnostics.OutcomeFailed, diagnostics.ErrorNone, false)
+			}
 			leaseRecovery.stopSignaling()
 			if job.Type == JobAudioTranscription {
 				p.finishAudioFailure(markCtx, job.ID, failureMessage)
@@ -1223,7 +1233,7 @@ func (p *Pool) processAudioSummary(job Job) (retErr error) {
 	}
 
 	var (
-		summaryAttempt  int
+		summaryAttempt  diagnostics.Attempt
 		summaryStarted  time.Time
 		summaryStages   = diagnostics.NewUnknownStageBreakdown()
 		summaryOutcome  = diagnostics.OutcomeFailed
@@ -1233,7 +1243,7 @@ func (p *Pool) processAudioSummary(job Job) (retErr error) {
 		summaryFinished bool
 	)
 	if !payload.TitleOnly {
-		summaryAttempt = p.timings.StartAttempt(payload.AudioID, diagnostics.AttemptSummary, job.CreatedAt)
+		summaryAttempt = p.startTiming(job, payload.AudioID, diagnostics.AttemptSummary, 1)
 		recordTiming = true
 		defer func() {
 			if !recordTiming || summaryFinished {
@@ -1245,7 +1255,7 @@ func (p *Pool) processAudioSummary(job Job) (retErr error) {
 			if retErr != nil {
 				summaryOutcome, summaryErrCat = classifySummaryTimingError(retErr)
 			}
-			p.timings.FinishAttempt(payload.AudioID, diagnostics.AttemptSummary, summaryAttempt, diagnostics.AttemptUpdate{
+			summaryAttempt.Finish(diagnostics.AttemptUpdate{
 				Stages:        summaryStages,
 				HasStages:     true,
 				Outcome:       summaryOutcome,
@@ -1269,13 +1279,15 @@ func (p *Pool) processAudioSummary(job Job) (retErr error) {
 				summaryStages.Summary = diagnostics.OmittedStage()
 				summaryOutcome = diagnostics.OutcomeSkipped
 				summaryErrCat = diagnostics.ErrorNone
-				p.timings.FinishAttempt(payload.AudioID, diagnostics.AttemptSummary, summaryAttempt, diagnostics.AttemptUpdate{
+				summaryAttempt.Finish(diagnostics.AttemptUpdate{
 					Stages:        summaryStages,
 					HasStages:     true,
 					Outcome:       summaryOutcome,
 					ErrorCategory: summaryErrCat,
 				})
 				summaryFinished = true
+			} else if at.SummaryStatus != "completed" {
+				p.timings.RecordSummaryOmitted(at.ID)
 			}
 		}
 
@@ -1353,7 +1365,7 @@ func (p *Pool) processAudioSummary(job Job) (retErr error) {
 	summaryOutcome = diagnostics.OutcomeSucceeded
 	summarySaved = true
 	if recordTiming {
-		p.timings.FinishAttempt(payload.AudioID, diagnostics.AttemptSummary, summaryAttempt, diagnostics.AttemptUpdate{
+		summaryAttempt.Finish(diagnostics.AttemptUpdate{
 			Stages:       summaryStages,
 			HasStages:    true,
 			Outcome:      summaryOutcome,
@@ -1437,14 +1449,17 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 		return nil
 	}
 
-	attemptNum := p.timings.StartAttempt(at.ID, diagnostics.AttemptTranscription, job.CreatedAt)
+	attempt := p.startTiming(job, at.ID, diagnostics.AttemptTranscription, at.RetryCount+1)
 	stages := diagnostics.NewUnknownStageBreakdown()
 	metrics := diagnostics.AttemptMetrics{}
 	currentStage := "availability"
 	var prepStart time.Time
 	var saveStart time.Time
-	readable := false
+	published := false
 	defer func() {
+		if published {
+			return
+		}
 		if !prepStart.IsZero() && stages.Preparation.Status == diagnostics.StageUnknown {
 			stages.Preparation = diagnostics.ObservedDuration(time.Since(prepStart))
 		}
@@ -1452,13 +1467,16 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 			stages.Save = diagnostics.ObservedDuration(time.Since(saveStart))
 		}
 		outcome, errCat := classifyAudioTimingError(retErr, currentStage)
-		p.timings.FinishAttempt(at.ID, diagnostics.AttemptTranscription, attemptNum, diagnostics.AttemptUpdate{
+		if retErr == nil {
+			// A panic unwinds this defer before dispatchJob recovers.
+			outcome, errCat = diagnostics.OutcomeFailed, diagnostics.ErrorUnknown
+		}
+		attempt.Finish(diagnostics.AttemptUpdate{
 			Stages:        stages,
 			HasStages:     true,
 			Outcome:       outcome,
 			ErrorCategory: errCat,
 			Metrics:       metrics,
-			Readable:      readable,
 		})
 	}()
 
@@ -1669,10 +1687,16 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 		_ = p.db.UpdateAudioProcessing(ctx, at.ID, "transcribing", 70)
 		log.Printf("📝 Audio job %s sending single file to Whisper: %s", at.ID, "[audio]")
 		// Single-file transcription
-		providerStart := time.Now()
-		result, err := p.transcribeFile(dispatchCtx, transcriptionPath, payload.OriginalName)
-		stages.Provider = diagnostics.ObservedDuration(time.Since(providerStart))
-		metrics.ProviderCalls = diagnostics.IntPtr(1)
+		var calls int
+		var elapsed time.Duration
+		result, err := p.transcribeMeasured(dispatchCtx, transcriptionPath, payload.OriginalName, func(d time.Duration) {
+			calls++
+			elapsed += d
+		})
+		metrics.ProviderCalls = diagnostics.IntPtr(calls)
+		if calls > 0 {
+			stages.Provider = diagnostics.ObservedDuration(elapsed)
+		}
 		if err != nil {
 			log.Printf("❌ Whisper transcription failed for %s: %v", "[recording]", err)
 			if isRetryableError(err) {
@@ -1701,12 +1725,11 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 			metrics.CheckpointHits = diagnostics.IntPtr(chunkStats.checkpointHits)
 			metrics.CheckpointWrites = diagnostics.IntPtr(chunkStats.checkpointWrites)
 		}
+		metrics.ProviderCalls = diagnostics.IntPtr(chunkStats.providerCalls)
 		if chunkStats.providerCalls > 0 {
 			stages.Provider = diagnostics.ObservedDuration(chunkStats.providerDuration)
-			metrics.ProviderCalls = diagnostics.IntPtr(chunkStats.providerCalls)
 		} else if chunkErr == nil && chunkStats.checkpointHits > 0 {
 			stages.Provider = diagnostics.OmittedStage()
-			metrics.ProviderCalls = diagnostics.IntPtr(0)
 		}
 		if chunkErr != nil {
 			log.Printf("❌ Whisper chunk transcription failed for %s: %v", "[recording]", chunkErr)
@@ -1818,7 +1841,11 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 	if !updated {
 		return fmt.Errorf("audio transcription stopped before completion")
 	}
-	readable = true
+	// Stop at commit, before formatting, wake-up and webhook work.
+	published = true
+	attempt.Finish(diagnostics.AttemptUpdate{
+		Stages: stages, HasStages: true, Metrics: metrics, Readable: true, Outcome: diagnostics.OutcomeSucceeded,
+	})
 	if at.FormattingStatus == "pending" {
 		// Completion persisted the formatting job in the same transaction. Submit
 		// refreshes that idempotent row and, most importantly, wakes a worker.
@@ -1882,14 +1909,14 @@ func (p *Pool) processAudioTranscriptFormatting(job Job) error {
 	return nil
 }
 
-func (p *Pool) transcribeFile(ctx context.Context, path, originalName string) (*audio.TranscriptionResult, error) {
+func (p *Pool) transcribeMeasured(ctx context.Context, path, originalName string, observe func(time.Duration)) (*audio.TranscriptionResult, error) {
 	select {
 	case p.transcriptionSem <- struct{}{}:
 		defer func() { <-p.transcriptionSem }()
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	return p.transcribeFileWithRetry(ctx, path, originalName, 4)
+	return p.transcribeFileWithRetry(ctx, path, originalName, 4, observe)
 }
 
 func (p *Pool) transcribeChunks(
@@ -1947,7 +1974,7 @@ func (p *Pool) transcribeChunksWithTimings(
 				if hashErr != nil {
 					checkpointNanos.Add(time.Since(checkpointStart).Nanoseconds())
 					checkpointObserved.Store(true)
-					results[index].Err = hashErr
+					results[index].Err = &checkpointError{hashErr}
 					cancel()
 					continue
 				}
@@ -1956,20 +1983,22 @@ func (p *Pool) transcribeChunksWithTimings(
 					loadErr := p.db.QueryRowContext(chunkCtx, `SELECT result FROM audio_chunk_checkpoints WHERE audio_id=$1 AND content_hash=$2`, audioID, hash).Scan(&saved)
 					if loadErr == nil {
 						err = json.Unmarshal(saved, &result)
-						if err == nil {
+						if err != nil {
+							err = &checkpointError{err}
+						} else if result != nil {
 							checkpointHits.Add(1)
 						}
 					} else if !errors.Is(loadErr, sql.ErrNoRows) {
-						err = loadErr
+						err = &checkpointError{loadErr}
 					}
 					checkpointObserved.Store(true)
 				}
 				checkpointNanos.Add(time.Since(checkpointStart).Nanoseconds())
 				if result == nil && err == nil {
-					providerStart := time.Now()
-					providerCalls.Add(1)
-					result, err = p.transcribeFile(chunkCtx, partPath, partName)
-					providerNanos.Add(time.Since(providerStart).Nanoseconds())
+					result, err = p.transcribeMeasured(chunkCtx, partPath, partName, func(d time.Duration) {
+						providerCalls.Add(1)
+						providerNanos.Add(d.Nanoseconds())
+					})
 					if err == nil && p.db != nil {
 						writeStart := time.Now()
 						encoded, encodeErr := json.Marshal(result)
@@ -1980,6 +2009,9 @@ func (p *Pool) transcribeChunksWithTimings(
 							if err == nil {
 								checkpointWrites.Add(1)
 							}
+						}
+						if err != nil {
+							err = &checkpointError{err}
 						}
 						checkpointNanos.Add(time.Since(writeStart).Nanoseconds())
 						checkpointObserved.Store(true)
@@ -2164,7 +2196,7 @@ func isRetryableError(err error) bool {
 // Non-retryable errors (400, 401) fail immediately.
 // maxAttempts is the total number of attempts (e.g., 4 = 1 initial + 3 retries).
 // Backoff: 1s, 4s, 16s (exponential with base 4).
-func (p *Pool) transcribeFileWithRetry(ctx context.Context, path, originalName string, maxAttempts int) (*audio.TranscriptionResult, error) {
+func (p *Pool) transcribeFileWithRetry(ctx context.Context, path, originalName string, maxAttempts int, observe func(time.Duration)) (*audio.TranscriptionResult, error) {
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
@@ -2189,7 +2221,7 @@ func (p *Pool) transcribeFileWithRetry(ctx context.Context, path, originalName s
 		if attempt == 0 {
 			log.Printf("📝 Whisper upload prepared: %s as %s", "[audio]", "[audio]")
 		}
-		result, err := p.audioTranscriber.Transcribe(ctx, file, uploadName)
+		result, err := p.audioTranscriber.TranscribeMeasured(ctx, file, uploadName, observe)
 		file.Close()
 		if err == nil {
 			if attempt > 0 {

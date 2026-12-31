@@ -49,7 +49,10 @@ func TestCompletedChunkResumesWithoutProviderCall(t *testing.T) {
 	for attempt := 0; attempt < 2; attempt++ {
 		p := NewPool(1, 1, db, nil, nil)
 		p.SetAudioTranscriber(audio.NewTranscriberWithOptions("fake-key", audio.TranscriberOptions{Model: "fixture-speech"}))
-		results, err := p.transcribeChunks(ctx, id, "private.mp3", []string{path}, 60, 60)
+		results, stats, err := p.transcribeChunksWithTimings(ctx, id, "private.mp3", []string{path}, 60, 60)
+		if !stats.checkpointObserved || stats.checkpointHits != attempt || stats.checkpointWrites != 1-attempt || stats.providerCalls != 1-attempt {
+			t.Fatalf("attempt %d: unexpected checkpoint stats %+v, error %v", attempt, stats, err)
+		}
 		if err != nil {
 			t.Fatal(err)
 		}

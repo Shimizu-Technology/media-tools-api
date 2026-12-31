@@ -12,6 +12,7 @@ import (
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/audio"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/diagnostics"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/summary"
 	"github.com/google/uuid"
 )
@@ -80,6 +81,13 @@ func TestModelRetirementTerminalizesResumedSpeechWithoutCharging(t *testing.T) {
 	})
 	t.Cleanup(func() { http.DefaultTransport = original })
 	pool.runClaimedJob(0, &claimed)
+	tr, ok := pool.timings.Get(id)
+	if !ok || tr.AttemptCount != 2 || tr.FirstAttemptOutcome != diagnostics.OutcomeUnknown ||
+		tr.EventualOutcome != diagnostics.OutcomeUnavailable || tr.Stages.Queue.Status != diagnostics.StageUnknown ||
+		tr.Stages.Provider.Status != diagnostics.StageUnknown || tr.ProviderCalls != nil ||
+		len(tr.Attempts) != 1 || tr.Attempts[0].ErrorCategory != diagnostics.ErrorModelUnavailable {
+		t.Fatalf("incorrect recovered speech timing: %+v", tr)
+	}
 
 	saved, err := db.GetAudioTranscription(ctx, id)
 	if err != nil || saved.Status != "failed" || !strings.Contains(saved.ErrorMessage, "Speech transcription is unavailable") ||

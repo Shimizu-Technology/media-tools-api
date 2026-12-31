@@ -1,7 +1,8 @@
 # Audio Processing Server Timing Diagnostics
 
-Issue: [#147](https://github.com/Shimizu-Technology/media-tools-api/issues/147) (`p1.06`)  
-Scope: **Server-side timings only** (`server_timings_only`), from server acceptance through a readable transcription result and optional summary completion.
+Issue: [#147](https://github.com/Shimizu-Technology/media-tools-api/issues/147) (`p1.06`)
+
+**Server-side timings only** (`server_timings_only`), from server acceptance through a readable transcription result and optional summary completion.
 
 ## Overview
 
@@ -11,14 +12,14 @@ Each recording trace separates six processing stages plus two end-to-end server 
 
 | Stage / Total | What it measures |
 | --- | --- |
-| `queue` | Elapsed time from server acceptance (or retry enqueue) until a worker claims and starts the attempt. |
+| `queue` | Time from acceptance or the latest observed enqueue to worker claim. On a first claim the job creation timestamp is a fallback. A recovered retry with no observed requeue time reports `unknown`. |
 | `preparation` | Source download from durable storage (if needed), file stat, duration probing (`ffprobe`), transcoding (`ffmpeg`), and splitting into chunks. |
-| `provider` | External speech-to-text provider requests (single-file call or cumulative chunk provider time). |
+| `provider` | Cumulative time from speech HTTP dispatch through response processing. Each admitted request counts once, including retries. Waiting for a worker slot, reserving usage and sleeping between retries are excluded. |
 | `checkpoint` | Chunk hashing and checkpoint lookup/write operations during chunked transcription. Marked `omitted` on single-file transcriptions. |
 | `save` | Transcript stitching, quality validation, evidence segment preparation, and atomic DB publication (`CompleteAudioTranscriptionWithSegments`). |
 | `summary` | Audio summary generation and publication (`processAudioSummary`). Marked `omitted` when automatic summaries are disabled, or `unknown` if summary has not run. |
-| `acceptance_to_readable` | Wall-clock elapsed time from server `accepted_at` to durable `readable_at` (transcript + evidence saved). |
-| `acceptance_to_summary` | Wall-clock elapsed time from server `accepted_at` to durable `summary_completed_at`. |
+| `acceptance_to_readable` | Wall-clock elapsed time from server `accepted_at` to the first observed durable `readable_at` (transcript + evidence saved). |
+| `acceptance_to_summary` | Wall-clock elapsed time from server `accepted_at` to the first observed durable `summary_completed_at`. |
 
 ## Stage Status Semantics
 
@@ -38,6 +39,10 @@ Each recording trace and the aggregate report track first-attempt and eventual o
 Allowed enumerated outcomes: `in_progress`, `succeeded`, `retryable_error`, `failed`, `cancelled`, `unavailable`, `skipped`, `unknown`.
 
 When a recording fails on attempt 1 (for example, a transient provider `503` or a save rollback that preserves prior evidence) and succeeds on attempt 2, `first_attempt_outcome` remains `retryable_error` or `failed` while `eventual_outcome` becomes `succeeded`, and both attempts appear in `attempts`.
+
+The trace shows the latest stage measurements for each kind of job. The end-to-end totals include waits and retries up to the first observed publication. Worker attempts and provider calls use separate counters. One worker attempt can send several speech requests. When the first observed claim is a retry, the durable counters can exceed the number of retained attempts and the missing first outcome stays `unknown`.
+
+A job queued only to generate a title when summaries are disabled reports `skipped` without adding a summary attempt. A later title retry cannot overwrite a completed summary.
 
 ## Operator Endpoints & Authorization
 
@@ -63,19 +68,19 @@ curl -sS \
 - **Allow-listed categories**: Outcomes and `error_category` values are strictly allow-listed enums; unrecognized values collapse to `unknown`.
 - **Bounded memory & TTL**:
   - Max retained recordings: `256` (oldest entry evicted when full; `retention.evicted_entries` tracks evictions).
-  - Max retained attempts per recording: `10` (attempt #1 is preserved when trimming middle attempts so first-attempt history stays intact; `attempts_truncated` counts dropped middle attempts).
+  - Max retained attempts per recording: `10` (shared across transcription and summary jobs. The first retained attempt is preserved and `attempts_truncated` counts dropped middle attempts).
   - Retention TTL: `24 hours` from last update (`retention.expired_entries` tracks expirations).
 
 ## Synthetic Fixture Evidence
 
-The following synthetic report (produced by the unit/handler fixture suite with no live services, real user data, or database dependency) illustrates:
+This abridged example uses synthetic test fixtures and replacement IDs. It illustrates two cases.
 
 1. A single-file recording succeeding on attempt 1 with summary (`checkpoint: omitted`).
 2. A chunked recording whose attempt 1 failed during `save` (rollback preserving prior evidence), followed by attempt 2 resuming all 4 chunks from checkpoints (`provider: omitted`, `checkpoint: observed`) and succeeding (`first_attempt_outcome: failed`, `eventual_outcome: succeeded`, `summary: unknown` because summary has not run yet).
 
 ```json
 {
-  "generated_at": "2026-12-31T16:00:07.68Z",
+  "generated_at": "2026-12-31T16:00:07.7Z",
   "scope": "server_timings_only",
   "retention": {
     "max_entries": 10,

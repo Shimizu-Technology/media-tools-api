@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/diagnostics"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/summary"
+	"github.com/google/uuid"
 )
 
 type timingRoundTripFunc func(*http.Request) (*http.Response, error)
@@ -144,5 +146,90 @@ func TestTranscribeChunksWithTimingsMeasuresProviderWithoutDB(t *testing.T) {
 	// With nil DB, checkpoint DB operations were not observed (only local hashing ran).
 	if stats.checkpointObserved {
 		t.Fatalf("checkpointObserved = true with nil DB, want false")
+	}
+}
+
+func TestTimingRecoveredClaimAndLateRequeue(t *testing.T) {
+	now := time.Unix(500, 0)
+	p := &Pool{timings: diagnostics.NewAudioTimingTracker(diagnostics.AudioTimingOptions{Now: func() time.Time { return now }})}
+	const id = "synthetic-recording"
+	var first, second diagnostics.Attempt
+	job := Job{ID: id, CreatedAt: now.Add(-time.Hour), claimedAt: now, claimNumber: 3, timing: &first}
+	a := p.startTiming(job, id, diagnostics.AttemptTranscription, 3)
+	a.Finish(diagnostics.AttemptUpdate{Outcome: diagnostics.OutcomeRetryableError, ErrorCategory: diagnostics.ErrorStorage})
+	first.Refine(diagnostics.OutcomeRetryableError, diagnostics.ErrorNone, true)
+	now = now.Add(2 * time.Second)
+	job.claimNumber, job.claimedAt, job.timing = 4, now, &second
+	now = now.Add(time.Second) // Looking up the row is not time spent waiting for the worker.
+	b := p.startTiming(job, id, diagnostics.AttemptTranscription, 4)
+	b.Finish(diagnostics.AttemptUpdate{Outcome: diagnostics.OutcomeSucceeded, Readable: true})
+	first.Refine(diagnostics.OutcomeFailed, diagnostics.ErrorLeaseLost, false)
+	second.Refine(diagnostics.OutcomeCancelled, diagnostics.ErrorCancelled, false)
+	tr, ok := p.timings.Get(id)
+	if !ok || tr.FirstAttemptOutcome != diagnostics.OutcomeUnknown || tr.EventualOutcome != diagnostics.OutcomeSucceeded || tr.AttemptCount != 4 ||
+		tr.Attempts[0].Stages.Queue.Status != diagnostics.StageUnknown || tr.AcceptanceToReadable.Status != diagnostics.StageUnknown ||
+		tr.Stages.Queue.DurationMS == nil || *tr.Stages.Queue.DurationMS != 2000 {
+		t.Fatalf("bad recovered retry: %+v", tr)
+	}
+}
+
+func TestTimingCheckpointFailureBeforeDispatch(t *testing.T) {
+	p := NewPool(1, 1, nil, nil, nil)
+	_, stats, err := p.transcribeChunksWithTimings(context.Background(), "fixture", "recording.mp3", []string{filepath.Join(t.TempDir(), "missing.mp3")}, 60, 60)
+	_, cat := classifyAudioTimingError(err, "provider")
+	if cat != diagnostics.ErrorCheckpoint || !stats.checkpointObserved || stats.providerCalls != 0 {
+		t.Fatalf("error=%v category=%v stats=%+v", err, cat, stats)
+	}
+}
+
+func TestTimingAdmissionRefusal(t *testing.T) {
+	p := NewPool(1, 1, nil, nil, nil)
+	p.SetAudioTranscriber(audio.NewTranscriberWithOptions("synthetic-key", audio.TranscriberOptions{Model: "fixture-speech"}))
+	path := filepath.Join(t.TempDir(), "fixture.mp3")
+	if err := os.WriteFile(path, []byte("synthetic"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := modelpolicy.WithReservation(context.Background(), func(context.Context) error {
+		return newPublicAudioError("Monthly transcription limit reached. Try again next month.")
+	})
+	_, err := p.transcribeMeasured(ctx, path, "fixture.mp3", func(time.Duration) {
+		t.Error("refused dispatch counted as a provider call")
+	})
+	if _, cat := classifyAudioTimingError(err, "provider"); cat != diagnostics.ErrorUsageCap {
+		t.Fatalf("admission refusal = %v, category = %v", err, cat)
+	}
+}
+
+func TestTimingDisabledAutomaticSummary(t *testing.T) {
+	db := backfillDB(t)
+	user, id := uuid.NewString(), uuid.NewString()
+	if _, err := db.Exec(`INSERT INTO users(id,email,password_hash) VALUES($1,$2,'unused')`, user, user+"@example.invalid"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = db.Exec("DELETE FROM audio_transcriptions WHERE id=$1", id)
+		_, _ = db.Exec("DELETE FROM processing_preferences WHERE user_id=$1", user)
+		_, _ = db.Exec("DELETE FROM users WHERE id=$1", user)
+	})
+	if _, err := db.Exec(`INSERT INTO processing_preferences(user_id,automatic_summaries) VALUES($1,false)`, user); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO audio_transcriptions(id,filename,original_name,status,user_id,transcript_text)
+		VALUES($1,'fixture.mp3','Fixture','completed',$2,'Synthetic transcript')`, id, user); err != nil {
+		t.Fatal(err)
+	}
+	p := NewPool(1, 1, db, nil, nil)
+	defer p.Stop()
+	payload, err := json.Marshal(AudioSummaryPayload{AudioID: id, Automatic: true, TitleOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runAudioSummaryFixture(t, p, id, payload); err != nil {
+		t.Fatal(err)
+	}
+	tr, ok := p.timings.Get(id)
+	if !ok || tr.SummaryAttemptCount != 0 || tr.SummaryEventualOutcome != diagnostics.OutcomeSkipped ||
+		tr.Stages.Summary.Status != diagnostics.StageOmitted || tr.AcceptanceToSummary.Status != diagnostics.StageOmitted {
+		t.Fatalf("disabled summary timing: %+v", tr)
 	}
 }

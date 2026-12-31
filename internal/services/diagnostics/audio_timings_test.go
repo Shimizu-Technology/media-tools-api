@@ -46,8 +46,8 @@ func TestAudioTimingTracker_SuccessAndZeroVsUnknownVsOmitted(t *testing.T) {
 
 	// Zero-millisecond queue wait is an actual observed 0ms, NOT unknown.
 	attempt := tracker.StartAttempt(recID, AttemptTranscription, time.Time{})
-	if attempt != 1 {
-		t.Fatalf("attempt = %d, want 1", attempt)
+	if attempt.number != 1 {
+		t.Fatalf("attempt = %d, want 1", attempt.number)
 	}
 
 	// Simulate stages: preparation 120ms, provider 450ms, checkpoint omitted (single file), save 30ms.
@@ -58,7 +58,7 @@ func TestAudioTimingTracker_SuccessAndZeroVsUnknownVsOmitted(t *testing.T) {
 	stages.Checkpoint = OmittedStage()
 	stages.Save = ObservedDuration(30 * time.Millisecond)
 
-	tracker.FinishAttempt(recID, AttemptTranscription, attempt, AttemptUpdate{
+	attempt.Finish(AttemptUpdate{
 		Stages:    stages,
 		HasStages: true,
 		Outcome:   OutcomeSucceeded,
@@ -110,7 +110,7 @@ func TestAudioTimingTracker_SuccessAndZeroVsUnknownVsOmitted(t *testing.T) {
 	clock.Advance(350 * time.Millisecond)
 	sumStages := NewUnknownStageBreakdown()
 	sumStages.Summary = ObservedDuration(350 * time.Millisecond)
-	tracker.FinishAttempt(recID, AttemptSummary, sumAttempt, AttemptUpdate{
+	sumAttempt.Finish(AttemptUpdate{
 		Stages:       sumStages,
 		HasStages:    true,
 		Outcome:      OutcomeSucceeded,
@@ -150,7 +150,7 @@ func TestAudioTimingTracker_RetryAndEventualOutcome(t *testing.T) {
 	s1.Preparation = ObservedDuration(1000 * time.Millisecond)
 	s1.Provider = ObservedDuration(2000 * time.Millisecond)
 	s1.Checkpoint = ObservedDuration(40 * time.Millisecond)
-	tracker.FinishAttempt(recID, AttemptTranscription, a1, AttemptUpdate{
+	a1.Finish(AttemptUpdate{
 		Stages:        s1,
 		HasStages:     true,
 		Outcome:       OutcomeFailed,
@@ -163,7 +163,7 @@ func TestAudioTimingTracker_RetryAndEventualOutcome(t *testing.T) {
 		},
 	})
 	// Durable worker loop requeues attempt 1 as retryable.
-	tracker.UpdateLatestAttemptOutcome(recID, AttemptTranscription, OutcomeRetryableError, ErrorProviderServer)
+	a1.Refine(OutcomeRetryableError, ErrorProviderServer, true)
 	tracker.RecordQueued(recID, AttemptTranscription, clock.Now())
 
 	// Attempt 2: queued 1500ms, prep 900ms, checkpoint hit saves provider work, save succeeds.
@@ -175,7 +175,7 @@ func TestAudioTimingTracker_RetryAndEventualOutcome(t *testing.T) {
 	s2.Checkpoint = ObservedDuration(65 * time.Millisecond)
 	s2.Provider = ObservedDuration(1400 * time.Millisecond)
 	s2.Save = ObservedDuration(135 * time.Millisecond)
-	tracker.FinishAttempt(recID, AttemptTranscription, a2, AttemptUpdate{
+	a2.Finish(AttemptUpdate{
 		Stages:    s2,
 		HasStages: true,
 		Outcome:   OutcomeSucceeded,
@@ -235,7 +235,7 @@ func TestAudioTimingTracker_MissingObservationsAreUnknown(t *testing.T) {
 	stages.Provider = ObservedDuration(300 * time.Millisecond)
 	stages.Save = ObservedDuration(50 * time.Millisecond)
 
-	tracker.FinishAttempt(recID, AttemptTranscription, a, AttemptUpdate{
+	a.Finish(AttemptUpdate{
 		Stages:    stages,
 		HasStages: true,
 		Outcome:   OutcomeSucceeded,
@@ -267,7 +267,9 @@ func TestAudioTimingTracker_PrivacyAndOpaqueIDs(t *testing.T) {
 	sensitiveInput := "client-board-meeting-alice@example.com-https://s3.example.com/signed?X-Amz-Signature=secret123"
 	tracker.RecordAccepted(sensitiveInput, clock.Now(), Int64Ptr(2048))
 	a := tracker.StartAttempt(sensitiveInput, AttemptTranscription, clock.Now())
-	tracker.FinishAttempt(sensitiveInput, AttemptTranscription, a, AttemptUpdate{
+	a.Finish(AttemptUpdate{
+		HasStages:     true,
+		Stages:        StageBreakdown{Provider: StageTiming{Status: StageStatus(sensitiveInput)}},
 		Outcome:       Outcome("Bearer sk-live-secret-token"),
 		ErrorCategory: ErrorCategory("transcript text: confidential revenue numbers"),
 	})
@@ -343,7 +345,7 @@ func TestAudioTimingTracker_BoundedRetentionAndTTLExpiry(t *testing.T) {
 		if i == 4 {
 			outcome = OutcomeSucceeded
 		}
-		tracker.FinishAttempt(ids[3], AttemptTranscription, n, AttemptUpdate{Outcome: outcome})
+		n.Finish(AttemptUpdate{Outcome: outcome})
 	}
 	tr, ok := tracker.Get(ids[3])
 	if !ok {
@@ -387,7 +389,7 @@ func TestAudioTimingTracker_ConcurrentAccess(t *testing.T) {
 				stages.Provider = ObservedMS(int64(100 + i))
 				stages.Checkpoint = OmittedStage()
 				stages.Save = ObservedMS(25)
-				tracker.FinishAttempt(id, AttemptTranscription, a, AttemptUpdate{
+				a.Finish(AttemptUpdate{
 					Stages:    stages,
 					HasStages: true,
 					Outcome:   OutcomeSucceeded,
@@ -411,5 +413,113 @@ func TestAudioTimingTracker_ConcurrentAccess(t *testing.T) {
 	}
 	if fmt.Sprintf("%d", rep.Retention.MaxEntries) != "32" {
 		t.Fatal("unexpected max entries")
+	}
+}
+
+func TestRetryMeasuresOnlyCurrentQueueAndProtectsLatest(t *testing.T) {
+	for _, kind := range []AttemptKind{AttemptTranscription, AttemptSummary} {
+		t.Run(string(kind), func(t *testing.T) {
+			start := time.Unix(100, 0)
+			clock := newFakeClock(start)
+			tracker := NewAudioTimingTracker(AudioTimingOptions{Now: clock.Now})
+			id := uuid.NewString()
+			tracker.RecordAccepted(id, start, nil)
+			first := tracker.StartAttempt(id, kind, start)
+			clock.Advance(time.Minute)
+			tracker.RecordQueued(id, kind, clock.Now())
+			clock.Advance(2 * time.Second)
+			second := tracker.StartAttempt(id, kind, start)
+			second.Finish(AttemptUpdate{Outcome: OutcomeSucceeded})
+			first.Finish(AttemptUpdate{Outcome: OutcomeFailed, ErrorCategory: ErrorLeaseLost})
+			tr, _ := tracker.Get(id)
+			if q := tr.Attempts[1].Stages.Queue.DurationMS; q == nil || *q != 2000 {
+				t.Error("queue must measure 2s since retry")
+			}
+			if tr.Attempts[0].Outcome != OutcomeFailed || tr.Attempts[1].Outcome != OutcomeSucceeded ||
+				(kind == AttemptTranscription && tr.EventualOutcome != OutcomeSucceeded) ||
+				(kind == AttemptSummary && tr.SummaryEventualOutcome != OutcomeSucceeded) {
+				t.Error("stale completion replaced latest outcome")
+			}
+		})
+	}
+}
+
+func TestExpiredAttemptCannotReviveOrReplaceTrace(t *testing.T) {
+	clock := newFakeClock(time.Unix(100, 0))
+	tracker := NewAudioTimingTracker(AudioTimingOptions{Now: clock.Now, TTL: time.Minute})
+	id := uuid.NewString()
+	first := tracker.StartAttempt(id, AttemptTranscription, time.Time{})
+	clock.Advance(time.Minute)
+	first.Finish(AttemptUpdate{Outcome: OutcomeFailed})
+	if _, ok := tracker.Get(id); ok {
+		t.Error("late callback revived expired trace")
+	}
+	clock.Advance(time.Minute)
+	tracker.StartAttempt(id, AttemptTranscription, time.Time{})
+	first.Finish(AttemptUpdate{Outcome: OutcomeFailed})
+	if tr, _ := tracker.Get(id); tr.EventualOutcome != OutcomeInProgress {
+		t.Error("old callback changed a new trace")
+	}
+}
+
+func TestAttemptHistoryDoesNotSupplyMissingMeasurements(t *testing.T) {
+	clock := newFakeClock(time.Unix(100, 0))
+	tracker := NewAudioTimingTracker(AudioTimingOptions{Now: clock.Now})
+	const id = "synthetic"
+	tracker.RecordAccepted(id, clock.Now(), nil)
+	a := tracker.StartAttempt(id, AttemptTranscription, time.Time{})
+	stages := NewUnknownStageBreakdown()
+	stages.Provider = ObservedMS(500)
+	clock.Advance(time.Second)
+	a.Finish(AttemptUpdate{Outcome: OutcomeSucceeded, Readable: true, HasStages: true, Stages: stages, Metrics: AttemptMetrics{ProviderCalls: IntPtr(2)}})
+	b := tracker.StartAttempt(id, AttemptTranscription, time.Time{})
+	tr, ok := tracker.Get(id)
+	if !ok || tr.Stages.Provider.Status != StageUnknown || tr.ProviderCalls != nil || tr.Attempts[0].ProviderCalls == nil || *tr.Attempts[0].ProviderCalls != 2 {
+		t.Fatalf("stale measurements: %+v", tr)
+	}
+	clock.Advance(time.Hour)
+	b.Finish(AttemptUpdate{Outcome: OutcomeSucceeded, Readable: true})
+	got, ok := tracker.Get(tr.RecordingID)
+	if !ok || got.AcceptanceToReadable.DurationMS == nil || *got.AcceptanceToReadable.DurationMS != 1000 {
+		t.Fatal("must preserve first durable publication and accept the opaque ID from the report")
+	}
+}
+
+func TestTitleRetriesDoNotChangeSummaryTiming(t *testing.T) {
+	clock := newFakeClock(time.Unix(100, 0))
+	tracker := NewAudioTimingTracker(AudioTimingOptions{Now: clock.Now})
+	id := uuid.NewString()
+	tracker.RecordAccepted(id, clock.Now(), nil)
+	tracker.RecordSummaryOmitted(id)
+	tracker.RecordSummaryOmitted(id)
+	if tr, _ := tracker.Get(id); tr.SummaryAttemptCount != 0 || tr.SummaryEventualOutcome != OutcomeSkipped || tr.AcceptanceToSummary.Status != StageOmitted {
+		t.Fatalf("title job counted as a summary: %+v", tr)
+	}
+	a := tracker.StartAttempt(id, AttemptSummary, clock.Now())
+	tracker.RecordSummaryOmitted(id)
+	if tr, _ := tracker.Get(id); tr.SummaryEventualOutcome != OutcomeInProgress || tr.AcceptanceToSummary.Status != StageUnknown {
+		t.Fatalf("title retry changed pending manual summary: %+v", tr)
+	}
+	clock.Advance(time.Second)
+	a.Finish(AttemptUpdate{Outcome: OutcomeSucceeded, SummarySaved: true, HasStages: true, Stages: StageBreakdown{Summary: ObservedMS(900)}})
+	a.Refine(OutcomeRetryableError, ErrorNone, true)
+	tracker.RecordSummaryOmitted(id)
+	if tr, _ := tracker.Get(id); tr.SummaryAttemptCount != 1 || tr.SummaryEventualOutcome != OutcomeSucceeded || tr.AcceptanceToSummary.DurationMS == nil || *tr.AcceptanceToSummary.DurationMS != 1000 {
+		t.Fatalf("title retry changed published summary: %+v", tr)
+	}
+}
+
+func TestQueueDecisionPreservesStageErrorAndSkippedSummary(t *testing.T) {
+	tracker := NewAudioTimingTracker(AudioTimingOptions{})
+	id := uuid.NewString()
+	a := tracker.StartAttempt(id, AttemptTranscription, time.Time{})
+	a.Finish(AttemptUpdate{Outcome: OutcomeFailed, ErrorCategory: ErrorSave})
+	a.Refine(OutcomeRetryableError, ErrorNone, true)
+	b := tracker.StartAttempt(id, AttemptSummary, time.Time{})
+	b.Finish(AttemptUpdate{Outcome: OutcomeSkipped, HasStages: true, Stages: StageBreakdown{Summary: OmittedStage()}})
+	b.Refine(OutcomeFailed, ErrorUnknown, false)
+	tr, _ := tracker.Get(id)
+	if tr.Attempts[0].ErrorCategory != ErrorSave || tr.EventualOutcome != OutcomeRetryableError || tr.SummaryEventualOutcome != OutcomeSkipped {
+		t.Fatalf("queue decision lost the reason: %+v", tr)
 	}
 }

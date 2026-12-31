@@ -40,6 +40,12 @@ type chunkTimingStats struct {
 	checkpointObserved bool
 }
 
+// Preserve the original error for retry classification while distinguishing
+// checkpoint I/O from an upstream provider failure in a parallel chunk.
+type checkpointError struct{ error }
+
+func (e *checkpointError) Unwrap() error { return e.error }
+
 func classifyAudioTimingError(err error, stage string) (diagnostics.Outcome, diagnostics.ErrorCategory) {
 	if err == nil {
 		return diagnostics.OutcomeSucceeded, diagnostics.ErrorNone
@@ -77,6 +83,19 @@ func classifyAudioTimingError(err error, stage string) (diagnostics.Outcome, dia
 		}
 	}
 
+	var checkpoint *checkpointError
+	if errors.As(err, &checkpoint) || stage == "checkpoint" {
+		return diagnostics.OutcomeFailed, diagnostics.ErrorCheckpoint
+	}
+	if stage == "save" {
+		return diagnostics.OutcomeFailed, diagnostics.ErrorSave
+	}
+	if stage == "storage" {
+		if isRetryableError(err) {
+			return diagnostics.OutcomeRetryableError, diagnostics.ErrorStorage
+		}
+		return diagnostics.OutcomeFailed, diagnostics.ErrorStorage
+	}
 	var netErr net.Error
 	if errors.As(err, &netErr) {
 		return diagnostics.OutcomeRetryableError, diagnostics.ErrorProviderNetwork
@@ -84,21 +103,11 @@ func classifyAudioTimingError(err error, stage string) (diagnostics.Outcome, dia
 
 	lower := strings.ToLower(err.Error())
 	switch {
-	case stage == "save":
-		return diagnostics.OutcomeFailed, diagnostics.ErrorSave
-	case stage == "checkpoint":
-		return diagnostics.OutcomeFailed, diagnostics.ErrorCheckpoint
 	case stage == "quality":
 		return diagnostics.OutcomeFailed, diagnostics.ErrorQualityRejected
-	case stage == "storage":
-		if isRetryableError(err) {
-			return diagnostics.OutcomeRetryableError, diagnostics.ErrorStorage
-		}
-		return diagnostics.OutcomeFailed, diagnostics.ErrorStorage
+	case strings.Contains(lower, "monthly transcription limit"):
+		return diagnostics.OutcomeFailed, diagnostics.ErrorUsageCap
 	case stage == "preparation":
-		if strings.Contains(lower, "monthly transcription limit") {
-			return diagnostics.OutcomeFailed, diagnostics.ErrorUsageCap
-		}
 		return diagnostics.OutcomeFailed, diagnostics.ErrorPreparation
 	case strings.Contains(lower, "stopped before completion"):
 		return diagnostics.OutcomeCancelled, diagnostics.ErrorCancelled
@@ -149,59 +158,12 @@ func classifySummaryTimingError(err error) (diagnostics.Outcome, diagnostics.Err
 	return diagnostics.OutcomeFailed, diagnostics.ErrorSummary
 }
 
-func (p *Pool) timingAttemptKind(jobType JobType) (diagnostics.AttemptKind, bool) {
-	switch jobType {
-	case JobAudioTranscription:
-		return diagnostics.AttemptTranscription, true
-	case JobAudioSummary:
-		return diagnostics.AttemptSummary, true
-	default:
-		return "", false
+// A worker may be processing a retry after a restart. The durable counters
+// tell us the first outcome is missing, not that the retry was attempt one.
+func (p *Pool) startTiming(job Job, id string, kind diagnostics.AttemptKind, number int) diagnostics.Attempt {
+	attempt := p.timings.StartClaim(id, kind, job.CreatedAt, job.claimedAt, max(number, job.claimNumber))
+	if job.timing != nil {
+		*job.timing = attempt
 	}
-}
-
-func (p *Pool) recordClaimedJobOutcome(job Job, outcome diagnostics.Outcome, errCat diagnostics.ErrorCategory) {
-	if p == nil || p.timings == nil {
-		return
-	}
-	kind, ok := p.timingAttemptKind(job.Type)
-	if !ok {
-		return
-	}
-	p.timings.UpdateLatestAttemptOutcome(job.ID, kind, outcome, errCat)
-}
-
-func (p *Pool) recordClaimedJobRequeued(job Job) {
-	if p == nil || p.timings == nil {
-		return
-	}
-	kind, ok := p.timingAttemptKind(job.Type)
-	if !ok {
-		return
-	}
-	p.timings.UpdateLatestAttemptOutcome(job.ID, kind, diagnostics.OutcomeRetryableError, diagnostics.ErrorNone)
-	p.timings.RecordQueued(job.ID, kind, p.timings.Now())
-}
-
-func (p *Pool) recordClaimedJobTerminalFailure(job Job, err error) {
-	if p == nil || p.timings == nil {
-		return
-	}
-	kind, ok := p.timingAttemptKind(job.Type)
-	if !ok {
-		return
-	}
-	outcome := diagnostics.OutcomeFailed
-	var errCat diagnostics.ErrorCategory
-	if kind == diagnostics.AttemptSummary {
-		outcome, errCat = classifySummaryTimingError(err)
-	} else {
-		outcome, errCat = classifyAudioTimingError(err, "")
-	}
-	// When the worker loop marks a job terminally failed (attempts exhausted),
-	// a previously retryable error becomes a terminal failed outcome.
-	if outcome == diagnostics.OutcomeRetryableError {
-		outcome = diagnostics.OutcomeFailed
-	}
-	p.timings.UpdateLatestAttemptOutcome(job.ID, kind, outcome, errCat)
+	return attempt
 }

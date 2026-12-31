@@ -92,7 +92,7 @@ func TestGetAudioOpsTimings_SyntheticReportAndPrivacy(t *testing.T) {
 	s1.Provider = diagnostics.ObservedMS(790)
 	s1.Checkpoint = diagnostics.OmittedStage()
 	s1.Save = diagnostics.ObservedMS(50)
-	tracker.FinishAttempt(rec1, diagnostics.AttemptTranscription, a1, diagnostics.AttemptUpdate{
+	a1.Finish(diagnostics.AttemptUpdate{
 		Stages: s1, HasStages: true, Outcome: diagnostics.OutcomeSucceeded, Readable: true,
 		Metrics: diagnostics.AttemptMetrics{SourceDurationMS: diagnostics.Int64Ptr(60_000), ChunkCount: diagnostics.IntPtr(0), ProviderCalls: diagnostics.IntPtr(1), SegmentCount: diagnostics.IntPtr(14)},
 	})
@@ -102,7 +102,7 @@ func TestGetAudioOpsTimings_SyntheticReportAndPrivacy(t *testing.T) {
 	now = now.Add(620 * time.Millisecond)
 	ss1 := diagnostics.NewUnknownStageBreakdown()
 	ss1.Summary = diagnostics.ObservedMS(620)
-	tracker.FinishAttempt(rec1, diagnostics.AttemptSummary, sa1, diagnostics.AttemptUpdate{
+	sa1.Finish(diagnostics.AttemptUpdate{
 		Stages: ss1, HasStages: true, Outcome: diagnostics.OutcomeSucceeded, SummarySaved: true,
 	})
 
@@ -117,7 +117,7 @@ func TestGetAudioOpsTimings_SyntheticReportAndPrivacy(t *testing.T) {
 	s21.Checkpoint = diagnostics.ObservedMS(110)
 	s21.Provider = diagnostics.ObservedMS(3_000)
 	s21.Save = diagnostics.ObservedMS(190)
-	tracker.FinishAttempt(rec2, diagnostics.AttemptTranscription, a21, diagnostics.AttemptUpdate{
+	a21.Finish(diagnostics.AttemptUpdate{
 		Stages: s21, HasStages: true, Outcome: diagnostics.OutcomeFailed, ErrorCategory: diagnostics.ErrorSave, Readable: false,
 		Metrics: diagnostics.AttemptMetrics{ChunkCount: diagnostics.IntPtr(4), CheckpointHits: diagnostics.IntPtr(0), CheckpointWrites: diagnostics.IntPtr(4), ProviderCalls: diagnostics.IntPtr(4)},
 	})
@@ -130,7 +130,7 @@ func TestGetAudioOpsTimings_SyntheticReportAndPrivacy(t *testing.T) {
 	s22.Checkpoint = diagnostics.ObservedMS(120)
 	s22.Provider = diagnostics.OmittedStage() // all 4 chunks resumed from checkpoints
 	s22.Save = diagnostics.ObservedMS(180)
-	tracker.FinishAttempt(rec2, diagnostics.AttemptTranscription, a22, diagnostics.AttemptUpdate{
+	a22.Finish(diagnostics.AttemptUpdate{
 		Stages: s22, HasStages: true, Outcome: diagnostics.OutcomeSucceeded, Readable: true,
 		Metrics: diagnostics.AttemptMetrics{ChunkCount: diagnostics.IntPtr(4), CheckpointHits: diagnostics.IntPtr(4), CheckpointWrites: diagnostics.IntPtr(0), ProviderCalls: diagnostics.IntPtr(0), SegmentCount: diagnostics.IntPtr(96)},
 	})

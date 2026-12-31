@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/audio"
 )
@@ -104,7 +105,12 @@ func TestAStrayRefusalAfterAddingCreditsDoesNotEndTheJob(t *testing.T) {
 		}
 		p := NewPool(1, 1, nil, nil, nil)
 		p.SetAudioTranscriber(audio.NewTranscriberWithOptions("fake-key", audio.TranscriberOptions{Model: "fixture-speech"}))
-		result, err := p.transcribeFile(context.Background(), path, "meeting.m4a")
+		var elapsed time.Duration
+		var observed int
+		result, err := p.transcribeMeasured(context.Background(), path, "meeting.m4a", func(d time.Duration) { observed++; elapsed += d })
+		if observed != 2 || elapsed >= time.Second {
+			t.Fatalf("measured %d calls in %v, want both calls without the one-second backoff", observed, elapsed)
+		}
 		if err != nil || result.Text != "Please call tomorrow." {
 			t.Fatalf("result=%v err=%v", result, err)
 		}

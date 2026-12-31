@@ -84,12 +84,14 @@ func OmittedStage() StageTiming {
 }
 
 func (s StageTiming) clone() StageTiming {
-	out := StageTiming{Status: s.Status}
-	if s.DurationMS != nil {
-		v := *s.DurationMS
-		out.DurationMS = &v
+	switch {
+	case s.Status == StageOmitted:
+		return OmittedStage()
+	case s.Status == StageObserved && s.DurationMS != nil:
+		return ObservedMS(*s.DurationMS)
+	default:
+		return UnknownStage()
 	}
-	return out
 }
 
 // Outcome is a safe, allow-listed attempt or recording outcome.
@@ -451,7 +453,7 @@ func (t *AudioTimingTracker) RecordAccepted(recordingID string, acceptedAt time.
 	now := t.now().UTC()
 	t.purgeExpiredLocked(now)
 	entry := t.getOrCreateLocked(id, now)
-	if !acceptedAt.IsZero() {
+	if !acceptedAt.IsZero() && entry.trace.AttemptCount == 0 && entry.trace.AcceptedAt == nil {
 		ts := acceptedAt.UTC()
 		entry.trace.AcceptedAt = &ts
 		entry.queuedAt = &ts
@@ -460,6 +462,31 @@ func (t *AudioTimingTracker) RecordAccepted(recordingID string, acceptedAt time.
 		v := *sourceBytes
 		entry.trace.SourceBytes = &v
 	}
+	t.touchLocked(id, entry, now)
+}
+
+// RecordSummaryOmitted handles jobs enqueued solely for a title because
+// summaries were disabled. A title retry is never a new summary attempt.
+func (t *AudioTimingTracker) RecordSummaryOmitted(recordingID string) {
+	if t == nil {
+		return
+	}
+	id := OpaqueRecordingID(recordingID)
+	if id == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := t.now().UTC()
+	t.purgeExpiredLocked(now)
+	entry := t.getOrCreateLocked(id, now)
+	tr := &entry.trace
+	if tr.SummaryAttemptCount != 0 || tr.SummaryCompletedAt != nil {
+		return
+	}
+	tr.Stages.Summary = OmittedStage()
+	tr.AcceptanceToSummary = OmittedStage()
+	tr.SummaryEventualOutcome = OutcomeSkipped
 	t.touchLocked(id, entry, now)
 }
 
@@ -492,78 +519,80 @@ func (t *AudioTimingTracker) RecordQueued(recordingID string, kind AttemptKind, 
 	t.touchLocked(id, entry, now)
 }
 
-// StartAttempt begins a new transcription or summary attempt for a recording.
-// queuedAt is optional; if zero, the tracker uses its recorded queue timestamp
-// for this recording if available, or leaves the queue stage unknown.
-func (t *AudioTimingTracker) StartAttempt(recordingID string, kind AttemptKind, queuedAt time.Time) int {
-	if t == nil {
-		return 0
+// Attempt binds completion and queue callbacks to one trace generation.
+// A late worker must never change a replacement worker's result, including
+// after eviction when the same recording can start again at number one.
+type Attempt struct {
+	tracker     *AudioTimingTracker
+	id, traceID string
+	kind        AttemptKind
+	number      int
+}
+
+func (t *AudioTimingTracker) StartAttempt(id string, kind AttemptKind, queuedAt time.Time) Attempt {
+	return t.StartClaim(id, kind, queuedAt, time.Time{}, 1)
+}
+
+// StartClaim uses the durable attempt as a lower bound after a restart.
+// createdAt belongs to the original job and cannot time a requeue.
+func (t *AudioTimingTracker) StartClaim(recordingID string, kind AttemptKind, createdAt, claimedAt time.Time, durableNumber int) Attempt {
+	if t == nil || (kind != AttemptTranscription && kind != AttemptSummary) {
+		return Attempt{}
 	}
 	id := OpaqueRecordingID(recordingID)
 	if id == "" {
-		return 0
+		return Attempt{}
 	}
-
 	t.mu.Lock()
 	defer t.mu.Unlock()
-
 	now := t.now().UTC()
 	t.purgeExpiredLocked(now)
 	entry := t.getOrCreateLocked(id, now)
-
-	var attemptNum int
-	var effectiveQueued *time.Time
-	switch kind {
-	case AttemptSummary:
-		entry.trace.SummaryAttemptCount++
-		attemptNum = entry.trace.SummaryAttemptCount
-		if !queuedAt.IsZero() {
-			ts := queuedAt.UTC()
-			effectiveQueued = &ts
-		} else if entry.summaryQueued != nil {
-			effectiveQueued = cloneTimePtr(entry.summaryQueued)
-		}
+	tr := &entry.trace
+	if claimedAt.IsZero() {
+		claimedAt = now
+	}
+	queued := entry.queuedAt
+	number := max(tr.AttemptCount+1, durableNumber)
+	if kind == AttemptSummary {
+		queued = entry.summaryQueued
+		number = max(tr.SummaryAttemptCount+1, durableNumber)
 		entry.summaryQueued = nil
-		if attemptNum == 1 {
-			entry.trace.SummaryFirstAttemptOutcome = OutcomeInProgress
+		tr.SummaryAttemptCount = number
+		tr.SummaryEventualOutcome = OutcomeInProgress
+		if number == 1 {
+			tr.SummaryFirstAttemptOutcome = OutcomeInProgress
 		}
-		entry.trace.SummaryEventualOutcome = OutcomeInProgress
-	default:
-		kind = AttemptTranscription
-		entry.trace.AttemptCount++
-		attemptNum = entry.trace.AttemptCount
-		if !queuedAt.IsZero() {
-			ts := queuedAt.UTC()
-			effectiveQueued = &ts
-		} else if entry.queuedAt != nil {
-			effectiveQueued = cloneTimePtr(entry.queuedAt)
+		tr.Stages.Summary = UnknownStage()
+		if tr.SummaryCompletedAt == nil {
+			tr.AcceptanceToSummary = UnknownStage()
 		}
+	} else {
 		entry.queuedAt = nil
-		if attemptNum == 1 {
-			entry.trace.FirstAttemptOutcome = OutcomeInProgress
+		tr.AttemptCount = number
+		tr.EventualOutcome = OutcomeInProgress
+		if number == 1 {
+			tr.FirstAttemptOutcome = OutcomeInProgress
 		}
-		entry.trace.EventualOutcome = OutcomeInProgress
+		// Keep prior measurements in attempt history, never as current data.
+		summary := tr.Stages.Summary
+		tr.Stages = NewUnknownStageBreakdown()
+		tr.Stages.Summary = summary
+		tr.ChunkCount, tr.CheckpointHits, tr.CheckpointWrites = nil, nil, nil
+		tr.ProviderCalls, tr.OmittedRanges, tr.SegmentCount = nil, nil, nil
 	}
-
-	started := now
 	stages := NewUnknownStageBreakdown()
-	if effectiveQueued != nil {
-		stages.Queue = ObservedDuration(started.Sub(*effectiveQueued))
+	if queued != nil {
+		stages.Queue = ObservedDuration(claimedAt.Sub(*queued))
+	} else if durableNumber <= 1 && !createdAt.IsZero() {
+		stages.Queue = ObservedDuration(claimedAt.Sub(createdAt))
 	}
-
-	rec := AttemptRecord{
-		AttemptNumber: attemptNum,
-		Kind:          kind,
-		Outcome:       OutcomeInProgress,
-		StartedAt:     &started,
-		Stages:        stages,
-	}
-	t.appendAttemptLocked(entry, rec)
 	if kind == AttemptTranscription {
-		entry.trace.Stages.Queue = stages.Queue.clone()
+		tr.Stages.Queue = stages.Queue.clone()
 	}
+	t.appendAttemptLocked(entry, AttemptRecord{AttemptNumber: number, Kind: kind, Outcome: OutcomeInProgress, StartedAt: &claimedAt, Stages: stages})
 	t.touchLocked(id, entry, now)
-	return attemptNum
+	return Attempt{tracker: t, id: id, traceID: tr.TraceID, kind: kind, number: number}
 }
 
 // AttemptUpdate carries observed stages, metrics, and outcome when finishing or
@@ -578,162 +607,118 @@ type AttemptUpdate struct {
 	SummarySaved  bool // true when summary was durably saved
 }
 
-// FinishAttempt records the final stage timings, metrics, and outcome for an attempt.
-func (t *AudioTimingTracker) FinishAttempt(recordingID string, kind AttemptKind, attemptNumber int, update AttemptUpdate) {
+// update holds the tracker lock for both the attempt and its aggregate.
+// History can finish out of order. Only the latest attempt drives the report.
+func (a Attempt) update(fn func(*traceEntry, *AttemptRecord, bool, time.Time)) {
+	t := a.tracker
 	if t == nil {
 		return
 	}
-	id := OpaqueRecordingID(recordingID)
-	if id == "" {
-		return
-	}
-
 	t.mu.Lock()
 	defer t.mu.Unlock()
-
 	now := t.now().UTC()
 	t.purgeExpiredLocked(now)
-	entry := t.getOrCreateLocked(id, now)
-
-	outcome := sanitizeOutcome(update.Outcome)
-	errCat := sanitizeErrorCategory(update.ErrorCategory)
-
-	idx := -1
-	for i := len(entry.trace.Attempts) - 1; i >= 0; i-- {
-		a := entry.trace.Attempts[i]
-		if a.Kind == kind && (attemptNumber <= 0 || a.AttemptNumber == attemptNumber) {
-			idx = i
-			break
-		}
+	entry := t.entries[a.id]
+	if entry == nil || entry.trace.TraceID != a.traceID {
+		return
 	}
-
-	finished := now
-	if idx >= 0 {
-		a := &entry.trace.Attempts[idx]
-		a.Outcome = outcome
-		a.ErrorCategory = errCat
-		a.FinishedAt = &finished
-		if update.HasStages {
-			// Preserve queue observation computed at StartAttempt unless explicitly replaced with an observed value.
-			if update.Stages.Queue.Status == StageUnknown && a.Stages.Queue.Status != StageUnknown {
-				update.Stages.Queue = a.Stages.Queue.clone()
-			}
-			a.Stages = update.Stages.clone()
-		}
-		applyAttemptMetrics(a, update.Metrics)
+	tr := &entry.trace
+	latest := tr.AttemptCount
+	if a.kind == AttemptSummary {
+		latest = tr.SummaryAttemptCount
 	}
-
-	applyTraceMetrics(&entry.trace, update.Metrics)
-
-	switch kind {
-	case AttemptSummary:
-		if entry.trace.SummaryAttemptCount == 0 {
-			entry.trace.SummaryAttemptCount = 1
+	for i := len(tr.Attempts) - 1; i >= 0; i-- {
+		rec := &tr.Attempts[i]
+		if rec.Kind != a.kind || rec.AttemptNumber != a.number {
+			continue
 		}
-		if attemptNumber == 1 || (attemptNumber <= 0 && entry.trace.SummaryAttemptCount == 1) {
-			entry.trace.SummaryFirstAttemptOutcome = outcome
-		}
-		entry.trace.SummaryEventualOutcome = outcome
-		if update.HasStages && update.Stages.Summary.Status != StageUnknown {
-			entry.trace.Stages.Summary = update.Stages.Summary.clone()
-		}
-		if update.SummarySaved {
-			ts := finished
-			entry.trace.SummaryCompletedAt = &ts
-			if entry.trace.AcceptedAt != nil {
-				entry.trace.AcceptanceToSummary = ObservedDuration(ts.Sub(*entry.trace.AcceptedAt))
-			} else {
-				entry.trace.AcceptanceToSummary = UnknownStage()
+		fn(entry, rec, latest == a.number, now)
+		if a.kind == AttemptSummary {
+			if a.number == 1 {
+				tr.SummaryFirstAttemptOutcome = rec.Outcome
 			}
-		} else if outcome == OutcomeSkipped && entry.trace.Stages.Summary.Status == StageOmitted {
-			entry.trace.AcceptanceToSummary = OmittedStage()
-		}
-	default:
-		if entry.trace.AttemptCount == 0 {
-			entry.trace.AttemptCount = 1
-		}
-		if attemptNumber == 1 || (attemptNumber <= 0 && entry.trace.AttemptCount == 1) {
-			entry.trace.FirstAttemptOutcome = outcome
-		}
-		entry.trace.EventualOutcome = outcome
-		if update.HasStages {
-			if update.Stages.Queue.Status != StageUnknown {
-				entry.trace.Stages.Queue = update.Stages.Queue.clone()
+			if latest == a.number {
+				tr.SummaryEventualOutcome = rec.Outcome
 			}
-			entry.trace.Stages.Preparation = update.Stages.Preparation.clone()
-			entry.trace.Stages.Provider = update.Stages.Provider.clone()
-			entry.trace.Stages.Checkpoint = update.Stages.Checkpoint.clone()
-			entry.trace.Stages.Save = update.Stages.Save.clone()
-		}
-		if update.Readable {
-			ts := finished
-			entry.trace.ReadableAt = &ts
-			if entry.trace.AcceptedAt != nil {
-				entry.trace.AcceptanceToReadable = ObservedDuration(ts.Sub(*entry.trace.AcceptedAt))
-			} else {
-				entry.trace.AcceptanceToReadable = UnknownStage()
+		} else {
+			if a.number == 1 {
+				tr.FirstAttemptOutcome = rec.Outcome
+			}
+			if latest == a.number {
+				tr.EventualOutcome = rec.Outcome
 			}
 		}
+		t.touchLocked(a.id, entry, now)
+		return
 	}
-
-	t.touchLocked(id, entry, now)
 }
 
-// UpdateLatestAttemptOutcome refines the outcome/error category of the most
-// recent attempt (for example, when the durable worker loop requeues a
-// retryable failure or detects shutdown cancellation).
-func (t *AudioTimingTracker) UpdateLatestAttemptOutcome(recordingID string, kind AttemptKind, outcome Outcome, errCategory ErrorCategory) {
-	if t == nil {
-		return
-	}
-	id := OpaqueRecordingID(recordingID)
-	if id == "" {
-		return
-	}
-
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	now := t.now().UTC()
-	t.purgeExpiredLocked(now)
-	entry, ok := t.entries[id]
-	if !ok {
-		return
-	}
-
-	cleanOutcome := sanitizeOutcome(outcome)
-	cleanCat := sanitizeErrorCategory(errCategory)
-
-	var updatedAttemptNum int
-	for i := len(entry.trace.Attempts) - 1; i >= 0; i-- {
-		if entry.trace.Attempts[i].Kind == kind {
-			entry.trace.Attempts[i].Outcome = cleanOutcome
-			if cleanCat != ErrorNone {
-				entry.trace.Attempts[i].ErrorCategory = cleanCat
+// Finish snapshots one processing result. Preserve the first durable
+// publication time even if a user later requests a fresh transcription.
+func (a Attempt) Finish(u AttemptUpdate) {
+	a.update(func(entry *traceEntry, rec *AttemptRecord, latest bool, now time.Time) {
+		if rec.FinishedAt != nil {
+			return
+		}
+		rec.Outcome = sanitizeOutcome(u.Outcome)
+		rec.ErrorCategory = sanitizeErrorCategory(u.ErrorCategory)
+		rec.FinishedAt = &now
+		if u.HasStages {
+			u.Stages.Queue = rec.Stages.Queue
+			rec.Stages = u.Stages.clone()
+		}
+		applyAttemptMetrics(rec, u.Metrics)
+		if !latest {
+			return
+		}
+		tr := &entry.trace
+		if a.kind == AttemptSummary {
+			tr.Stages.Summary = rec.Stages.Summary.clone()
+			if tr.SummaryCompletedAt == nil {
+				tr.AcceptanceToSummary = UnknownStage()
+				if u.SummarySaved {
+					tr.SummaryCompletedAt = &now
+					if tr.AcceptedAt != nil {
+						tr.AcceptanceToSummary = ObservedDuration(now.Sub(*tr.AcceptedAt))
+					}
+				} else if rec.Stages.Summary.Status == StageOmitted {
+					tr.AcceptanceToSummary = OmittedStage()
+				}
 			}
-			updatedAttemptNum = entry.trace.Attempts[i].AttemptNumber
-			break
+			return
 		}
-	}
+		applyTraceMetrics(tr, u.Metrics)
+		summary := tr.Stages.Summary
+		tr.Stages = rec.Stages.clone()
+		tr.Stages.Summary = summary
+		if u.Readable && tr.ReadableAt == nil {
+			tr.ReadableAt = &now
+			if tr.AcceptedAt != nil {
+				tr.AcceptanceToReadable = ObservedDuration(now.Sub(*tr.AcceptedAt))
+			}
+		}
+	})
+}
 
-	switch kind {
-	case AttemptSummary:
-		if updatedAttemptNum == 1 {
-			entry.trace.SummaryFirstAttemptOutcome = cleanOutcome
+// Refine records a durable queue decision without erasing a more precise
+// stage error. Optional title failures cannot undo a published summary.
+func (a Attempt) Refine(outcome Outcome, category ErrorCategory, requeued bool) {
+	a.update(func(entry *traceEntry, rec *AttemptRecord, latest bool, now time.Time) {
+		if rec.Outcome == OutcomeSucceeded || rec.Outcome == OutcomeSkipped || (outcome == OutcomeFailed && (rec.Outcome == OutcomeUnavailable || rec.Outcome == OutcomeCancelled)) {
+			return
 		}
-		if updatedAttemptNum > 0 {
-			entry.trace.SummaryEventualOutcome = cleanOutcome
+		rec.Outcome = sanitizeOutcome(outcome)
+		if category != ErrorNone && (rec.ErrorCategory == ErrorNone || rec.ErrorCategory == ErrorUnknown || category == ErrorLeaseLost || category == ErrorCancelled) {
+			rec.ErrorCategory = sanitizeErrorCategory(category)
 		}
-	default:
-		if updatedAttemptNum == 1 {
-			entry.trace.FirstAttemptOutcome = cleanOutcome
+		if latest && requeued {
+			if a.kind == AttemptSummary {
+				entry.summaryQueued = &now
+			} else {
+				entry.queuedAt = &now
+			}
 		}
-		if updatedAttemptNum > 0 {
-			entry.trace.EventualOutcome = cleanOutcome
-		}
-	}
-
-	t.touchLocked(id, entry, now)
+	})
 }
 
 // Get returns the retained trace for a recording ID or trace ID.
@@ -756,6 +741,9 @@ func (t *AudioTimingTracker) Get(id string) (RecordingTrace, bool) {
 		if entry, exists := t.entries[recID]; exists {
 			return entry.trace.clone(), true
 		}
+	}
+	if entry := t.entries[trimmed]; entry != nil {
+		return entry.trace.clone(), true
 	}
 	opaque := OpaqueRecordingID(trimmed)
 	if entry, ok := t.entries[opaque]; ok {
