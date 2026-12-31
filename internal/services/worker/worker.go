@@ -1430,6 +1430,10 @@ func (p *Pool) ensureMediaSegments(
 	return p.db.ListMediaSegments(ctx, itemType, itemID)
 }
 
+// A stop or deletion can make the guarded publication a no-op. Keep that
+// distinct from a failed database write, even when both happen during save.
+var errAudioStopped = errors.New("audio transcription stopped before completion")
+
 // processAudioTranscription handles audio transcription jobs via Whisper API.
 func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 	ctx := p.ctx
@@ -1765,7 +1769,7 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 	log.Printf("🧵 Audio job %s stitching transcription result", at.ID)
 	latest, err := p.db.GetAudioTranscription(ctx, at.ID)
 	if err == nil && latest.Status == "failed" {
-		return fmt.Errorf("audio transcription stopped before completion")
+		return errAudioStopped
 	}
 	stitchedText, stitchedSegments, stitchedRemovedSegments := sanitizeStitchedTranscription(transcriptText, transcriptionSegments)
 	if stitchedRemovedSegments > 0 {
@@ -1839,7 +1843,7 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 		return fmt.Errorf("failed to save transcription and evidence: %w", err)
 	}
 	if !updated {
-		return fmt.Errorf("audio transcription stopped before completion")
+		return errAudioStopped
 	}
 	// Stop at commit, before formatting, wake-up and webhook work.
 	published = true

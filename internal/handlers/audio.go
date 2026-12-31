@@ -774,6 +774,8 @@ func (h *Handler) RetryAudioTranscription(c *gin.Context) {
 	// Atomically swap from completed/failed to pending. The DB status predicate
 	// closes the concurrent-request window where two re-transcribe clicks could
 	// otherwise enqueue duplicate Whisper jobs.
+	timings := h.audioTimingTracker()
+	enqueueStarted := timings.Now()
 	_, prepared, err := h.DB.PrepareAudioRetranscriptionForActor(c.Request.Context(), at, actor.UserID, actor.APIKeyID)
 	if err != nil {
 		os.Remove(tempFilePath)
@@ -793,7 +795,7 @@ func (h *Handler) RetryAudioTranscription(c *gin.Context) {
 		})
 		return
 	}
-	h.audioTimingTracker().RecordQueued(at.ID, diagnostics.AttemptTranscription, time.Now().UTC())
+	timings.RecordQueued(at.ID, diagnostics.AttemptTranscription, enqueueStarted)
 	if err := h.Worker.Submit(job); err != nil {
 		// The pending state and an S3-backed recovery payload were committed by
 		// one UPDATE transaction. If the richer temporary-path refresh fails,
@@ -1079,6 +1081,8 @@ func (h *Handler) SummarizeAudio(c *gin.Context) {
 	at.SummaryErrorMessage = ""
 	at.SummaryLength = req.Length
 	at.ContentType = contentType
+	timings := h.audioTimingTracker()
+	enqueueStarted := timings.Now()
 	if err := h.DB.QueueAudioSummary(c.Request.Context(), at, payload, usageAccount(c)); err != nil {
 		if writeAIUsageCap(c, err) {
 			return
@@ -1095,7 +1099,7 @@ func (h *Handler) SummarizeAudio(c *gin.Context) {
 		})
 		return
 	}
-	h.audioTimingTracker().RecordQueued(at.ID, diagnostics.AttemptSummary, time.Now().UTC())
+	timings.RecordQueued(at.ID, diagnostics.AttemptSummary, enqueueStarted)
 	h.Worker.Wake()
 
 	c.JSON(http.StatusAccepted, at)

@@ -523,3 +523,46 @@ func TestQueueDecisionPreservesStageErrorAndSkippedSummary(t *testing.T) {
 		t.Fatalf("queue decision lost the reason: %+v", tr)
 	}
 }
+
+func TestSummaryAfterHistoryLoss(t *testing.T) {
+	clock := newFakeClock(time.Unix(100, 0))
+	tracker := NewAudioTimingTracker(AudioTimingOptions{Now: clock.Now, TTL: time.Hour})
+	id := uuid.NewString()
+	tracker.RecordAccepted(id, clock.Now(), nil)
+	a := tracker.StartAttempt(id, AttemptSummary, clock.Now())
+	a.Finish(AttemptUpdate{Outcome: OutcomeFailed})
+	clock.Advance(24 * time.Hour)
+	// A new summary job starts with a fresh durable claim count. The earlier
+	// outcome disappeared with the original trace and can't be inferred.
+	tracker.RecordQueued(id, AttemptSummary, clock.Now())
+	b := tracker.StartClaim(id, AttemptSummary, clock.Now(), clock.Now(), 1)
+	if tr, _ := tracker.Get(id); tr.SummaryFirstAttemptOutcome != OutcomeUnknown {
+		t.Errorf("first summary reported %q after expiry", tr.SummaryFirstAttemptOutcome)
+	}
+	b.Finish(AttemptUpdate{Outcome: OutcomeSucceeded, SummarySaved: true})
+	tr, _ := tracker.Get(id)
+	if tr.SummaryFirstAttemptOutcome != OutcomeUnknown || tr.SummaryEventualOutcome != OutcomeSucceeded || tr.SummaryAttemptCount != 1 {
+		t.Errorf("first = %s, eventual = %s, retained count = %d", tr.SummaryFirstAttemptOutcome, tr.SummaryEventualOutcome, tr.SummaryAttemptCount)
+	}
+}
+
+func TestClaimBeforeEnqueueCallback(t *testing.T) {
+	for _, kind := range []AttemptKind{AttemptSummary, AttemptTranscription} {
+		t.Run(string(kind), func(t *testing.T) {
+			clock := newFakeClock(time.Unix(100, 0))
+			tracker := NewAudioTimingTracker(AudioTimingOptions{Now: clock.Now})
+			id := uuid.NewString()
+			start := clock.Now()
+			clock.Advance(time.Second)
+			tracker.StartClaim(id, kind, start, clock.Now(), 1)
+			clock.Advance(time.Second)
+			tracker.RecordQueued(id, kind, start)
+			clock.Advance(time.Minute)
+			tracker.StartClaim(id, kind, start, clock.Now(), 2)
+			tr, _ := tracker.Get(id)
+			if tr.Attempts[1].Stages.Queue.Status != StageUnknown {
+				t.Error("a late enqueue callback timed a different claim")
+			}
+		})
+	}
+}

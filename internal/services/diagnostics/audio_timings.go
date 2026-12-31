@@ -490,31 +490,32 @@ func (t *AudioTimingTracker) RecordSummaryOmitted(recordingID string) {
 	t.touchLocked(id, entry, now)
 }
 
-// RecordQueued records when a transcription or summary job was queued (for
-// example, on explicit retry or manual summary submission).
-func (t *AudioTimingTracker) RecordQueued(recordingID string, kind AttemptKind, queuedAt time.Time) {
-	if t == nil {
+// RecordQueued runs after a successful enqueue. The caller captures
+// enqueueStarted before writing to the database. A worker can claim the
+// committed job before this callback, in which case its timestamp must
+// never be used for the next claim.
+func (t *AudioTimingTracker) RecordQueued(recordingID string, kind AttemptKind, enqueueStarted time.Time) {
+	if t == nil || enqueueStarted.IsZero() || (kind != AttemptTranscription && kind != AttemptSummary) {
 		return
 	}
 	id := OpaqueRecordingID(recordingID)
 	if id == "" {
 		return
 	}
-
 	t.mu.Lock()
 	defer t.mu.Unlock()
-
 	now := t.now().UTC()
 	t.purgeExpiredLocked(now)
 	entry := t.getOrCreateLocked(id, now)
-	if !queuedAt.IsZero() {
-		ts := queuedAt.UTC()
-		switch kind {
-		case AttemptSummary:
-			entry.summaryQueued = &ts
-		default:
-			entry.queuedAt = &ts
+	for _, attempt := range entry.trace.Attempts {
+		if attempt.Kind == kind && attempt.StartedAt != nil && !attempt.StartedAt.Before(enqueueStarted) {
+			return
 		}
+	}
+	if kind == AttemptSummary {
+		entry.summaryQueued = &now
+	} else {
+		entry.queuedAt = &now
 	}
 	t.touchLocked(id, entry, now)
 }
@@ -560,7 +561,9 @@ func (t *AudioTimingTracker) StartClaim(recordingID string, kind AttemptKind, cr
 		entry.summaryQueued = nil
 		tr.SummaryAttemptCount = number
 		tr.SummaryEventualOutcome = OutcomeInProgress
-		if number == 1 {
+		// A regenerated summary gets a fresh job with claim number one.
+		// Without the recording's acceptance we cannot tell which job was first.
+		if number == 1 && tr.AcceptedAt != nil {
 			tr.SummaryFirstAttemptOutcome = OutcomeInProgress
 		}
 		tr.Stages.Summary = UnknownStage()
@@ -634,7 +637,7 @@ func (a Attempt) update(fn func(*traceEntry, *AttemptRecord, bool, time.Time)) {
 		}
 		fn(entry, rec, latest == a.number, now)
 		if a.kind == AttemptSummary {
-			if a.number == 1 {
+			if a.number == 1 && tr.AcceptedAt != nil {
 				tr.SummaryFirstAttemptOutcome = rec.Outcome
 			}
 			if latest == a.number {

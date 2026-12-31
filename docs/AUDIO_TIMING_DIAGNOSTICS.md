@@ -12,7 +12,7 @@ Each recording trace separates six processing stages plus two end-to-end server 
 
 | Stage / Total | What it measures |
 | --- | --- |
-| `queue` | Time from acceptance or the latest observed enqueue to worker claim. On a first claim the job creation timestamp is a fallback. A recovered retry with no observed requeue time reports `unknown`. |
+| `queue` | Time from acceptance or the latest observed enqueue to worker claim. On a first claim the job creation timestamp is a fallback. Queue time includes the scheduled retry delay. A recovered retry with no observed requeue time reports `unknown`. |
 | `preparation` | Source download from durable storage (if needed), file stat, duration probing (`ffprobe`), transcoding (`ffmpeg`), and splitting into chunks. |
 | `provider` | Cumulative time from speech HTTP dispatch through response processing. Each admitted request counts once, including retries. Waiting for a worker slot, reserving usage and sleeping between retries are excluded. |
 | `checkpoint` | Chunk hashing and checkpoint lookup/write operations during chunked transcription. Marked `omitted` on single-file transcriptions. |
@@ -41,6 +41,8 @@ Allowed enumerated outcomes: `in_progress`, `succeeded`, `retryable_error`, `fai
 When a recording fails on attempt 1 (for example, a transient provider `503` or a save rollback that preserves prior evidence) and succeeds on attempt 2, `first_attempt_outcome` remains `retryable_error` or `failed` while `eventual_outcome` becomes `succeeded`, and both attempts appear in `attempts`.
 
 The trace shows the latest stage measurements for each kind of job. The end-to-end totals include waits and retries up to the first observed publication. Worker attempts and provider calls use separate counters. One worker attempt can send several speech requests. When the first observed claim is a retry, the durable counters can exceed the number of retained attempts and the missing first outcome stays `unknown`.
+
+Each regenerated summary can get a new job with its own claim counter. If the trace lacks the original recording acceptance after a restart, expiry or eviction, the first summary outcome stays `unknown`. The attempt count then reflects observed attempts and any higher durable claim number, a lower bound on lifetime attempts. The eventual outcome still describes the latest observed attempt. Summary queue times appear in individual attempts. The aggregate queue metric covers transcription.
 
 A job queued only to generate a title when summaries are disabled reports `skipped` without adding a summary attempt. A later title retry cannot overwrite a completed summary.
 

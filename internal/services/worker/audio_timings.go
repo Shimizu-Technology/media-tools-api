@@ -3,7 +3,6 @@ package worker
 import (
 	"context"
 	"errors"
-	"net"
 	"strings"
 	"time"
 
@@ -50,7 +49,7 @@ func classifyAudioTimingError(err error, stage string) (diagnostics.Outcome, dia
 	if err == nil {
 		return diagnostics.OutcomeSucceeded, diagnostics.ErrorNone
 	}
-	if errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, errAudioStopped) {
 		return diagnostics.OutcomeCancelled, diagnostics.ErrorCancelled
 	}
 	if errors.Is(err, database.ErrUsageClaimLost) || errors.Is(err, database.ErrSummaryLeaseLost) {
@@ -96,11 +95,6 @@ func classifyAudioTimingError(err error, stage string) (diagnostics.Outcome, dia
 		}
 		return diagnostics.OutcomeFailed, diagnostics.ErrorStorage
 	}
-	var netErr net.Error
-	if errors.As(err, &netErr) {
-		return diagnostics.OutcomeRetryableError, diagnostics.ErrorProviderNetwork
-	}
-
 	lower := strings.ToLower(err.Error())
 	switch {
 	case stage == "quality":
@@ -108,9 +102,10 @@ func classifyAudioTimingError(err error, stage string) (diagnostics.Outcome, dia
 	case strings.Contains(lower, "monthly transcription limit"):
 		return diagnostics.OutcomeFailed, diagnostics.ErrorUsageCap
 	case stage == "preparation":
+		if isRetryableError(err) {
+			return diagnostics.OutcomeRetryableError, diagnostics.ErrorPreparation
+		}
 		return diagnostics.OutcomeFailed, diagnostics.ErrorPreparation
-	case strings.Contains(lower, "stopped before completion"):
-		return diagnostics.OutcomeCancelled, diagnostics.ErrorCancelled
 	case isRetryableError(err):
 		return diagnostics.OutcomeRetryableError, diagnostics.ErrorProviderNetwork
 	default:

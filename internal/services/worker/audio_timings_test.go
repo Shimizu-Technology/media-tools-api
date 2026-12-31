@@ -63,6 +63,27 @@ func TestClassifyAudioTimingError(t *testing.T) {
 			wantCat:     diagnostics.ErrorProviderServer,
 		},
 		{
+			name:        "stopped at save",
+			err:         errAudioStopped,
+			stage:       "save",
+			wantOutcome: diagnostics.OutcomeCancelled,
+			wantCat:     diagnostics.ErrorCancelled,
+		},
+		{
+			name:        "lease lost at save",
+			err:         database.ErrUsageClaimLost,
+			stage:       "save",
+			wantOutcome: diagnostics.OutcomeFailed,
+			wantCat:     diagnostics.ErrorLeaseLost,
+		},
+		{
+			name:        "preparation timeout",
+			err:         context.DeadlineExceeded,
+			stage:       "preparation",
+			wantOutcome: diagnostics.OutcomeRetryableError,
+			wantCat:     diagnostics.ErrorPreparation,
+		},
+		{
 			name:        "save rollback error",
 			err:         errors.New("db rollback"),
 			stage:       "save",
