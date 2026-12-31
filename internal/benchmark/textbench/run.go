@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 )
 
 // Attempt statuses in recorded fixture files.
@@ -21,13 +22,14 @@ const (
 
 // Run statuses in the report.
 const (
-	RunCompleted     = "completed"
-	RunFailed        = "failed"
-	RunAmbiguous     = "ambiguous"
-	RunAbsent        = "absent"
-	RunNotPermitted  = "not_permitted"
-	RunUnverified    = "unverified_model"
-	RunInputMismatch = "input_mismatch"
+	RunCompleted       = "completed"
+	RunFailed          = "failed"
+	RunInvalidSequence = "invalid_attempt_sequence"
+	RunAmbiguous       = "ambiguous"
+	RunAbsent          = "absent"
+	RunNotPermitted    = "not_permitted"
+	RunUnverified      = "unverified_model"
+	RunInputMismatch   = "input_mismatch"
 )
 
 // AttemptOutput is one recorded attempt for a (candidate, case, repeat, attempt).
@@ -181,6 +183,37 @@ type runWork struct {
 	payload *TextPayload
 }
 
+// Discover records before replaying them. Stopping at a missing attempt
+// or at the first success can hide a later bill or a model substitution.
+func recordedAttempts(m *Manifest, c *Candidate, cs *CaseSpec, repeat int) (numbers []int, err error) {
+	dir, err := os.OpenInRoot(m.Dir, filepath.Join(c.Outputs, cs.Code))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, dir.Close()) }()
+	names, err := dir.Readdirnames(-1)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range names {
+		if !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		var r, a int
+		if _, err := fmt.Sscanf(name, "r%d-a%d.json", &r, &a); err != nil || r < 1 || r > m.Repeats || a < 1 || name != fmt.Sprintf("r%d-a%d.json", r, a) {
+			return nil, fmt.Errorf("%w: unexpected attempt file in %s/%s", ErrManifestInvalid, c.ID, cs.Code)
+		}
+		if r == repeat {
+			numbers = append(numbers, a)
+		}
+	}
+	sort.Ints(numbers)
+	return numbers, nil
+}
+
 func runFixture(m *Manifest, c *Candidate, cs *CaseSpec, repeat int) (runWork, error) {
 	rw := runWork{RunResult: RunResult{
 		Candidate: c.ID,
@@ -190,7 +223,14 @@ func runFixture(m *Manifest, c *Candidate, cs *CaseSpec, repeat int) (runWork, e
 		Group:     cs.Group,
 		Repeat:    repeat,
 	}}
+	numbers, err := recordedAttempts(m, c, cs, repeat)
+	if err != nil {
+		return rw, err
+	}
 	if !cs.permits(c.ID) {
+		if len(numbers) > 0 {
+			return rw, fmt.Errorf("%w: recorded output for unapproved %s/%s", ErrManifestInvalid, c.ID, cs.Code)
+		}
 		rw.Status = RunNotPermitted
 		rw.Flags = append(rw.Flags, "case not approved for this route; not run")
 		return rw, nil
@@ -200,20 +240,19 @@ func runFixture(m *Manifest, c *Candidate, cs *CaseSpec, repeat int) (runWork, e
 	timingKnown := true
 	var totalMs float64
 
-	for attempt := 1; attempt <= m.MaxAttempts; attempt++ {
+	if len(numbers) == 0 {
+		rw.Status = RunAbsent
+		rw.Flags = append(rw.Flags, "no recorded output; not imputed")
+		return rw, nil
+	}
+	terminal := false
+	for i, attempt := range numbers {
 		path := filepath.Join(c.Outputs, cs.Code, fmt.Sprintf("r%d-a%d.json", repeat, attempt))
 		out, err := loadAttempt(m, path)
-		if errors.Is(err, os.ErrNotExist) {
-			if attempt == 1 {
-				rw.Status = RunAbsent
-				rw.Flags = append(rw.Flags, "no recorded output; not imputed")
-			}
-			break
-		}
 		if err != nil {
 			return rw, fmt.Errorf("%w: %s/%s attempt %d: %v", ErrManifestInvalid, c.ID, cs.Code, attempt, err)
 		}
-		rw.Attempts = attempt
+		rw.Attempts++
 		rw.AttemptSHA256 = out.digest
 
 		if out.CostMicroUSD == nil {
@@ -238,13 +277,26 @@ func runFixture(m *Manifest, c *Candidate, cs *CaseSpec, repeat int) (runWork, e
 		totalMs += elapsed
 		rw.ActualModel, rw.ActualVersion = out.ActualModel, out.ActualVersion
 
+		// Invalid sequences still contribute all recorded time and cost.
+		// They cannot supply a scoreable response or reuse a prior review.
+		if terminal || attempt != i+1 || attempt > m.MaxAttempts {
+			rw.Flags = append(rw.Flags, fmt.Sprintf("invalid attempt sequence at attempt %d", attempt))
+			rw.Status = RunInvalidSequence
+			rw.FirstPass = false
+			rw.ElapsedMs = nil
+			rw.payload = nil
+			rw.Failures = append(rw.Failures, AttemptFailure{attempt, RunInvalidSequence, out.ActualModel, out.ActualVersion})
+			terminal = true
+			continue
+		}
+		terminal = true
 		// Enforce comparable inputs: every recorded attempt must prove it ran
 		// against the exact pinned source excerpt digest for this case.
 		if out.SourceSHA256 != cs.SourceSHA256 {
 			rw.Status = RunInputMismatch
 			rw.Failures = append(rw.Failures, AttemptFailure{attempt, "source_digest_mismatch", out.ActualModel, out.ActualVersion})
 			rw.Flags = append(rw.Flags, "comparable input violation: recorded source_sha256 does not match pinned case input")
-			break
+			continue
 		}
 
 		// A later successful retry must never conceal a reported model
@@ -254,7 +306,7 @@ func runFixture(m *Manifest, c *Candidate, cs *CaseSpec, repeat int) (runWork, e
 			rw.Status = RunFailed
 			rw.Failures = append(rw.Failures, AttemptFailure{attempt, "model_substituted", out.ActualModel, out.ActualVersion})
 			rw.Flags = append(rw.Flags, "route reported a different model or version than pinned")
-			break
+			continue
 		}
 
 		switch out.Status {
@@ -278,6 +330,7 @@ func runFixture(m *Manifest, c *Candidate, cs *CaseSpec, repeat int) (runWork, e
 				rw.payload = out.Output
 			}
 		case AttemptFailed:
+			terminal = false
 			rw.Status = RunFailed
 			rw.Failures = append(rw.Failures, AttemptFailure{attempt, fallbackCategory(out.ErrorCategory), out.ActualModel, out.ActualVersion})
 			continue
@@ -288,7 +341,6 @@ func runFixture(m *Manifest, c *Candidate, cs *CaseSpec, repeat int) (runWork, e
 		default:
 			return rw, fmt.Errorf("%w: %s/%s attempt %d has status %q", ErrManifestInvalid, c.ID, cs.Code, attempt, out.Status)
 		}
-		break
 	}
 	// With no verified successful output, every recorded attempt is extra work.
 	if rw.Status != RunCompleted {

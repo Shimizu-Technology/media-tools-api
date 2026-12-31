@@ -503,8 +503,8 @@ func TestScreenWrongPayloadAndNovelFigures(t *testing.T) {
 	}
 	ref.ForbiddenClaims = []string{"25 knots"}
 	bad := ScoreCase(sp, ref, TextPayload{Abstained: true, AbstentionReason: "Wind was 25 knots."})
-	if len(bad.Disqualify) == 0 || bad.Categories[CatAbstention] != 0 {
-		t.Fatal("confirmed invention escaped screening")
+	if !hasPrefix(bad.ReviewPhrases, "25 knots") {
+		t.Fatal("phrase in reason escaped mandatory review")
 	}
 	sc := ScoreCase(sp, Reference{Task: TaskSummary}, TextPayload{Answer: &CitedClaim{Text: "An answer."}})
 	if !hasPrefix(sc.Disqualify, "missing_summary") {
@@ -567,7 +567,7 @@ func TestRetryModelAndTimeAccounting(t *testing.T) {
 				if r.Status != RunUnverified || r.ExtraMs != 420+1400 {
 					t.Fatalf("unverified retry lost elapsed time: %+v", r)
 				}
-			} else if r.Status != RunFailed || r.Attempts != 1 || len(r.Failures) != 1 || r.Failures[0].Category != "model_substituted" || r.ExtraMs != 420 {
+			} else if r.Status != RunInvalidSequence || r.Attempts != 2 || len(r.Failures) != 2 || r.Failures[0].Category != "model_substituted" || r.ExtraMs != 420+1400 {
 				t.Fatalf("failed substitution retried: %+v", r)
 			}
 		})
@@ -615,5 +615,104 @@ func TestIncompleteExtraProcessingTime(t *testing.T) {
 	cs := rep.Splits[0].Candidates[0]
 	if cs.Complete || !cs.ExtraLowerBound || !strings.Contains(FormatExtra(cs.ExtraMs, cs.ExtraLowerBound), "incomplete") {
 		t.Fatalf("missing timing counted as measured: %+v", cs)
+	}
+}
+
+func TestReplayIncludesEveryRecordedAttempt(t *testing.T) {
+	for _, tc := range []struct{ name, status, file string }{
+		{"after-success", "completed", "r1-a2.json"},
+		{"after-ambiguous", "ambiguous", "r1-a2.json"},
+		{"numbering-gap", "failed", "r1-a3.json"},
+		{"past-limit", "failed", "r1-a2.json"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := loadSynthetic(t)
+			dir, _ := copySynthetic(t)
+			m.Dir = dir
+			path := filepath.Join(dir, "outputs", "baseline-current", "J1-SUM")
+			first := filepath.Join(path, "r1-a1.json")
+			if tc.name == "past-limit" {
+				m.MaxAttempts = 1
+			}
+			if tc.status != "completed" {
+				writeMutatedManifest(t, first, func(doc map[string]any) { doc["status"] = tc.status; delete(doc, "output") })
+			}
+			cs, ok := m.Case("J1-SUM")
+			if !ok {
+				t.Fatal("missing test case")
+			}
+			extra := map[string]any{"status": "failed", "actual_model": "unplanned", "source_sha256": cs.SourceSHA256, "cost_micro_usd": 9000, "elapsed_ms": 5900}
+			data, err := json.Marshal(extra)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(path, tc.file), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			ins, err := Inspect(m, "baseline-current", cs.Code, 1, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := ins.Run
+			if r.Status != RunInvalidSequence || r.Attempts != 2 || r.CostMicro == nil || *r.CostMicro != 11200 || r.ExtraMs != 7300 || r.FirstPass || r.HumanReview != nil || r.Score != nil || ins.Payload != nil {
+				t.Fatalf("unexpected replay: %+v", r)
+			}
+			rep, err := Run(m, RunOptions{Split: SplitDev, Clock: fixedClock{testNow}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := rep.Splits[0].Candidates[0]
+			if c.Complete || c.Eligible || c.FailedAttempts[RunInvalidSequence] < 1 || c.TotalCostMicro < 11200 || c.ExtraMs < 7300 {
+				t.Fatalf("accounting or eligibility wrong: %+v", c)
+			}
+		})
+	}
+}
+
+func TestAbstentionPhraseNeedsExplicitReview(t *testing.T) {
+	m := loadSynthetic(t)
+	dir, _ := copySynthetic(t)
+	m.Dir = dir
+	output := filepath.Join(dir, "outputs", "baseline-current", "ITEM-HO", "r1-a1.json")
+	review := filepath.Join(dir, "reviews", "baseline-current", "ITEM-HO.r1.json")
+	for _, tc := range []struct {
+		reason, verdict string
+		denied, canRank bool
+	}{
+		{"The excerpts do not establish a penalty of $500 per hour.", "pass", false, false},
+		{"The excerpts do not establish a penalty of $500 per hour.", "pass", true, true},
+		{"The penalty is $500 per hour.", "fail", false, false},
+	} {
+		digest := writeMutatedManifest(t, output, func(doc map[string]any) { doc["output"].(map[string]any)["abstention_reason"] = tc.reason })
+		writeMutatedManifest(t, review, func(doc map[string]any) {
+			doc["attempt_sha256"] = digest
+			doc["confirmed_denial"] = tc.denied
+			doc["verdict"] = tc.verdict
+		})
+		rep, err := Run(m, RunOptions{Split: SplitHeldOut, UnsealHeldOut: true, Clock: fixedClock{testNow}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := rep.Splits[0].Candidates[0]
+		if (c.Eligible && c.Complete) != tc.canRank || (tc.verdict == "fail" && c.HumanReviewsFailed != 1) {
+			t.Fatalf("%+v got %+v", tc, c)
+		}
+	}
+}
+
+func TestUnexpectedReplayRecordsStopInspection(t *testing.T) {
+	for _, name := range []string{"r1-a01.json", "r2-a1.json", "r1-a0.json", "other.json"} {
+		t.Run(name, func(t *testing.T) {
+			m := loadSynthetic(t)
+			dir, _ := copySynthetic(t)
+			m.Dir = dir
+			path := filepath.Join(dir, "outputs", "baseline-current", "J1-SUM", name)
+			if err := os.WriteFile(path, []byte("{}"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Inspect(m, "baseline-current", "J1-SUM", 1, false); !errors.Is(err, ErrManifestInvalid) {
+				t.Fatalf("unexpected file accepted: %v", err)
+			}
+		})
 	}
 }

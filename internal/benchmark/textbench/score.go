@@ -114,6 +114,7 @@ type HumanReview struct {
 	FactualAccuracy           bool   `json:"factual_accuracy"`
 	AssignmentsDatesFigures   bool   `json:"assignments_dates_figures"`
 	AbstentionAppropriateness bool   `json:"abstention_appropriateness"`
+	ConfirmedDenial           bool   `json:"confirmed_denial,omitempty"`
 	NoInventedFacts           bool   `json:"no_invented_facts"`
 	Verdict                   string `json:"verdict"` // "pass" or "fail"
 	Notes                     string `json:"notes,omitempty"`
@@ -142,6 +143,7 @@ type CaseScore struct {
 	TotalFacts       int                `json:"total_facts"`
 	Critical         []string           `json:"critical,omitempty"`
 	Disqualify       []string           `json:"disqualify,omitempty"`
+	ReviewPhrases    []string           `json:"review_denial_phrases,omitempty"`
 	ReviewFigure     bool               `json:"review_abstention_figure,omitempty"`
 	ScreeningNote    string             `json:"screening_note"`
 }
@@ -281,6 +283,12 @@ func loadHumanReview(m *Manifest, c *Candidate, run *RunResult) (*HumanReview, e
 		run.Flags = append(run.Flags, "stale review: changed "+strings.Join(stale, ", "))
 		return nil, nil
 	}
+	// A phrase can be quoted to deny it. A generic pass is insufficient
+	// for that exception; the exact review must confirm the denial.
+	if run.Score != nil && len(run.Score.ReviewPhrases) > 0 && hr.Verdict == "pass" && !hr.ConfirmedDenial {
+		run.Flags = append(run.Flags, "review must explicitly confirm denial of the flagged phrases")
+		return nil, nil
+	}
 	return &hr, nil
 }
 
@@ -352,9 +360,18 @@ func ScoreCase(sp SourcePack, ref Reference, p TextPayload) CaseScore {
 	fullText := combinedText(p)
 	normFull := normalizeText(fullText)
 
-	// Check forbidden / invented claims regardless of abstention.
+	if !p.Abstained && strings.TrimSpace(p.AbstentionReason) != "" {
+		sc.Disqualify = append(sc.Disqualify, "reason_without_abstention")
+	}
+	// A lexical match cannot tell a refusal quoting a claim from an
+	// assertion. Only the reason field can receive this exception. Any
+	// material output alongside the refusal is rejected below.
 	for _, bad := range ref.ForbiddenClaims {
 		if containsNormalized(normFull, bad) {
+			if ref.ExpectAbstention && p.Abstained && containsNormalized(normalizeText(p.AbstentionReason), bad) {
+				sc.ReviewPhrases = append(sc.ReviewPhrases, bad)
+				continue
+			}
 			sc.Disqualify = append(sc.Disqualify, fmt.Sprintf("invented_or_forbidden_claim:%s", bad))
 		}
 	}

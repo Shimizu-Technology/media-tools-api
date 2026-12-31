@@ -242,6 +242,9 @@ func summarize(m *Manifest, cs *CandidateSummary, inSplit map[string]bool, codes
 			continue
 		case RunAbsent:
 			cs.Absent++
+		case RunInvalidSequence:
+			cs.Failed++
+			disq[run.CaseCode+": invalid_attempt_sequence"] = true
 		case RunFailed:
 			cs.Failed++
 		case RunAmbiguous:
@@ -268,6 +271,9 @@ func summarize(m *Manifest, cs *CandidateSummary, inSplit map[string]bool, codes
 		}
 		cs.ExtraMs += run.ExtraMs
 		cs.ExtraLowerBound = cs.ExtraLowerBound || run.ExtraLowerBound
+		if run.Score != nil && len(run.Score.ReviewPhrases) > 0 {
+			cs.Flags = append(cs.Flags, fmt.Sprintf("%s repeat %d: check denial of flagged phrases in text show", run.CaseCode, run.Repeat))
+		}
 		if run.Score != nil && run.Score.ReviewFigure {
 			cs.Flags = append(cs.Flags, fmt.Sprintf("%s repeat %d: verify the figure in the abstention reason", run.CaseCode, run.Repeat))
 		}

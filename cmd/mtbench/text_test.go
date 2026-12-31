@@ -106,3 +106,32 @@ func TestTextVerifyAndShow(t *testing.T) {
 		t.Errorf("expected missing human review notice:\n%s", out)
 	}
 }
+
+func TestTextShowRejectsAndDisplaysContradictoryReason(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.CopyFS(dir, os.DirFS(textFixture)); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "outputs", "baseline-current", "ITEM-QA", "r1-a2.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record map[string]any
+	if err := json.Unmarshal(raw, &record); err != nil {
+		t.Fatal(err)
+	}
+	const claim = "The approved budget was $9,999."
+	record["output"].(map[string]any)["abstention_reason"] = claim
+	raw, err = json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := mtbench("text", "show", "--manifest", filepath.Join(dir, "manifest.json"), "--pin", textPin(t), "--candidate", "baseline-current", "--case", "ITEM-QA")
+	if code != 0 || !strings.Contains(out, claim) || !strings.Contains(out, "DISQUALIFIED: reason_without_abstention") {
+		t.Fatalf("show exit=%d %s %s", code, out, errOut)
+	}
+}

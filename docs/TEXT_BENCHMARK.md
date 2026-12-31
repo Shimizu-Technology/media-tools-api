@@ -63,12 +63,23 @@ go run ./internal/benchmark/textbench/testdata/synthetic/gen.go
   and cannot include an answer or other material claims. Screening flags new
   figures in a reason, permitting numbers from the prompt, passages and gap
   times in minutes and seconds. Reviewers must check their meaning. An unfamiliar number alone requires inspection. A forbidden claim or failed human review disqualifies the route.
+  If a refusal quotes a forbidden phrase, inspect its context in `text show`.
+  Set `confirmed_denial` to true only when the reason denies every flagged
+  claim. A generic pass leaves such a case unreviewed. Mark any invention
+  as a failed review. Giving a reason alongside a non-abstaining answer
+  disqualifies the response.
 - **Retention and unavailable routes:** Each candidate records its
   `retention_check` (`zero_data_retention_required`,
   `zero_data_retention_verified`, `direct_fallback_policy`, `policy_ref`).
   OpenRouter requires verified zero data retention. Direct OpenAI also
   requires explicit direct policy verification. Unknown routes are ineligible. Unavailable routes are
   listed explicitly with their reason and never imputed.
+- **Attempt history:** Keep one JSON file per attempt in each candidate's
+  case directory, named `r<repeat>-a<attempt>.json` starting at one.
+  Only a failed attempt with matching input and no reported model mismatch
+  permits another attempt. Gaps, attempts past the limit and attempts after
+  a terminal result invalidate the run. All recorded costs and elapsed times
+  still count. Malformed names and unplanned repeats stop replay.
 - **Model, latency, and cost integrity:** Unrecorded `actual_model` or
   `actual_version` marks a run `unverified_model`; a mismatch fails as
   `model_substituted`. Unknown cost (`cost_micro_usd: null`) or missing latency

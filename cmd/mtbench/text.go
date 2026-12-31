@@ -173,6 +173,11 @@ func cmdTextShow(args []string, out io.Writer) error {
 		fmt.Fprintln(out, "\ncandidate output:")
 		if p.Abstained {
 			fmt.Fprintf(out, "  ABSTAINED: %s\n", p.AbstentionReason)
+		} else if p.AbstentionReason != "" {
+			fmt.Fprintf(out, "  unexpected abstention reason: %s\n", p.AbstentionReason)
+		}
+		if p.FormattedTranscript != "" {
+			fmt.Fprintf(out, "  formatted transcript: %s\n", p.FormattedTranscript)
 		}
 		if p.Title != "" {
 			fmt.Fprintf(out, "  title: %s\n", p.Title)
@@ -211,6 +216,9 @@ func cmdTextShow(args []string, out io.Writer) error {
 		fmt.Fprintf(out, "\nautomated screening: citations=%.1f facts=%.1f (%d/%d) abstention=%.1f\n",
 			r.Score.Categories[textbench.CatCitations], r.Score.Categories[textbench.CatFacts],
 			r.Score.MatchedFacts, r.Score.TotalFacts, r.Score.Categories[textbench.CatAbstention])
+		for _, phrase := range r.Score.ReviewPhrases {
+			fmt.Fprintf(out, "  Check whether the response denies %q. A pass requires confirmed_denial=true.\n", phrase)
+		}
 		if r.Score.ReviewFigure {
 			fmt.Fprintln(out, "  Verify the figure in the abstention reason against the source.")
 		}
@@ -227,6 +235,9 @@ func cmdTextShow(args []string, out io.Writer) error {
 		fmt.Fprintln(out, "\nhuman review: MISSING (manual review required before live qualification)")
 	} else {
 		hr := r.HumanReview
+		if hr.ConfirmedDenial {
+			fmt.Fprintln(out, "  Reviewer confirmed denial of flagged phrases.")
+		}
 		fmt.Fprintf(out, "\nhuman review: verdict=%s reviewer=%s (citations=%v facts=%v owners_dates_figures=%v abstention=%v no_invented=%v)\n",
 			hr.Verdict, hr.Reviewer, hr.CitationAccuracy, hr.FactualAccuracy, hr.AssignmentsDatesFigures, hr.AbstentionAppropriateness, hr.NoInventedFacts)
 		if hr.Notes != "" {
