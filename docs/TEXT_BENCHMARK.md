@@ -79,6 +79,9 @@ go run ./internal/benchmark/textbench/testdata/synthetic/gen.go
   OpenRouter requires verified zero data retention. Direct OpenAI also
   requires explicit direct policy verification. Unknown routes are ineligible. Unavailable routes are
   listed explicitly with their reason and never imputed.
+- **JSON input** uses unique lowercase field names in each object. The
+  replay rejects duplicate fields, including escaped duplicates and
+  case variants, before interpreting prices, claims or review verdicts.
 - **Attempt history:** Keep one JSON file per attempt in each candidate's
   case directory, named `r<repeat>-a<attempt>.json` starting at one.
   Only a failed attempt with matching input and no reported model mismatch

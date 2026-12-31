@@ -1,10 +1,8 @@
 package textbench
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -204,13 +202,8 @@ func LoadManifest(path, pinnedDigest string, now time.Time) (*Manifest, error) {
 	if digest != pinnedDigest {
 		return nil, fmt.Errorf("%w: file is %s", ErrManifestPin, digest)
 	}
-	if !json.Valid(raw) {
-		return nil, ErrManifestInvalid
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
 	var m Manifest
-	if err := dec.Decode(&m); err != nil {
+	if err := decodeReplay(raw, &m); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrManifestInvalid, err)
 	}
 	m.Digest = digest

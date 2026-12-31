@@ -1,8 +1,6 @@
 package textbench
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -385,13 +383,8 @@ func loadAttempt(m *Manifest, rel string) (AttemptOutput, error) {
 	if err != nil {
 		return AttemptOutput{}, err
 	}
-	if !json.Valid(raw) {
-		return AttemptOutput{}, ErrManifestInvalid
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
 	var out AttemptOutput
-	err = dec.Decode(&out)
+	err = decodeReplay(raw, &out)
 	out.digest = DigestBytes(raw)
 	return out, err
 }

@@ -1,8 +1,6 @@
 package textbench
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -159,13 +157,11 @@ func LoadSourcePack(m *Manifest, cs *CaseSpec) (SourcePack, error) {
 	if err != nil {
 		return SourcePack{}, fmt.Errorf("%w: source for %q unreadable: %w", ErrInputFingerprint, cs.Code, err)
 	}
-	if DigestBytes(raw) != cs.SourceSHA256 || !json.Valid(raw) {
+	if DigestBytes(raw) != cs.SourceSHA256 {
 		return SourcePack{}, fmt.Errorf("%w: source digest mismatch for %q", ErrInputFingerprint, cs.Code)
 	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
 	var sp SourcePack
-	if err := dec.Decode(&sp); err != nil {
+	if err := decodeReplay(raw, &sp); err != nil {
 		return SourcePack{}, fmt.Errorf("%w: source for %q: %v", ErrManifestInvalid, cs.Code, err)
 	}
 	if sp.CaseCode != cs.Code {
@@ -211,13 +207,11 @@ func LoadReference(m *Manifest, cs *CaseSpec) (Reference, error) {
 	if err != nil {
 		return Reference{}, fmt.Errorf("%w: reference for %q unreadable: %w", ErrInputFingerprint, cs.Code, err)
 	}
-	if DigestBytes(raw) != cs.ReferenceSHA256 || !json.Valid(raw) {
+	if DigestBytes(raw) != cs.ReferenceSHA256 {
 		return Reference{}, fmt.Errorf("%w: reference digest mismatch for %q", ErrInputFingerprint, cs.Code)
 	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
 	var ref Reference
-	if err := dec.Decode(&ref); err != nil {
+	if err := decodeReplay(raw, &ref); err != nil {
 		return Reference{}, fmt.Errorf("%w: reference for %q: %v", ErrManifestInvalid, cs.Code, err)
 	}
 	if ref.CaseCode != cs.Code || ref.Task != cs.Task {
@@ -252,13 +246,8 @@ func loadHumanReview(m *Manifest, c *Candidate, run *RunResult) (*HumanReview, e
 	if err != nil {
 		return nil, fmt.Errorf("%w: review for %s/%s: %v", ErrManifestInvalid, c.ID, caseCode, err)
 	}
-	if !json.Valid(raw) {
-		return nil, fmt.Errorf("%w: invalid JSON in review %s", ErrManifestInvalid, rel)
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
 	var hr HumanReview
-	if err := dec.Decode(&hr); err != nil {
+	if err := decodeReplay(raw, &hr); err != nil {
 		return nil, fmt.Errorf("%w: review %s: %v", ErrManifestInvalid, rel, err)
 	}
 	if hr.CaseCode != caseCode || hr.Candidate != c.ID {
