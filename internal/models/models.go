@@ -301,6 +301,7 @@ type AudioTranscription struct {
 	Title               string              `json:"title,omitempty" db:"-"`
 	Filename            string              `json:"filename" db:"filename"`
 	OriginalName        string              `json:"original_name" db:"original_name"`
+	TitleManuallySet    bool                `json:"-" db:"title_manually_set"`
 	AudioS3Key          string              `json:"audio_s3_key,omitempty" db:"audio_s3_key"`
 	AudioS3Status       string              `json:"audio_s3_status,omitempty" db:"audio_s3_status"`
 	AudioS3Size         int64               `json:"audio_s3_size,omitempty" db:"audio_s3_size"`

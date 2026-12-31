@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent } from 'react';
 import { ArrowUp, Loader2 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -11,6 +11,7 @@ import { itemDetailPath } from '../lib/library';
 import { useAuthContext } from '../contexts/useAuthContext';
 import { useAIProcessingConsent } from '../contexts/useAIProcessingConsent';
 import { AIContentReportButton } from './AIContentReportButton';
+import { Button } from './ui/Button';
 import { Notice } from './ui/Field';
 
 /**
@@ -34,21 +35,37 @@ export function ChatPanel({ itemId, itemType, placeholder, onCitationClick, auto
   const draft = useMemo(() => chatDraft(user?.id, itemType, itemId), [user?.id, itemType, itemId]);
   const input = useSyncExternalStore(draft.subscribe, draft.read);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [isSending, setIsSending] = useState(false);
   const [error, setError] = useState('');
   const scrollRef = useRef<HTMLDivElement>(null);
   const loadedRef = useRef(false);
   const navigate = useNavigate();
 
-  useEffect(() => {
-    let current = true;
+  const loadChat = useCallback((isCurrent?: () => boolean) => {
+    setIsLoading(true);
+    setLoadError('');
     loadedRef.current = false;
     getChat(itemType, itemId)
-      .then((response) => { if (current) setMessages(response.messages || []); })
-      .catch((err: unknown) => { if (current) setError(getErrorMessage(err)); })
-      .finally(() => { if (current) setIsLoading(false); });
-    return () => { current = false; };
+      .then((response) => {
+        if (!isCurrent || isCurrent()) {
+          setMessages(response.messages || []);
+          setLoadError('');
+        }
+      })
+      .catch((err: unknown) => {
+        if (!isCurrent || isCurrent()) setLoadError(getErrorMessage(err));
+      })
+      .finally(() => {
+        if (!isCurrent || isCurrent()) setIsLoading(false);
+      });
   }, [itemId, itemType]);
+
+  useEffect(() => {
+    let current = true;
+    loadChat(() => current);
+    return () => { current = false; };
+  }, [loadChat]);
 
   // Scroll the conversation box itself, never the page. The first load lands
   // on the latest message without animating.
@@ -90,6 +107,12 @@ export function ChatPanel({ itemId, itemType, placeholder, onCitationClick, auto
       <div ref={scrollRef} className={`min-h-0 overflow-y-auto overscroll-contain ${fill ? 'flex-1' : 'max-h-[min(60dvh,520px)]'}`} aria-live="polite">
         {isLoading ? (
           <p className="flex min-h-11 items-center gap-2 text-callout text-text-secondary" role="status"><Loader2 className="h-4 w-4 animate-spin" />Loading the conversation…</p>
+        ) : loadError && messages.length === 0 ? (
+          <div className="py-2">
+            <Notice tone="error" action={<Button variant="plain" onClick={() => loadChat()}>Try again</Button>}>
+              {loadError}
+            </Notice>
+          </div>
         ) : messages.length === 0 ? (
           <p className="py-2 text-callout text-text-secondary">{readOnly ? 'No previous questions.' : 'Ask anything about this. Answers cite where they came from.'}</p>
         ) : (

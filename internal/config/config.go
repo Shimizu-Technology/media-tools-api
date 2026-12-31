@@ -56,6 +56,7 @@ type Config struct {
 	OpenRouterAPIKey       string
 	OpenRouterModel        string // Default model for summaries
 	OpenRouterChatModel    string // Optional faster model for interactive chat
+	OpenRouterTitleModel   string // Optional model for automatic recording titles (defaults to chat/summary model)
 	OpenRouterProviderSort string // price, latency, or throughput
 
 	// OpenAI settings (for Whisper/audio transcription and summary fallback)
@@ -147,6 +148,7 @@ func Load() (*Config, error) {
 		// Interactive Q&A favors a fast workhorse model; durable summaries keep
 		// the separately configured quality-oriented model above.
 		OpenRouterChatModel:    getEnv("OPENROUTER_CHAT_MODEL", "openai/gpt-4.1-mini"),
+		OpenRouterTitleModel:   strings.TrimSpace(getEnv("OPENROUTER_TITLE_MODEL", "")),
 		OpenRouterProviderSort: getEnv("OPENROUTER_PROVIDER_SORT", "throughput"),
 
 		// OpenAI (Whisper/API for audio transcription and a direct summary

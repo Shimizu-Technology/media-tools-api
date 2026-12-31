@@ -286,6 +286,7 @@ func (h *Handler) PostCollectionChat(c *gin.Context) {
 		})
 		return
 	}
+	req.Model = strings.TrimSpace(req.Model)
 	if !h.allowTextProcessing(c, req.Model, h.Summarizer.CheckChat) {
 		return
 	}

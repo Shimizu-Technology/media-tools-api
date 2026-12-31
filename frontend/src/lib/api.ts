@@ -312,7 +312,7 @@ export interface AudioTranscription {
   waveform?: number[];
   summary_model?: string;
   summary_length: 'short' | 'medium' | 'detailed';
-  summary_status: 'none' | 'pending' | 'processing' | 'completed' | 'failed';
+  summary_status: 'none' | 'pending' | 'processing' | 'completed' | 'failed' | 'skipped';
   summary_evidence?: SummaryEvidence;
   summary_error_message?: string;
   created_at: string;

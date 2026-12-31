@@ -351,3 +351,241 @@ func TestSamePoolReclaimUsesNewOwner(t *testing.T) {
 		t.Fatal("a late worker could acknowledge another claim")
 	}
 }
+
+func TestTextMigrationPreservesChoicesAttributionAndRecovery(t *testing.T) {
+	db := backfillDB(t)
+	ctx := context.Background()
+	cutoff := time.Date(2027, 1, 13, 0, 0, 0, 0, time.UTC)
+
+	user := uuid.NewString()
+	audioID := uuid.NewString()
+	if _, err := db.ExecContext(ctx, `INSERT INTO users(id,email,password_hash) VALUES($1,$2,'unused')`, user, user+"@example.invalid"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = db.ExecContext(ctx, `DELETE FROM background_jobs WHERE resource_id=$1`, audioID)
+		_, _ = db.ExecContext(ctx, `DELETE FROM audio_transcriptions WHERE id=$1`, audioID)
+		_, _ = db.ExecContext(ctx, `DELETE FROM users WHERE id=$1`, user)
+	})
+	if err := db.EnsureUsagePolicy(ctx, user, 300, 10, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	// Seed previously summarized audio with historic attribution openai/gpt-4o.
+	if _, err := db.ExecContext(ctx, `INSERT INTO audio_transcriptions
+		(id,filename,original_name,user_id,status,transcript_text,summary_text,summary_model,summary_status)
+		VALUES($1,'rec.wav','recording-2026-12-31-10-00-00.wav',$2,'completed','We agreed to ship the release on Friday.','Earlier summary','openai/gpt-4o','completed')`, audioID, user); err != nil {
+		t.Fatal(err)
+	}
+
+	claimAudioSummary := func(pool *Pool) models.BackgroundJob {
+		var job models.BackgroundJob
+		if err := db.GetContext(ctx, &job, `UPDATE background_jobs SET status='running',locked_by=$2,
+			lease_expires_at=NOW()+INTERVAL '1 minute',attempts=attempts+1
+			WHERE resource_id=$1 AND job_type='audio_summary' AND status='queued' RETURNING *`, audioID, pool.instanceID); err != nil {
+			t.Fatal(err)
+		}
+		return job
+	}
+
+	// 1. Queued repeat with EXPLICIT retired model across restart & cutoff:
+	//    must return selection error, zero provider calls, zero net usage, and preserve historic summary_model + summary_text.
+	at, err := db.GetAudioTranscription(ctx, audioID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at.SummaryStatus = "pending"
+	at.SummaryErrorMessage = ""
+	explicitPayload, _ := json.Marshal(AudioSummaryPayload{AudioID: audioID, Model: "openai/gpt-4o", Length: "medium", ContentType: "meeting"})
+	if err := db.QueueAudioSummary(ctx, at, explicitPayload, user); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate restart: RecoverAudioSummaryJobs must NOT overwrite the durable payload's explicit model.
+	migratedSvc := summary.NewWithModels("synthetic-key", "fixture/qualified-v2", "fixture/qualified-chat-v2", "")
+	migratedSvc.Policy.Now = func() time.Time { return cutoff }
+	pool := NewPool(1, 1, db, nil, migratedSvc)
+	defer pool.Stop()
+	if _, err := pool.RecoverAudioSummaryJobs(ctx, 50); err != nil {
+		t.Fatal(err)
+	}
+
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	providerCalls := 0
+	http.DefaultTransport = checkpointTransport(func(req *http.Request) (*http.Response, error) {
+		providerCalls++
+		return &http.Response{
+			StatusCode: 200,
+			Header:     make(http.Header),
+			Body: io.NopCloser(strings.NewReader(
+				`{"model":"fixture/qualified-v2","choices":[{"message":{"content":"{\"summary\":{\"text\":\"Migrated summary\",\"citations\":[]},\"key_points\":[],\"action_items\":[],\"decisions\":[],\"topics\":[]}"}}]}`,
+			)),
+		}, nil
+	})
+
+	job := claimAudioSummary(pool)
+	pool.runClaimedJob(0, &job)
+	if providerCalls != 0 {
+		t.Fatalf("explicit retired repeat made %d provider calls, want 0", providerCalls)
+	}
+	saved, err := db.GetAudioTranscription(ctx, audioID)
+	if err != nil || saved.SummaryStatus != "failed" ||
+		!strings.Contains(saved.SummaryErrorMessage, "This AI model is unavailable") ||
+		saved.SummaryText != "Earlier summary" || saved.SummaryModel != "openai/gpt-4o" {
+		t.Fatalf("explicit retired repeat mutated historic attribution or missed selection error: %+v, err=%v", saved, err)
+	}
+	usage, err := db.AccountUsage(ctx, user)
+	if err != nil || usage.AIRequests != 0 {
+		t.Fatalf("explicit retired repeat charged usage: %+v, err=%v", usage, err)
+	}
+	var jobStatus string
+	if err := db.GetContext(ctx, &jobStatus, `SELECT status FROM background_jobs WHERE id=$1`, job.ID); err != nil || jobStatus != "failed" {
+		t.Fatalf("explicit retired repeat job status = %q (want terminal failed), err=%v", jobStatus, err)
+	}
+
+	// 2. Queued repeat with NO explicit model (default) while ALL text routes are unavailable:
+	//    must fail with default-unavailable reason, zero provider calls, zero usage, preserve historic output.
+	at, _ = db.GetAudioTranscription(ctx, audioID)
+	at.SummaryStatus = "pending"
+	at.SummaryErrorMessage = ""
+	defaultPayload, _ := json.Marshal(AudioSummaryPayload{AudioID: audioID, Length: "medium", ContentType: "meeting"})
+	if err := db.QueueAudioSummary(ctx, at, defaultPayload, user); err != nil {
+		t.Fatal(err)
+	}
+	unavailableSvc := summary.New("synthetic-key", "openai/gpt-4.1-mini")
+	unavailableSvc.Policy.Now = func() time.Time { return cutoff }
+	unavailPool := NewPool(1, 1, db, nil, unavailableSvc)
+	defer unavailPool.Stop()
+	job = claimAudioSummary(unavailPool)
+	unavailPool.runClaimedJob(0, &job)
+	if providerCalls != 0 {
+		t.Fatalf("unavailable default repeat made %d provider calls, want 0", providerCalls)
+	}
+	saved, _ = db.GetAudioTranscription(ctx, audioID)
+	if saved.SummaryStatus != "failed" ||
+		!strings.Contains(saved.SummaryErrorMessage, "AI summaries and answers are unavailable") ||
+		saved.SummaryText != "Earlier summary" || saved.SummaryModel != "openai/gpt-4o" {
+		t.Fatalf("unavailable default repeat state: %+v", saved)
+	}
+	usage, _ = db.AccountUsage(ctx, user)
+	if usage.AIRequests != 0 {
+		t.Fatalf("unavailable default repeat charged usage: %+v", usage)
+	}
+
+	// 3. Explicit retry after a qualified default route is restored:
+	//    must succeed with the new qualified model and update summary_model.
+	at, _ = db.GetAudioTranscription(ctx, audioID)
+	at.SummaryStatus = "pending"
+	at.SummaryErrorMessage = ""
+	if err := db.QueueAudioSummary(ctx, at, defaultPayload, user); err != nil {
+		t.Fatal(err)
+	}
+	segments, err := db.ListMediaSegments(ctx, "audio", audioID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(segments) == 0 {
+		// Let worker create legacy segments, then capture its first segment ID dynamically.
+	}
+	http.DefaultTransport = checkpointTransport(func(req *http.Request) (*http.Response, error) {
+		providerCalls++
+		segs, _ := db.ListMediaSegments(ctx, "audio", audioID)
+		segID := ""
+		if len(segs) > 0 {
+			segID = segs[0].ID
+		}
+		payload := `{"summary":{"text":"Migrated summary","citations":["` + segID + `"]},"key_points":[{"text":"Ship Friday","citations":["` + segID + `"]}],"action_items":[],"decisions":[],"topics":[]}`
+		encoded, _ := json.Marshal(payload)
+		return &http.Response{
+			StatusCode: 200,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"model":"fixture/qualified-v2","choices":[{"message":{"content":` + string(encoded) + `}}]}`)),
+		}, nil
+	})
+	job = claimAudioSummary(pool)
+	pool.runClaimedJob(0, &job)
+	saved, _ = db.GetAudioTranscription(ctx, audioID)
+	if saved.SummaryStatus != "completed" || saved.SummaryModel != "fixture/qualified-v2" || saved.SummaryText != "Migrated summary" || providerCalls != 1 {
+		t.Fatalf("restored default retry failed: calls=%d saved=%+v", providerCalls, saved)
+	}
+	usage, _ = db.AccountUsage(ctx, user)
+	if usage.AIRequests != 1 {
+		t.Fatalf("restored default retry usage = %+v, want 1", usage)
+	}
+
+	// 4. Automatic title generation: manual edit (`title_manually_set=true`) skips provider dispatch and charges zero usage.
+	t.Setenv("OPENROUTER_TITLE_MODEL", "")
+	if _, err := db.ExecContext(ctx, `UPDATE audio_transcriptions SET title_manually_set=true WHERE id=$1`, audioID); err != nil {
+		t.Fatal(err)
+	}
+	titleCalls := 0
+	http.DefaultTransport = checkpointTransport(func(*http.Request) (*http.Response, error) {
+		titleCalls++
+		return &http.Response{
+			StatusCode: 200,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"model":"fixture/qualified-chat-v2","choices":[{"message":{"content":"Should Not Overwrite"}}]}`)),
+		}, nil
+	})
+	titlePayload, _ := json.Marshal(AudioSummaryPayload{AudioID: audioID, Automatic: true, TitleOnly: true, TitleSource: "recording-2026-12-31-10-00-00.wav"})
+	if err := runAudioSummaryFixture(t, pool, audioID, titlePayload); err != nil {
+		t.Fatalf("manual title skip returned error: %v", err)
+	}
+	if titleCalls != 0 {
+		t.Fatalf("manually edited title made %d provider calls, want 0", titleCalls)
+	}
+	usage, _ = db.AccountUsage(ctx, user)
+	if usage.AIRequests != 1 {
+		t.Fatalf("manual title skip changed usage: %+v, want 1", usage)
+	}
+
+	// 5. Automatic title generation without OPENROUTER_TITLE_MODEL uses migrated qualified default (not hardcoded gpt-4o-mini).
+	if _, err := db.ExecContext(ctx, `UPDATE audio_transcriptions SET title_manually_set=false WHERE id=$1`, audioID); err != nil {
+		t.Fatal(err)
+	}
+	http.DefaultTransport = checkpointTransport(func(*http.Request) (*http.Response, error) {
+		titleCalls++
+		return &http.Response{
+			StatusCode: 200,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"model":"fixture/qualified-chat-v2","choices":[{"message":{"content":"Friday Release Sync"}}]}`)),
+		}, nil
+	})
+	if err := runAudioSummaryFixture(t, pool, audioID, titlePayload); err != nil {
+		t.Fatalf("migrated title generation failed: %v", err)
+	}
+	saved, _ = db.GetAudioTranscription(ctx, audioID)
+	if titleCalls != 1 || saved.OriginalName != "Friday Release Sync" {
+		t.Fatalf("migrated title: calls=%d name=%q", titleCalls, saved.OriginalName)
+	}
+
+	// 6. Video summary legacy recovery rebuilt from a summaries row ignores historic model_used.
+	video := &models.Transcript{YouTubeID: uuid.NewString()[:11], Status: models.StatusCompleted, TranscriptText: "Synthetic video transcript."}
+	if err := db.CreateTranscript(ctx, video); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = db.ExecContext(ctx, `DELETE FROM transcripts WHERE id=$1`, video.ID) })
+	legacySummaryID := uuid.NewString()
+	if _, err := db.ExecContext(ctx, `INSERT INTO summaries(id,transcript_id,model_used,status,length,style) VALUES($1,$2,'openai/gpt-4o','pending','medium','bullet')`, legacySummaryID, video.ID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = db.ExecContext(ctx, `DELETE FROM background_jobs WHERE resource_id=$1`, legacySummaryID) })
+	// Delete the trigger-created job to simulate legacy recovery from a summaries row without a durable job.
+	if _, err := db.ExecContext(ctx, `DELETE FROM background_jobs WHERE resource_id=$1 AND job_type='summary_generation'`, legacySummaryID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.RecoverSummaryJobs(ctx, 50); err != nil {
+		t.Fatal(err)
+	}
+	var recoveredPayload []byte
+	if err := db.GetContext(ctx, &recoveredPayload, `SELECT payload FROM background_jobs WHERE resource_id=$1 AND job_type='summary_generation' AND status='queued'`, legacySummaryID); err != nil {
+		t.Fatal(err)
+	}
+	var parsed SummaryPayload
+	if err := json.Unmarshal(recoveredPayload, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if parsed.Model != "" {
+		t.Fatalf("legacy summary recovery treated historic model_used as explicit choice: %q", parsed.Model)
+	}
+}

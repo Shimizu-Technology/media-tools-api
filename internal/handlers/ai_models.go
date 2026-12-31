@@ -23,8 +23,16 @@ var publicAIModels = map[string]bool{
 }
 
 func (h *Handler) allowAIModel(c *gin.Context, model string) bool {
-	if strings.TrimSpace(model) == "" || publicAIModels[strings.TrimSpace(model)] {
+	trimmed := strings.TrimSpace(model)
+	if trimmed == "" || publicAIModels[trimmed] {
 		return true
+	}
+	if h.Summarizer != nil {
+		for _, allowed := range h.Summarizer.AllowedConfiguredModels() {
+			if trimmed == allowed {
+				return true
+			}
+		}
 	}
 	account := usageAccount(c)
 	// Derive exemption from exact owner configuration, not the legacy prefix helper.

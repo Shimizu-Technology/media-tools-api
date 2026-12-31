@@ -6,6 +6,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -219,6 +220,7 @@ func (h *Handler) CreateSummary(c *gin.Context) {
 		return
 	}
 
+	req.Model = strings.TrimSpace(req.Model)
 	if !h.allowTextProcessing(c, req.Model, h.Summarizer.CheckSummary) {
 		return
 	}
@@ -262,10 +264,12 @@ func (h *Handler) CreateSummary(c *gin.Context) {
 		return
 	}
 
+	// Keep model_used empty until completion so historic attribution stays
+	// separate from the explicit choice stored in the durable job payload.
 	summaryRecord := &models.Summary{
 		ID:           uuid.NewString(),
 		TranscriptID: req.TranscriptID,
-		ModelUsed:    req.Model,
+		ModelUsed:    "",
 		KeyPoints:    json.RawMessage(`[]`),
 		Length:       req.Length,
 		Style:        req.Style,

@@ -3,6 +3,7 @@ package summary
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -646,4 +647,87 @@ func TestFallbackCutoffAtFinalDispatch(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGenerateTitleFollowsQualifiedDefaultsAndPrivacy(t *testing.T) {
+	cutoff := time.Date(2027, 1, 13, 0, 0, 0, 0, time.UTC)
+
+	t.Run("inherits migrated chat default with ZDR when title model unset", func(t *testing.T) {
+		service := NewWithModels("fixture-key", "fixture/summary-v2", "fixture/chat-v2", "throughput")
+		service.Policy.Now = func() time.Time { return cutoff }
+		var seenModel string
+		var seenZDR bool
+		var seenCollection string
+		service.httpClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Host != "openrouter.ai" {
+				t.Fatalf("unexpected host %s", req.URL.Host)
+			}
+			var body chatRequest
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			seenModel = body.Model
+			if body.Provider != nil {
+				seenZDR = body.Provider.ZDR
+				seenCollection = body.Provider.DataCollection
+			}
+			return &http.Response{
+				StatusCode: 200,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"model":"fixture/chat-v2","choices":[{"message":{"content":"Quarterly Planning Sync"}}]}`)),
+			}, nil
+		})}
+		title, model, err := service.GenerateTitle(context.Background(), "We reviewed Q1 goals.", "")
+		if err != nil {
+			t.Fatalf("GenerateTitle error: %v", err)
+		}
+		if title != "Quarterly Planning Sync" || model != "fixture/chat-v2" || seenModel != "fixture/chat-v2" {
+			t.Fatalf("got title=%q model=%q sent=%q", title, model, seenModel)
+		}
+		if !seenZDR || seenCollection != "deny" {
+			t.Fatalf("OpenRouter privacy flags not enforced: zdr=%v data_collection=%q", seenZDR, seenCollection)
+		}
+	})
+
+	t.Run("direct fallback stays usable for titles when OpenRouter key is absent", func(t *testing.T) {
+		service := NewWithModels("", "openai/gpt-4.1-mini", "openai/gpt-4.1-mini", "").
+			WithTitleModel("openai/gpt-4o-mini").
+			WithOpenAIFallback("fixture-openai-key", "fixture-direct-qualified")
+		service.Policy.Now = func() time.Time { return cutoff }
+		var seenModel string
+		service.httpClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Host != "api.openai.com" {
+				t.Fatalf("unexpected host %s", req.URL.Host)
+			}
+			var body chatRequest
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			seenModel = body.Model
+			return &http.Response{
+				StatusCode: 200,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"model":"fixture-direct-qualified","choices":[{"message":{"content":"Team Standup"}}]}`)),
+			}, nil
+		})}
+		title, model, err := service.GenerateTitle(context.Background(), "Standup notes.", "")
+		if err != nil || title != "Team Standup" || model != "fixture-direct-qualified" || seenModel != "fixture-direct-qualified" {
+			t.Fatalf("got title=%q model=%q sent=%q err=%v", title, model, seenModel, err)
+		}
+	})
+
+	t.Run("retired title model is refused as default unavailable without explicit selection", func(t *testing.T) {
+		service := NewWithModels("fixture-key", "fixture/summary-v2", "fixture/chat-v2", "").
+			WithTitleModel("openai/gpt-4o-mini")
+		service.Policy.Now = func() time.Time { return cutoff }
+		service.httpClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			t.Fatal("retired title model dispatched")
+			return nil, nil
+		})}
+		_, _, err := service.GenerateTitle(context.Background(), "Notes.", "")
+		var unavailable *modelpolicy.Unavailable
+		if !errors.As(err, &unavailable) || unavailable.ExplicitSelection {
+			t.Fatalf("got err=%v, want default Unavailable", err)
+		}
+	})
 }
