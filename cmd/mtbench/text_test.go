@@ -78,7 +78,7 @@ func TestTextVerifyAndShow(t *testing.T) {
 	p := textPin(t)
 
 	code, out, errOut := mtbench("text", "verify", "--manifest", m, "--pin", p)
-	if code != 0 || !strings.Contains(out, "8 cases fingerprinted") {
+	if code != 0 || !strings.Contains(out, "10 cases fingerprinted") {
 		t.Fatalf("verify exit %d out=%q err=%q", code, out, errOut)
 	}
 

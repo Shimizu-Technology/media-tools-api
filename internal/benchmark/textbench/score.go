@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -51,17 +52,17 @@ type TranscriptGap struct {
 // Reference is the human-checked rubric and automated screening expectation
 // for one text benchmark case.
 type Reference struct {
-	CaseCode                string         `json:"case_code"`
-	Task                    string         `json:"task"`
-	Checked                 bool           `json:"checked"`
-	CheckedBy               string         `json:"checked_by"`
-	ExpectAbstention        bool           `json:"expect_abstention"`
-	RequireWordsUnchanged   bool           `json:"require_words_unchanged,omitempty"`
-	RequiredEvidenceIDs     []string       `json:"required_evidence_ids,omitempty"`
-	ForbiddenEvidenceIDs    []string       `json:"forbidden_evidence_ids,omitempty"`
-	ExpectedFacts           []ExpectedFact `json:"expected_facts,omitempty"`
-	ForbiddenClaims         []string       `json:"forbidden_claims,omitempty"`
-	RubricNotes             string         `json:"rubric_notes"`
+	CaseCode              string         `json:"case_code"`
+	Task                  string         `json:"task"`
+	Checked               bool           `json:"checked"`
+	CheckedBy             string         `json:"checked_by"`
+	ExpectAbstention      bool           `json:"expect_abstention"`
+	RequireWordsUnchanged bool           `json:"require_words_unchanged,omitempty"`
+	RequiredEvidenceIDs   []string       `json:"required_evidence_ids,omitempty"`
+	ForbiddenEvidenceIDs  []string       `json:"forbidden_evidence_ids,omitempty"`
+	ExpectedFacts         []ExpectedFact `json:"expected_facts,omitempty"`
+	ForbiddenClaims       []string       `json:"forbidden_claims,omitempty"`
+	RubricNotes           string         `json:"rubric_notes"`
 }
 
 // ExpectedFact is one structured factual anchor (assignment, date, figure, or
@@ -96,10 +97,14 @@ type TextPayload struct {
 	FormattedTranscript string       `json:"formatted_transcript,omitempty"`
 }
 
-// HumanReview is the recorded manual audit verdict for one (candidate, case).
+// HumanReview is the recorded manual audit verdict for one (candidate, case, repeat).
 // Automated lexical/citation screening alone never proves factuality; a live
 // recommendation fails closed without complete, passing human reviews.
 type HumanReview struct {
+	ManifestSHA256            string `json:"manifest_sha256"`
+	AttemptSHA256             string `json:"attempt_sha256"`
+	Repeat                    int    `json:"repeat"`
+	Attempt                   int    `json:"attempt"`
 	CaseCode                  string `json:"case_code"`
 	Candidate                 string `json:"candidate"`
 	Reviewer                  string `json:"reviewer"`
@@ -115,7 +120,8 @@ type HumanReview struct {
 
 // Passed reports whether every required human review dimension passed.
 func (hr HumanReview) Passed() bool {
-	return strings.TrimSpace(hr.Reviewer) != "" &&
+	_, err := time.Parse(time.RFC3339, hr.ReviewedAt)
+	return err == nil && strings.TrimSpace(hr.Reviewer) != "" &&
 		hr.Verdict == "pass" &&
 		hr.CitationAccuracy &&
 		hr.FactualAccuracy &&
@@ -126,16 +132,16 @@ func (hr HumanReview) Passed() bool {
 
 // CaseScore is the automated screening result for one completed run.
 type CaseScore struct {
-	Categories        map[string]float64 `json:"categories"`
-	Abstained         bool               `json:"abstained"`
-	ExpectedAbstain   bool               `json:"expected_abstention"`
-	WordsUnchangedOK  *bool              `json:"words_unchanged_ok,omitempty"`
-	MissingFacts      []string           `json:"missing_facts,omitempty"`
-	MatchedFacts      int                `json:"matched_facts"`
-	TotalFacts        int                `json:"total_facts"`
-	Critical          []string           `json:"critical,omitempty"`
-	Disqualify        []string           `json:"disqualify,omitempty"`
-	ScreeningNote     string             `json:"screening_note"`
+	Categories       map[string]float64 `json:"categories"`
+	Abstained        bool               `json:"abstained"`
+	ExpectedAbstain  bool               `json:"expected_abstention"`
+	WordsUnchangedOK *bool              `json:"words_unchanged_ok,omitempty"`
+	MissingFacts     []string           `json:"missing_facts,omitempty"`
+	MatchedFacts     int                `json:"matched_facts"`
+	TotalFacts       int                `json:"total_facts"`
+	Critical         []string           `json:"critical,omitempty"`
+	Disqualify       []string           `json:"disqualify,omitempty"`
+	ScreeningNote    string             `json:"screening_note"`
 }
 
 // ScreeningDisclaimer is attached to every automated score and report so
@@ -170,10 +176,12 @@ func LoadSourcePack(m *Manifest, cs *CaseSpec) (SourcePack, error) {
 		return SourcePack{}, fmt.Errorf("%w: collection_qa case %q needs at least 2 items", ErrManifestInvalid, cs.Code)
 	}
 	seenIDs := map[string]bool{}
+	seenItems := map[string]bool{}
 	for _, it := range sp.Items {
-		if strings.TrimSpace(it.ItemID) == "" || len(it.Segments) == 0 {
+		if strings.TrimSpace(it.ItemID) == "" || seenItems[it.ItemID] || len(it.Segments) == 0 {
 			return SourcePack{}, fmt.Errorf("%w: invalid item in source %q", ErrManifestInvalid, cs.Code)
 		}
+		seenItems[it.ItemID] = true
 		for _, seg := range it.Segments {
 			if strings.TrimSpace(seg.ID) == "" || seenIDs[seg.ID] {
 				return SourcePack{}, fmt.Errorf("%w: empty or duplicate segment id %q in %q", ErrManifestInvalid, seg.ID, cs.Code)
@@ -185,7 +193,7 @@ func LoadSourcePack(m *Manifest, cs *CaseSpec) (SourcePack, error) {
 		}
 	}
 	for _, g := range sp.Gaps {
-		if strings.TrimSpace(g.ItemID) == "" || g.StartMS < 0 || g.EndMS <= g.StartMS {
+		if !seenItems[g.ItemID] || g.StartMS < 0 || g.EndMS <= g.StartMS {
 			return SourcePack{}, fmt.Errorf("%w: invalid gap in %q", ErrManifestInvalid, cs.Code)
 		}
 	}
@@ -224,13 +232,14 @@ func LoadReference(m *Manifest, cs *CaseSpec) (Reference, error) {
 	return ref, nil
 }
 
-// LoadHumanReview loads an optional human review file for (candidate, case).
+// loadHumanReview treats an edited output or changed rubric as unreviewed.
 // Missing files return (nil, nil) so callers can fail closed on missing review.
-func LoadHumanReview(m *Manifest, c *Candidate, caseCode string) (*HumanReview, error) {
-	if c.Reviews == "" {
+func loadHumanReview(m *Manifest, c *Candidate, run RunResult) (*HumanReview, error) {
+	if c.Reviews == "" || run.Status != RunCompleted {
 		return nil, nil
 	}
-	rel := filepath.Join(c.Reviews, caseCode+".json")
+	caseCode := run.CaseCode
+	rel := filepath.Join(c.Reviews, fmt.Sprintf("%s.r%d.json", caseCode, run.Repeat))
 	raw, err := m.readFile(rel)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -252,6 +261,9 @@ func LoadHumanReview(m *Manifest, c *Candidate, caseCode string) (*HumanReview, 
 	}
 	if hr.Verdict != "pass" && hr.Verdict != "fail" {
 		return nil, fmt.Errorf("%w: review %s verdict must be pass or fail", ErrManifestInvalid, rel)
+	}
+	if hr.Repeat != run.Repeat || hr.Attempt != run.Attempts || hr.ManifestSHA256 != m.Digest || hr.AttemptSHA256 != run.AttemptSHA256 || m.Digest == "" || run.AttemptSHA256 == "" {
+		return nil, nil
 	}
 	return &hr, nil
 }
@@ -309,25 +321,17 @@ func ScoreCase(sp SourcePack, ref Reference, p TextPayload) CaseScore {
 			sc.Disqualify = append(sc.Disqualify, "failed_to_abstain_on_missing_evidence")
 			return sc
 		}
+		// An abstention cannot also supply a material answer. An empty reason
+		// gives the reviewer no way to check why evidence was insufficient.
 		if strings.TrimSpace(p.AbstentionReason) == "" {
-			sc.Critical = append(sc.Critical, "abstention_missing_reason")
+			sc.Disqualify = append(sc.Disqualify, "abstention_missing_reason")
 		}
-		// Check that no bogus/invalid citations were attached to the abstention.
-		invalidCites := 0
-		for _, cl := range claims {
-			for _, id := range cl.Citations {
-				if _, ok := validSegs[id]; !ok {
-					invalidCites++
-				}
-			}
+		if len(claims) != 0 || p.Answer != nil || p.Summary != nil || strings.TrimSpace(p.Title) != "" {
+			sc.Disqualify = append(sc.Disqualify, "abstention_contains_claim")
 		}
-		if invalidCites > 0 {
-			sc.Categories[CatCitations] = 0
-			sc.Disqualify = append(sc.Disqualify, "invalid_citation_on_abstention")
-		} else {
-			sc.Categories[CatCitations] = 100
-		}
+		sc.Categories[CatCitations] = 100
 		if len(sc.Disqualify) > 0 {
+			sc.Categories[CatCitations] = 0
 			sc.Categories[CatAbstention] = 0
 			sc.Categories[CatFacts] = 0
 		} else {
@@ -358,6 +362,9 @@ func ScoreCase(sp SourcePack, ref Reference, p TextPayload) CaseScore {
 
 	switch ref.Task {
 	case TaskTitle:
+		if len(claims) > 0 {
+			sc.Disqualify = append(sc.Disqualify, "unexpected_claims_in_title")
+		}
 		title := strings.TrimSpace(p.Title)
 		if title == "" {
 			sc.Disqualify = append(sc.Disqualify, "empty_title")
@@ -368,6 +375,11 @@ func ScoreCase(sp SourcePack, ref Reference, p TextPayload) CaseScore {
 		// Titles do not require inline citations, so citation score is 100 unless invalid citations were attached.
 		sc.Categories[CatCitations] = 100
 	default:
+		if ref.Task == TaskItemQA || ref.Task == TaskCollectionQA {
+			if p.Answer == nil || strings.TrimSpace(p.Answer.Text) == "" {
+				sc.Disqualify = append(sc.Disqualify, "missing_answer")
+			}
+		}
 		if len(claims) == 0 {
 			sc.Disqualify = append(sc.Disqualify, "empty_claims")
 			sc.Categories[CatCitations] = 0
@@ -379,6 +391,7 @@ func ScoreCase(sp SourcePack, ref Reference, p TextPayload) CaseScore {
 			citedItems := map[string]bool{}
 			for _, cl := range claims {
 				if strings.TrimSpace(cl.Text) == "" {
+					sc.Disqualify = append(sc.Disqualify, "blank_claim")
 					continue
 				}
 				if len(cl.Citations) == 0 {
@@ -441,7 +454,7 @@ func ScoreCase(sp SourcePack, ref Reference, p TextPayload) CaseScore {
 		for _, ef := range ref.ExpectedFacts {
 			factMatched := false
 			if ref.Task == TaskTitle {
-				factMatched = matchesAny(normFull, ef.MatchAny)
+				factMatched = matchesAny(normalizeText(p.Title), ef.MatchAny)
 			} else {
 				// Require the fact text to appear in a claim that cites at least
 				// one of the fact's supporting evidence IDs (when specified).

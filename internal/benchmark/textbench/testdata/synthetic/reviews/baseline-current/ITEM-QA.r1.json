@@ -1,5 +1,9 @@
 {
-  "case_code": "ITEM-HO",
+  "manifest_sha256": "62f4ad5a5b897e9c71e7a504c72f3b5cc3210309bd738e6e905dacff528660a4",
+  "attempt_sha256": "9ff8fa9f126900d4a4680c17dfc612d3017c4aa33d158e20c6a94f69bbf58347",
+  "repeat": 1,
+  "attempt": 2,
+  "case_code": "ITEM-QA",
   "candidate": "baseline-current",
   "reviewer": "synthetic-reviewer",
   "reviewed_at": "2026-12-31T00:00:00Z",

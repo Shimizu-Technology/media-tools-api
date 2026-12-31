@@ -1,6 +1,10 @@
 {
-  "case_code": "J1-MISS",
-  "candidate": "cand-luna",
+  "manifest_sha256": "62f4ad5a5b897e9c71e7a504c72f3b5cc3210309bd738e6e905dacff528660a4",
+  "attempt_sha256": "d5dec9b6582f378f1d2d5b54dfe63c9d06af56ddd7b726d2471b68c79c3db6a1",
+  "repeat": 1,
+  "attempt": 1,
+  "case_code": "J1-HO",
+  "candidate": "cand-stronger",
   "reviewer": "synthetic-reviewer",
   "reviewed_at": "2026-12-31T00:00:00Z",
   "citation_accuracy": true,

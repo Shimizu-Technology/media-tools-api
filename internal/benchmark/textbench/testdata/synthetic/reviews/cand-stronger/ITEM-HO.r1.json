@@ -1,4 +1,8 @@
 {
+  "manifest_sha256": "62f4ad5a5b897e9c71e7a504c72f3b5cc3210309bd738e6e905dacff528660a4",
+  "attempt_sha256": "61774308c8c5410e2bf5d58a04354afaa6ba417e1fdfc0d7612df49ca3230f65",
+  "repeat": 1,
+  "attempt": 1,
   "case_code": "ITEM-HO",
   "candidate": "cand-stronger",
   "reviewer": "synthetic-reviewer",

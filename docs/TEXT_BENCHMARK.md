@@ -11,10 +11,10 @@ manifests and `--allow-network`.
 
 ## Quick start with the synthetic Guam fixture pack
 
-The fixture pack in `internal/benchmark/textbench/testdata/synthetic` contains
+The ten-case fixture pack in `internal/benchmark/textbench/testdata/synthetic` contains
 invented Guam technical meeting excerpts covering summaries, titles, item Q&A,
 collection Q&A, decisions, conflicting owners/dates/figures, declared transcript
-gaps, unsupported missing-evidence prompts, and a sealed held-out split. It is
+gaps, unsupported missing-evidence prompts, and a sealed held-out split. Both splits include all four tasks and a question about a gap in the recording. It is
 not provider evidence and never produces a route recommendation.
 
 ```bash
@@ -40,7 +40,7 @@ go run ./internal/benchmark/textbench/testdata/synthetic/gen.go
 - **Comparable inputs:** Every case pins `source_sha256` and `reference_sha256`.
   Every recorded attempt output must also record `source_sha256` matching the
   case's pinned source digest, or it fails as `input_mismatch` and disqualifies
-  the route. Reusing a source excerpt across `dev` and `heldout` is refused.
+  the route. When verifying or scoring held-out cases, the tool rejects a meeting ID or the same sequence of spoken words in both splits, even if the prompt differs.
 - **Citations and abstention:** Material claims in summaries and Q&A must cite
   valid supplied evidence segment IDs. Broken IDs, uncited material claims,
   forbidden/superseded citations, leaked partial-status prefixes in titles,
@@ -50,14 +50,20 @@ go run ./internal/benchmark/textbench/testdata/synthetic/gen.go
 - **Screening vs. human review:** Automated lexical and citation screening can
   reject unsupported, mis-cited, or altered outputs, **but does not prove
   factuality on its own**. Every route must have passing human review records
-  (`reviews/<candidate>/<case>.json`) covering citation accuracy, factual
+  (`reviews/<candidate>/<case>.r<repeat>.json`) covering citation accuracy, factual
   accuracy, assignments/dates/figures, abstention appropriateness, and no
   invented facts. Missing or failed human reviews fail closed (`complete=false`)
-  and block any recommendation.
+  and exclude a route from the split ranking. Use `text show` to inspect each
+  repeat and copy its `manifest_sha256`, `attempt_sha256`, `repeat` and
+  `attempt` into the review, along with the reviewer and RFC 3339 review time.
+  Changing the manifest or successful response requires a fresh review.
+  Any critical omission also excludes the route. An abstention needs a reason
+  and cannot include an answer or other material claims.
 - **Retention and unavailable routes:** Each candidate records its
   `retention_check` (`zero_data_retention_required`,
   `zero_data_retention_verified`, `direct_fallback_policy`, `policy_ref`).
-  Routes failing retention verification are ineligible. Unavailable routes are
+  OpenRouter requires verified zero data retention. Direct OpenAI also
+  requires explicit direct policy verification. Unknown routes are ineligible. Unavailable routes are
   listed explicitly with their reason and never imputed.
 - **Model, latency, and cost integrity:** Unrecorded `actual_model` or
   `actual_version` marks a run `unverified_model`; a mismatch fails as
@@ -65,10 +71,11 @@ go run ./internal/benchmark/textbench/testdata/synthetic/gen.go
   marks the candidate incomplete rather than imputing zero.
 - **No production recommendation without live evidence:** Synthetic runs always
   print `SYNTHETIC TEXT FIXTURES - not provider evidence; no production route recommendation`.
-  Even on a future local offline replay of authorized live runs (`evidence: "live"`,
-  `mode: "offline"`), a route is only put forward for manual sign-off on the
-  `heldout` split after all references are human-checked, retention checks pass,
-  and all human reviews pass.
+  Each ranking describes one split only. Offline replay cannot verify provider
+  origin or authorization, even if the manifest labels a recording as live.
+  The tool never recommends a production switch. Before any switch, verify
+  authorized live evidence separately and require each candidate to pass every
+  required task on both splits, including titles and gap abstention.
 
 ## Keeping real results private
 

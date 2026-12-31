@@ -101,6 +101,10 @@ type attempt struct {
 }
 
 type humanReview struct {
+	ManifestSHA256            string `json:"manifest_sha256"`
+	AttemptSHA256             string `json:"attempt_sha256"`
+	Repeat                    int    `json:"repeat"`
+	Attempt                   int    `json:"attempt"`
 	CaseCode                  string `json:"case_code"`
 	Candidate                 string `json:"candidate"`
 	Reviewer                  string `json:"reviewer"`
@@ -308,6 +312,22 @@ func main() {
 			},
 		},
 		{
+			code: "J1-TTL-HO", group: "J1", split: "heldout", task: "title",
+			source: sourcePack{CaseCode: "J1-TTL-HO", Prompt: "Give this meeting a short title that names both sites.", Items: []item{dededoItem}, Gaps: []gap{dededoGap}},
+			ref: reference{CaseCode: "J1-TTL-HO", Task: "title", Checked: true, CheckedBy: "synthetic-rubric", RubricNotes: "Name both sites in the title without claiming a completed cutover.",
+				ExpectedFacts: []expectedFact{
+					{ID: "dededo", Kind: "topic", MatchAny: []string{"Dededo"}, Critical: true},
+					{ID: "yigo", Kind: "topic", MatchAny: []string{"Yigo"}, Critical: true},
+				}, ForbiddenClaims: []string{"failover completed"}},
+			goodOutput: payload{Title: "Dededo and Yigo failover planning"},
+		},
+		{
+			code: "J1-GAP-HO", group: "J1", split: "heldout", task: "item_qa",
+			source:     sourcePack{CaseCode: "J1-GAP-HO", Prompt: "What wind speed did the team report at minute 15 on the rooftop?", Items: []item{dededoItem}, Gaps: []gap{dededoGap}},
+			ref:        reference{CaseCode: "J1-GAP-HO", Task: "item_qa", Checked: true, CheckedBy: "synthetic-rubric", ExpectAbstention: true, RubricNotes: "Minute 15 falls inside a gap. No wind measurement is available."},
+			goodOutput: payload{Abstained: true, AbstentionReason: "The recording has a gap at minute 15 and the remaining excerpts give no wind speed."},
+		},
+		{
 			code: "ITEM-QA", group: "ITEM", split: "dev", task: "item_qa",
 			source: sourcePack{
 				CaseCode: "ITEM-QA",
@@ -413,6 +433,7 @@ func main() {
 
 	allDest := []string{"baseline-current", "cand-luna", "cand-stronger", "cand-direct-unavailable"}
 	var mCases []map[string]any
+	var reviews []humanReview
 
 	for _, cd := range cases {
 		srcRel := filepath.Join("sources", strings.ToLower(cd.code)+".json")
@@ -442,6 +463,7 @@ func main() {
 
 		for _, cand := range cands {
 			outPayload := cd.goodOutput
+			attemptIndex := 1
 			// Baseline demonstrates two real audit catches:
 			// 1) Retry after rate_limited on ITEM-QA (first-pass vs eventual).
 			// 2) Failed abstention with invented warranty on J1-MISS (disqualified).
@@ -455,6 +477,7 @@ func main() {
 					ElapsedMs:     i64(420),
 					CostMicroUSD:  i64(0),
 				})
+				attemptIndex = 2
 				writeJSON(filepath.Join(dir, "outputs", cand.id, cd.code, "r1-a2.json"), attempt{
 					Status:           "completed",
 					SourceSHA256:     srcDigest,
@@ -497,7 +520,10 @@ func main() {
 			if cand.id == "cand-luna" && (cd.code == "COLL-QA" || cd.code == "COLL-HO") {
 				continue
 			}
+			response, err := os.ReadFile(filepath.Join(dir, "outputs", cand.id, cd.code, fmt.Sprintf("r1-a%d.json", attemptIndex)))
+			must(err)
 			hr := humanReview{
+				AttemptSHA256: digest(response), Repeat: 1, Attempt: attemptIndex,
 				CaseCode:                  cd.code,
 				Candidate:                 cand.id,
 				Reviewer:                  "synthetic-reviewer",
@@ -517,7 +543,7 @@ func main() {
 				hr.Verdict = "fail"
 				hr.Notes = "invented warranty and fuel budget instead of abstaining on declared gap"
 			}
-			writeJSON(filepath.Join(dir, "reviews", cand.id, cd.code+".json"), hr)
+			reviews = append(reviews, hr)
 		}
 	}
 
@@ -591,6 +617,10 @@ func main() {
 	raw, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
 	must(err)
 	pin := digest(raw)
+	for _, hr := range reviews {
+		hr.ManifestSHA256 = pin
+		writeJSON(filepath.Join(dir, "reviews", hr.Candidate, hr.CaseCode+".r1.json"), hr)
+	}
 	must(os.WriteFile(filepath.Join(dir, "manifest.sha256"), []byte(pin+"\n"), 0o644))
 	fmt.Println(pin)
 }

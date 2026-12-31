@@ -131,7 +131,7 @@ func cmdTextShow(args []string, out io.Writer) error {
 	}
 	fmt.Fprintf(out, "note: %s\n", textbench.ScreeningDisclaimer)
 	r := ins.Run
-	retOK, retReasons := ins.Retention.Passed()
+	retOK, retReasons := ins.Retention.Passed(ins.Route, ins.Provider)
 	fmt.Fprintf(out, "candidate %s [%s/%s]  case %s (%s, %s)  repeat %d  status %s  attempts %d\n",
 		ins.Candidate, ins.Role, ins.Route, r.CaseCode, ins.Case.Task, ins.Case.Split, *repeat, r.Status, r.Attempts)
 	fmt.Fprintf(out, "pinned model %s@%s  recorded model %s@%s  retention_passed=%v\n",
@@ -219,6 +219,7 @@ func cmdTextShow(args []string, out io.Writer) error {
 		}
 	}
 
+	fmt.Fprintf(out, "\nreview identifiers: manifest_sha256=%s attempt_sha256=%s repeat=%d attempt=%d\n", m.Digest, r.AttemptSHA256, r.Repeat, r.Attempts)
 	if r.HumanReview == nil {
 		fmt.Fprintln(out, "\nhuman review: MISSING (manual review required before live qualification)")
 	} else {

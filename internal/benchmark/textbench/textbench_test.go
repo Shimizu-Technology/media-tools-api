@@ -273,50 +273,77 @@ func TestScoreCaseCitationsAbstentionAndWordsUnchanged(t *testing.T) {
 	}
 }
 
-func TestLiveHeldOutFailsClosedWithoutRetentionAndHumanReview(t *testing.T) {
-	// Start from a live+offline copy of the synthetic fixture to test the
-	// recommendation gate under retention and human review failures.
-	dir, mPath := copySynthetic(t)
-	pin := writeMutatedManifest(t, mPath, func(doc map[string]any) {
+func TestReplayCannotAuthorizeOrReuseReviews(t *testing.T) {
+	dir, path := copySynthetic(t)
+	pin := writeMutatedManifest(t, path, func(doc map[string]any) {
 		doc["evidence"] = EvidenceLive
-		doc["mode"] = ModeOffline
+		retention := doc["candidates"].([]any)[0].(map[string]any)["retention_check"].(map[string]any)
+		delete(retention, "zero_data_retention_required")
+		delete(retention, "zero_data_retention_verified")
 	})
-	m, err := LoadManifest(mPath, pin, testNow)
+	m, err := LoadManifest(path, pin, testNow)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rep, err := Run(m, RunOptions{Split: SplitHeldOut, UnsealHeldOut: true, Clock: fixedClock{testNow}})
+	opts := RunOptions{Split: SplitHeldOut, UnsealHeldOut: true, Clock: fixedClock{testNow}}
+	rep, err := Run(m, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	sp := rep.Splits[0]
-	// On held-out, baseline-current and cand-stronger have complete passing
-	// human reviews and verified retention, while cand-luna is missing COLL-HO review.
-	if !strings.HasPrefix(sp.Recommendation, "manual sign-off required before switching production text routes") {
-		t.Fatalf("expected manual sign-off recommendation when live held-out gates pass, got %q", sp.Recommendation)
+	if !strings.HasPrefix(sp.Recommendation, "none:") || len(sp.Ranking) != 0 || sp.Candidates[0].RetentionPassed || sp.Candidates[1].HumanReviewComplete {
+		t.Fatalf("edited manifest reused previous reviews or approved an unverified route: %+v", sp)
 	}
-
-	// Now fail retention on baseline-current and remove human review on cand-stronger:
-	// recommendation must fail closed to "none: ...".
-	if err := os.Remove(filepath.Join(dir, "reviews", "cand-stronger", "COLL-HO.json")); err != nil {
-		t.Fatal(err)
-	}
-	pin2 := writeMutatedManifest(t, mPath, func(doc map[string]any) {
-		cands := doc["candidates"].([]any)
-		ret := cands[0].(map[string]any)["retention_check"].(map[string]any)
-		ret["zero_data_retention_verified"] = false
+	// On the original manifest, a changed output invalidates only its own review.
+	original := loadSynthetic(t)
+	original.Dir = dir
+	output := filepath.Join(dir, "outputs", "baseline-current", "ITEM-HO", "r1-a1.json")
+	writeMutatedManifest(t, output, func(doc map[string]any) {
+		doc["output"].(map[string]any)["answer"] = map[string]any{"text": "The penalty is 900 dollars per hour."}
 	})
-	m2, err := LoadManifest(mPath, pin2, testNow)
+	rep, err = Run(original, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rep2, err := Run(m2, RunOptions{Split: SplitHeldOut, UnsealHeldOut: true, Clock: fixedClock{testNow}})
+	cs := rep.Splits[0].Candidates[0]
+	if cs.Eligible || cs.Complete || cs.HumanReviewsMissing != 1 || cs.AbstentionsMissed != 1 || !hasPrefix(cs.Disqualified, "ITEM-HO: abstention_contains_claim") {
+		t.Fatalf("contradictory response still accepted: %+v", cs)
+	}
+	ins, err := Inspect(original, "baseline-current", "ITEM-HO", 1, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sp2 := rep2.Splits[0]
-	if len(sp2.Ranking) != 0 || !strings.HasPrefix(sp2.Recommendation, "none: no candidate is eligible, retention-verified, and human-reviewed") {
-		t.Fatalf("expected fail-closed recommendation, got ranking=%v rec=%q", sp2.Ranking, sp2.Recommendation)
+	if ins.Run.HumanReview != nil || ins.Run.Score.Categories[CatFacts] != 0 || ins.Run.Score.Categories[CatAbstention] != 0 {
+		t.Fatalf("inspection still accepts changed answer: %+v", ins.Run)
+	}
+}
+
+func TestEveryRepeatRequiresReviewAndCriticalFailuresBlockRanking(t *testing.T) {
+	m := loadSynthetic(t)
+	candidate := m.Candidates[0].ID
+	code := "ITEM-HO"
+	refs := map[string]Reference{code: {Checked: true}}
+	latency := float64(100)
+	cost := int64(1)
+	good := RunResult{Candidate: candidate, CaseCode: code, Repeat: 1, Status: RunCompleted, Attempts: 1, CostMicro: &cost, ElapsedMs: &latency,
+		Score: &CaseScore{Categories: map[string]float64{}}, HumanReview: &HumanReview{ReviewedAt: "2026-12-31T00:00:00Z", Reviewer: "test", Verdict: "pass", CitationAccuracy: true, FactualAccuracy: true, AssignmentsDatesFigures: true, AbstentionAppropriateness: true, NoInventedFacts: true}}
+	other := good
+	other.Repeat = 2
+	for _, first := range []bool{true, false} {
+		other.HumanReview = nil
+		runs := []RunResult{good, other}
+		if first {
+			runs[0], runs[1] = runs[1], runs[0]
+		}
+		cs := buildSplit(m, SplitHeldOut, []string{code}, refs, runs).Candidates[0]
+		if cs.Complete || cs.HumanReviewsMissing != 1 || cs.HumanReviewsPassed != 1 {
+			t.Fatalf("missed unreviewed repeat: %+v", cs)
+		}
+	}
+	good.Score.Critical = []string{"missing_required_citation:s2"}
+	sp := buildSplit(m, SplitHeldOut, []string{code}, refs, []RunResult{good})
+	if len(sp.Ranking) != 0 || sp.Candidates[0].Eligible {
+		t.Fatal("critical omission was ranked")
 	}
 }
 
@@ -384,4 +411,56 @@ func hasPrefix(xs []string, prefix string) bool {
 		}
 	}
 	return false
+}
+
+func TestHeldOutCoverageAndSplitIsolation(t *testing.T) {
+	m := loadSynthetic(t)
+	tasks := map[string]bool{}
+	gapAbstention := false
+	for _, code := range m.CaseCodes(SplitHeldOut) {
+		cs, _ := m.Case(code)
+		tasks[cs.Task] = true
+		sp, err := LoadSourcePack(m, cs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ref, err := LoadReference(m, cs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gapAbstention = gapAbstention || (ref.ExpectAbstention && len(sp.Gaps) > 0)
+	}
+	if len(tasks) != 4 || !gapAbstention {
+		t.Fatalf("incomplete held-out controls: %v, gap abstention %v", tasks, gapAbstention)
+	}
+	index := make(splitIndex)
+	sp := SourcePack{Items: []SourceItem{{ItemID: "meeting", Segments: []EvidenceSegment{{Text: "First meeting."}}}}}
+	if err := index.add(&CaseSpec{Split: SplitDev}, sp); err != nil {
+		t.Fatal(err)
+	}
+	sp.CaseCode = "other"
+	sp.Prompt = "Reworded prompt"
+	sp.Items[0].ItemID = "renamed"
+	if err := index.add(&CaseSpec{Split: SplitHeldOut}, sp); !errors.Is(err, ErrManifestInvalid) {
+		t.Fatalf("reused dev content: %v", err)
+	}
+}
+
+func TestRouteAndTitleChecks(t *testing.T) {
+	rc := RetentionCheck{ZeroDataRetentionRequired: true, ZeroDataRetentionVerified: true, DirectFallbackPolicy: DirectPolicyNotApplicable, PolicyRef: "checked"}
+	if ok, _ := rc.Passed("openai-direct", "openai-direct"); ok {
+		t.Fatal("direct route without verification passed")
+	}
+	if ok, _ := rc.Passed("openrouter", "openai-direct"); ok {
+		t.Fatal("direct provider without verification passed")
+	}
+	rc.DirectFallbackPolicy = DirectPolicyVerifiedApprove
+	if ok, _ := rc.Passed("openai-direct", "openai-direct"); !ok {
+		t.Fatal("verified direct route rejected")
+	}
+	ref := Reference{Task: TaskTitle, ExpectedFacts: []ExpectedFact{{ID: "place", Kind: "topic", MatchAny: []string{"Yigo"}, Critical: true}}}
+	sc := ScoreCase(SourcePack{}, ref, TextPayload{Title: "Meeting notes", Summary: &CitedClaim{Text: "Yigo", Citations: []string{"unknown"}}})
+	if sc.MatchedFacts != 0 || len(sc.Disqualify) == 0 {
+		t.Fatalf("title credited for facts in other fields: %+v", sc)
+	}
 }

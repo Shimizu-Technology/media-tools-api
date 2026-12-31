@@ -1,0 +1,17 @@
+{
+  "manifest_sha256": "62f4ad5a5b897e9c71e7a504c72f3b5cc3210309bd738e6e905dacff528660a4",
+  "attempt_sha256": "36e6348174c38bcde33e10f825eeda9d6a50540435398d2fb4cb45da1d0a29e0",
+  "repeat": 1,
+  "attempt": 1,
+  "case_code": "ITEM-QA",
+  "candidate": "cand-stronger",
+  "reviewer": "synthetic-reviewer",
+  "reviewed_at": "2026-12-31T00:00:00Z",
+  "citation_accuracy": true,
+  "factual_accuracy": true,
+  "assignments_dates_figures": true,
+  "abstention_appropriateness": true,
+  "no_invented_facts": true,
+  "verdict": "pass",
+  "notes": "synthetic fixture review"
+}

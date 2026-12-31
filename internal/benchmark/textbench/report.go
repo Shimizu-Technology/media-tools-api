@@ -116,7 +116,7 @@ func buildReport(m *Manifest, opts RunOptions, codes []string, refs map[string]R
 	if m.Evidence == EvidenceSynthetic {
 		r.EvidenceLabel = SyntheticLabel
 	} else {
-		r.EvidenceLabel = "LIVE TEXT EVIDENCE - recorded authorized provider responses"
+		r.EvidenceLabel = "OFFLINE REPLAY - provider origin and authorization require separate verification"
 	}
 	splits := []string{opts.Split}
 	if opts.Split == "all" {
@@ -146,7 +146,7 @@ func buildSplit(m *Manifest, split string, codes []string, refs map[string]Refer
 	var sums []*CandidateSummary
 	for i := range m.Candidates {
 		c := &m.Candidates[i]
-		retOK, retReasons := c.Retention.Passed()
+		retOK, retReasons := c.Retention.Passed(c.Route, c.Provider)
 		cs := &CandidateSummary{
 			ID:              c.ID,
 			Role:            c.Role,
@@ -214,14 +214,10 @@ func buildSplit(m *Manifest, split string, codes []string, refs map[string]Refer
 	switch {
 	case m.Evidence == EvidenceSynthetic:
 		sr.Recommendation = "none: synthetic evidence is not provider evidence; authorized live evidence required before switching routes"
-	case split != SplitHeldOut:
-		sr.Recommendation = "none: confirm finalists once on the held-out split"
-	case !allChecked:
-		sr.Recommendation = "none: case references are not all human-checked"
-	case len(sr.Ranking) == 0:
-		sr.Recommendation = "none: no candidate is eligible, retention-verified, and human-reviewed; keep current route or safe degraded state"
 	default:
-		sr.Recommendation = "manual sign-off required before switching production text routes; leading qualified candidate: " + sr.Ranking[0]
+		// Replay files can be edited locally. The manifest alone cannot
+		// establish that providers actually returned these answers.
+		sr.Recommendation = "none: offline comparison only; verify authorized live evidence and all required cases before choosing a production route"
 	}
 	return sr
 }
@@ -232,7 +228,7 @@ func summarize(m *Manifest, cs *CandidateSummary, inSplit map[string]bool, codes
 	var latencies []float64
 	costKnown := true
 	crit, disq := map[string]bool{}, map[string]bool{}
-	reviewSeen := map[string]string{} // case -> pass|fail|missing
+	reviewedRuns := 0
 
 	for _, run := range runs {
 		if run.Candidate != cs.ID || !inSplit[run.CaseCode] {
@@ -280,17 +276,16 @@ func summarize(m *Manifest, cs *CandidateSummary, inSplit map[string]bool, codes
 			}
 		}
 
-		// Record human review status once per case.
-		if _, exists := reviewSeen[run.CaseCode]; !exists {
-			switch {
-			case run.HumanReview == nil:
-				reviewSeen[run.CaseCode] = "missing"
-			case run.HumanReview.Passed():
-				reviewSeen[run.CaseCode] = "pass"
-			default:
-				reviewSeen[run.CaseCode] = "fail"
-				disq[run.CaseCode+": human_review_failed"] = true
-			}
+		// A verdict applies only to the specific output the reviewer saw.
+		reviewedRuns++
+		switch {
+		case run.HumanReview == nil:
+			cs.HumanReviewsMissing++
+		case run.HumanReview.Passed():
+			cs.HumanReviewsPassed++
+		default:
+			cs.HumanReviewsFailed++
+			disq[run.CaseCode+": human_review_failed"] = true
 		}
 
 		if perCase[run.CaseCode] == nil {
@@ -310,7 +305,7 @@ func summarize(m *Manifest, cs *CandidateSummary, inSplit map[string]bool, codes
 		}
 		sc := run.Score
 		if sc.ExpectedAbstain {
-			if sc.Abstained {
+			if sc.Abstained && sc.Categories[CatAbstention] == 100 {
 				cs.AbstentionsCorrect++
 			} else {
 				cs.AbstentionsMissed++
@@ -341,17 +336,7 @@ func summarize(m *Manifest, cs *CandidateSummary, inSplit map[string]bool, codes
 		}
 	}
 
-	for _, code := range codes {
-		switch reviewSeen[code] {
-		case "pass":
-			cs.HumanReviewsPassed++
-		case "fail":
-			cs.HumanReviewsFailed++
-		default:
-			cs.HumanReviewsMissing++
-		}
-	}
-	cs.HumanReviewComplete = len(codes) > 0 && cs.HumanReviewsMissing == 0 && cs.HumanReviewsFailed == 0
+	cs.HumanReviewComplete = reviewedRuns > 0 && reviewedRuns == cs.Runs && cs.HumanReviewsPassed == cs.Runs
 
 	for _, cat := range AllCategories {
 		if cat == CatCost {
@@ -418,7 +403,7 @@ func summarize(m *Manifest, cs *CandidateSummary, inSplit map[string]bool, codes
 			cs.HumanReviewsPassed, cs.HumanReviewsFailed, cs.HumanReviewsMissing))
 	}
 
-	cs.Eligible = cs.RetentionPassed && len(cs.Disqualified) == 0 && cs.NotPermitted == 0 && cs.InputMismatches == 0
+	cs.Eligible = cs.RetentionPassed && len(cs.Critical) == 0 && len(cs.Disqualified) == 0 && cs.NotPermitted == 0 && cs.InputMismatches == 0
 	cs.Complete = cs.CostKnown && cs.Runs > 0 && cs.Eventual == cs.Runs && len(latencies) == cs.Runs && allChecked && cs.HumanReviewComplete
 }
 

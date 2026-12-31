@@ -122,9 +122,24 @@ type RetentionCheck struct {
 }
 
 // Passed reports whether the recorded retention checks satisfy policy.
-func (rc RetentionCheck) Passed() (bool, []string) {
+func (rc RetentionCheck) Passed(route, provider string) (bool, []string) {
 	var reasons []string
-	if rc.ZeroDataRetentionRequired && !rc.ZeroDataRetentionVerified {
+	switch route {
+	case "openrouter":
+		if !rc.ZeroDataRetentionRequired {
+			reasons = append(reasons, "OpenRouter requires zero data retention")
+		}
+	case "openai-direct":
+		if rc.DirectFallbackPolicy != DirectPolicyVerifiedApprove {
+			reasons = append(reasons, "direct route lacks approval")
+		}
+	default:
+		reasons = append(reasons, "unverified route policy")
+	}
+	if provider == "openai-direct" && route != "openai-direct" {
+		reasons = append(reasons, "direct provider must use the verified direct route")
+	}
+	if !rc.ZeroDataRetentionVerified {
 		reasons = append(reasons, "zero-data-retention check not verified")
 	}
 	switch rc.DirectFallbackPolicy {
@@ -267,6 +282,9 @@ func (m *Manifest) Validate(now time.Time) error {
 	seenCand := map[string]bool{}
 	for i, c := range m.Candidates {
 		where := fmt.Sprintf("candidates[%d]", i)
+		if (c.Role == RoleUnavailable) != (c.Adapter == AdapterUnavailable) {
+			add("%s unavailable role and adapter must agree", where)
+		}
 		if !idPattern.MatchString(c.ID) {
 			add("%s id must match %s", where, idPattern)
 		}
@@ -462,16 +480,43 @@ func (cs *CaseSpec) permits(candidateID string) bool {
 // VerifyCases fingerprints every selected case's source and reference files
 // and fails closed on any unapproved, missing, or modified file.
 func (m *Manifest) VerifyCases(codes []string) error {
+	splits := make(splitIndex)
 	for _, code := range codes {
 		cs, ok := m.Case(code)
 		if !ok || !cs.Approved {
 			return fmt.Errorf("%w: %q", ErrCaseNotApproved, code)
 		}
-		if _, err := LoadSourcePack(m, cs); err != nil {
+		sp, err := LoadSourcePack(m, cs)
+		if err != nil {
+			return err
+		}
+		if err := splits.add(cs, sp); err != nil {
 			return err
 		}
 		if _, err := LoadReference(m, cs); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// Hash only spoken text when checking for data leakage across splits.
+// The source file digest also includes the prompt and case code, so merely
+// rephrasing a question would otherwise let a dev meeting into the holdout.
+type splitIndex map[string]string
+
+func (index splitIndex) add(cs *CaseSpec, sp SourcePack) error {
+
+	for _, item := range sp.Items {
+		var words []string
+		for _, seg := range item.Segments {
+			words = append(words, strings.Fields(seg.Text)...)
+		}
+		for _, key := range []string{"item:" + item.ItemID, "text:" + DigestBytes([]byte(strings.Join(words, " ")))} {
+			if prior, ok := index[key]; ok && prior != cs.Split {
+				return fmt.Errorf("%w: case %s shares an item across splits", ErrManifestInvalid, cs.Code)
+			}
+			index[key] = cs.Split
 		}
 	}
 	return nil

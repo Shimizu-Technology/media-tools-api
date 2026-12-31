@@ -33,6 +33,7 @@ const (
 // AttemptOutput is one recorded attempt for a (candidate, case, repeat, attempt).
 // It is read from <candidate.Outputs>/<case_code>/r<repeat>-a<attempt>.json.
 type AttemptOutput struct {
+	digest           string
 	Status           string       `json:"status"`
 	ErrorCategory    string       `json:"error_category,omitempty"`
 	SourceSHA256     string       `json:"source_sha256"`
@@ -55,6 +56,7 @@ type AttemptFailure struct {
 
 // RunResult is one (candidate, case, repeat) result across its attempts.
 type RunResult struct {
+	AttemptSHA256 string           `json:"attempt_sha256,omitempty"`
 	Order         int              `json:"order"`
 	Candidate     string           `json:"candidate"`
 	CaseCode      string           `json:"case_code"`
@@ -105,6 +107,11 @@ func Run(m *Manifest, opts RunOptions) (*Report, error) {
 		}
 	default:
 		return nil, fmt.Errorf("%w: unknown split %q", ErrManifestInvalid, opts.Split)
+	}
+	if opts.Split != SplitDev {
+		if err := m.VerifyCases(m.CaseCodes("all")); err != nil {
+			return nil, err
+		}
 	}
 	codes := m.CaseCodes(opts.Split)
 	sources := map[string]SourcePack{}
@@ -158,7 +165,7 @@ func Run(m *Manifest, opts RunOptions) (*Report, error) {
 			sc := ScoreCase(sources[p.cs.Code], refs[p.cs.Code], *rw.payload)
 			rw.Score = &sc
 		}
-		hr, err := LoadHumanReview(m, p.c, p.cs.Code)
+		hr, err := loadHumanReview(m, p.c, rw.RunResult)
 		if err != nil {
 			return nil, err
 		}
@@ -206,6 +213,7 @@ func runFixture(m *Manifest, c *Candidate, cs *CaseSpec, repeat int) (runWork, e
 			return rw, fmt.Errorf("%w: %s/%s attempt %d: %v", ErrManifestInvalid, c.ID, cs.Code, attempt, err)
 		}
 		rw.Attempts = attempt
+		rw.AttemptSHA256 = out.digest
 
 		if out.CostMicroUSD == nil {
 			costKnown = false
@@ -307,11 +315,13 @@ func loadAttempt(m *Manifest, rel string) (AttemptOutput, error) {
 	dec.DisallowUnknownFields()
 	var out AttemptOutput
 	err = dec.Decode(&out)
+	out.digest = DigestBytes(raw)
 	return out, err
 }
 
 // Inspection is a side-by-side audit view of one case for manual review.
 type Inspection struct {
+	Provider      string
 	Evidence      string
 	Candidate     string
 	Role          string
@@ -330,6 +340,9 @@ type Inspection struct {
 // Inspect opens one (candidate, case, repeat) with its source excerpts,
 // rubric expectations, recorded output, automated screening, and human review.
 func Inspect(m *Manifest, candidateID, caseCode string, repeat int, unseal bool) (*Inspection, error) {
+	if repeat < 1 || repeat > m.Repeats {
+		return nil, fmt.Errorf("%w: repeat is outside the planned range", ErrManifestInvalid)
+	}
 	c, ok := m.Candidate(candidateID)
 	if !ok {
 		return nil, fmt.Errorf("%w: unknown candidate %q", ErrManifestInvalid, candidateID)
@@ -354,6 +367,7 @@ func Inspect(m *Manifest, candidateID, caseCode string, repeat int, unseal bool)
 		Candidate:     c.ID,
 		Role:          c.Role,
 		Route:         c.Route,
+		Provider:      c.Provider,
 		PinnedModel:   c.Model,
 		PinnedVersion: c.Version,
 		Retention:     c.Retention,
@@ -386,7 +400,7 @@ func Inspect(m *Manifest, candidateID, caseCode string, repeat int, unseal bool)
 		sc := ScoreCase(sp, ref, *rw.payload)
 		rw.Score = &sc
 	}
-	hr, err := LoadHumanReview(m, c, cs.Code)
+	hr, err := loadHumanReview(m, c, rw.RunResult)
 	if err != nil {
 		return nil, err
 	}

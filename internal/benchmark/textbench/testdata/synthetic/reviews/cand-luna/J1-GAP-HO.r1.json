@@ -1,6 +1,10 @@
 {
-  "case_code": "J1-SUM",
-  "candidate": "baseline-current",
+  "manifest_sha256": "62f4ad5a5b897e9c71e7a504c72f3b5cc3210309bd738e6e905dacff528660a4",
+  "attempt_sha256": "a13a19a36ea7eb42a7f46efcb6615ca9f6201031ab3dcee7597dd6f14c06b9d5",
+  "repeat": 1,
+  "attempt": 1,
+  "case_code": "J1-GAP-HO",
+  "candidate": "cand-luna",
   "reviewer": "synthetic-reviewer",
   "reviewed_at": "2026-12-31T00:00:00Z",
   "citation_accuracy": true,

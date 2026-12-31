@@ -1,0 +1,31 @@
+{
+  "case_code": "J1-TTL-HO",
+  "task": "title",
+  "checked": true,
+  "checked_by": "synthetic-rubric",
+  "expect_abstention": false,
+  "expected_facts": [
+    {
+      "id": "dededo",
+      "kind": "topic",
+      "description": "",
+      "match_any": [
+        "Dededo"
+      ],
+      "critical": true
+    },
+    {
+      "id": "yigo",
+      "kind": "topic",
+      "description": "",
+      "match_any": [
+        "Yigo"
+      ],
+      "critical": true
+    }
+  ],
+  "forbidden_claims": [
+    "failover completed"
+  ],
+  "rubric_notes": "Name both sites in the title without claiming a completed cutover."
+}
