@@ -73,12 +73,12 @@ func TestMarkdownExportUsesReadableTranscriptByDefault(t *testing.T) {
 		FormattingStatus:    "completed",
 	}
 
-	readable := buildMarkdownExport(item)
+	readable := buildMarkdownExportWithSource(item, "readable", "")
 	if !strings.Contains(readable, "Hello, world.") {
 		t.Fatalf("default markdown export did not contain readable transcript: %q", readable)
 	}
 
-	original := buildMarkdownExportWithSource(item, "original")
+	original := buildMarkdownExportWithSource(item, "original", "")
 	if !strings.Contains(original, "hello world") || strings.Contains(original, "Hello, world.") {
 		t.Fatalf("original markdown export did not preserve the verbatim transcript: %q", original)
 	}

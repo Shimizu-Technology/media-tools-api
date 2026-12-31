@@ -40,6 +40,7 @@ type readinessChecker interface {
 // variables or service locators, we pass dependencies explicitly.
 // This makes testing easy — just create a Handler with mock dependencies.
 type Handler struct {
+	WebAppOrigin           string // Configured web app origin for links in downloaded documents.
 	MonthlyMinutes         int
 	MonthlyAIRequests      int
 	OwnerUserID            string

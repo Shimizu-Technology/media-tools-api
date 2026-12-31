@@ -15,10 +15,14 @@ export function parseDeepLink(params: URLSearchParams, type: ItemDetailType, ite
   // One key per item and place, so a second citation to another spot is never mistaken for the first.
   const key = `${type}:${itemId}:${hasTime ? `t=${params.get('t')}` : `page=${params.get('page')}`}`;
   if (hasTime) {
-    const seconds = Number(params.get('t'));
+    const raw = params.get('t')?.trim() ?? '';
+    if (!raw) return { key, target: null };
+    const seconds = Number(raw);
     return { key, target: Number.isFinite(seconds) && seconds >= 0 ? { seconds } : null };
   }
-  const page = Number(params.get('page'));
+  const raw = params.get('page')?.trim() ?? '';
+  if (!raw) return { key, target: null };
+  const page = Number(raw);
   return { key, target: Number.isFinite(page) && page > 0 ? { page: Math.floor(page) } : null };
 }
 

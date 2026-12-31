@@ -14,8 +14,10 @@ describe('following a citation into another item', () => {
   });
 
   it('reads a time or a page, and ignores nonsense', () => {
+    expect(parseDeepLink(new URLSearchParams('t=0'), 'audio', 'a')?.target).toEqual({ seconds: 0 });
     expect(parseDeepLink(new URLSearchParams('t=12.5'), 'audio', 'a')?.target).toEqual({ seconds: 12.5 });
     expect(parseDeepLink(new URLSearchParams('page=4'), 'pdf', 'p')?.target).toEqual({ page: 4 });
+    expect(parseDeepLink(new URLSearchParams('t='), 'audio', 'a')?.target).toBeNull();
     expect(parseDeepLink(new URLSearchParams('t=abc'), 'audio', 'a')?.target).toBeNull();
     expect(parseDeepLink(new URLSearchParams('page=0'), 'pdf', 'p')?.target).toBeNull();
     expect(parseDeepLink(new URLSearchParams(''), 'audio', 'a')).toBeNull();

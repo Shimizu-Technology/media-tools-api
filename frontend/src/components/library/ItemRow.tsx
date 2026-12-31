@@ -2,7 +2,8 @@ import { Link } from 'react-router-dom';
 import { AlertCircle, AudioLines, FileText, Link2, Loader2, MoreHorizontal, Star } from 'lucide-react';
 import type { LibraryItem, LibraryItemCollection } from '../../lib/api';
 import { collectionColorVar } from '../../lib/collections';
-import { displayTitle, itemAttention, itemDetailPath, itemRowView } from '../../lib/library';
+import { canonicalLibraryTitle, itemAttention, itemDetailPath, itemRowView } from '../../lib/library';
+import { isPartialItem, partialBadgeLabel } from '../../lib/partialCoverage';
 import { Waveform } from '../ui/Waveform';
 import { Menu, type MenuItem } from '../ui/Menu';
 
@@ -44,6 +45,16 @@ export function AttentionLabel({ item }: { item: LibraryItem }) {
   );
 }
 
+export function PartialCoverageLabel({ item }: { item: LibraryItem }) {
+  if (!isPartialItem(item)) return null;
+  return (
+    <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-warning">
+      <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+      <span className="truncate">{partialBadgeLabel(item)}</span>
+    </span>
+  );
+}
+
 /**
  * One Library row: waveform or type icon, title and length, excerpt, then
  * collection and date. Lines with nothing to say are not drawn. `menu` is
@@ -60,6 +71,8 @@ export function ItemRow({ item, menu, onRetry, from, alwaysShowMenu = false }: {
 }) {
   const view = itemRowView(item);
   const attention = itemAttention(item);
+  const partial = isPartialItem(item);
+  const cleanTitle = canonicalLibraryTitle(item);
   const path = itemDetailPath(item.item_type, item.id);
   const details = [view.source, view.day].filter(Boolean);
   return (
@@ -72,12 +85,17 @@ export function ItemRow({ item, menu, onRetry, from, alwaysShowMenu = false }: {
             state={from ? { from } : undefined}
             className="min-w-0 truncate text-row-title after:absolute after:inset-0 after:content-[''] focus-visible:outline-none [&:focus-visible]:after:rounded-sm [&:focus-visible]:after:outline-2 [&:focus-visible]:after:outline-accent-text"
           >
-            {displayTitle(item.title)}
+            {cleanTitle}
           </Link>
           {view.length && <span className="shrink-0 font-mono text-meta text-text-secondary">{view.length}</span>}
         </div>
         {view.excerpt && <p className="mt-0.5 line-clamp-2 text-excerpt text-text-secondary">{view.excerpt}</p>}
-        <div className="mt-1 flex min-w-0 items-center gap-x-1.5 text-meta text-text-secondary">
+        {partial && (
+          <div className="mt-1 flex min-w-0 items-center gap-1.5 text-meta">
+            <PartialCoverageLabel item={item} />
+          </div>
+        )}
+        <div className="mt-1 flex min-w-0 items-center gap-1.5 text-meta text-text-secondary">
           {item.favorite && <Star className="h-3 w-3 shrink-0 fill-current" aria-label="Starred" />}
           {attention ? <AttentionLabel item={item} /> : (
             <>
@@ -93,7 +111,7 @@ export function ItemRow({ item, menu, onRetry, from, alwaysShowMenu = false }: {
       </div>
       {menu.length > 0 && (
         <div className={`relative z-10 -my-1 -mr-2 ${alwaysShowMenu ? '' : 'hidden md:block'}`}>
-          <Menu label={`Actions for ${item.title}`} trigger={<MoreHorizontal className="h-5 w-5" />} triggerClassName="pressable inline-flex h-11 w-11 items-center justify-center rounded-full text-text-secondary hover:bg-fill" items={menu} />
+          <Menu label={`Actions for ${cleanTitle}`} trigger={<MoreHorizontal className="h-5 w-5" />} triggerClassName="pressable inline-flex h-11 w-11 items-center justify-center rounded-full text-text-secondary hover:bg-fill" items={menu} />
         </div>
       )}
     </li>

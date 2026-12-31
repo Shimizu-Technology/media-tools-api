@@ -84,6 +84,7 @@ func Setup(cfg RouterConfig) *gin.Engine {
 	h.MonthlyMinutes = cfg.DefaultMonthlyTranscriptionMinutes
 	h.MonthlyAIRequests = cfg.DefaultMonthlyAIRequests
 	h.OwnerUserID = cfg.OwnerUserID
+	h.WebAppOrigin = handlers.ExportWebOrigin(cfg.AllowedOrigins)
 	h.Email = cfg.Email
 	h.PublicSignupEnabled = cfg.PublicSignupEnabled && cfg.FirstPartyPasswordAuthEnabled && cfg.Email != nil
 	h.Pwned = cfg.Pwned
