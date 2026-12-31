@@ -162,6 +162,12 @@ func (t *Transcriber) CheckAvailability() error {
 // Go Pattern: We build a multipart form body manually. In Go, multipart.Writer
 // handles the boundary generation and MIME encoding — similar to FormData in JS.
 func (t *Transcriber) Transcribe(ctx context.Context, audioData io.Reader, filename string) (*TranscriptionResult, error) {
+	return t.TranscribeMeasured(ctx, audioData, filename, nil)
+}
+
+// TranscribeMeasured reports elapsed time only for calls admitted to the HTTP
+// client. Local validation, quota refusals and worker backoff are not requests.
+func (t *Transcriber) TranscribeMeasured(ctx context.Context, audioData io.Reader, filename string, observe func(time.Duration)) (*TranscriptionResult, error) {
 	if err := t.CheckAvailability(); err != nil {
 		return nil, err
 	}
@@ -198,6 +204,10 @@ func (t *Transcriber) Transcribe(ctx context.Context, audioData io.Reader, filen
 		_ = bodyReader.CloseWithError(dispatchErr)
 		<-writeDone
 		return nil, dispatchErr
+	}
+	if observe != nil {
+		started := time.Now()
+		defer func() { observe(time.Since(started)) }()
 	}
 	resp, err := t.httpClient.Do(req)
 	if err != nil {

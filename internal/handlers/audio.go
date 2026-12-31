@@ -26,6 +26,7 @@ import (
 	"github.com/Shimizu-Technology/media-tools-api/internal/database"
 	"github.com/Shimizu-Technology/media-tools-api/internal/middleware"
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/diagnostics"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/worker"
 )
 
@@ -243,6 +244,10 @@ func (h *Handler) TranscribeAudio(c *gin.Context) {
 		return
 	}
 
+	// Record the start of acceptance only if the transaction succeeds.
+	// A worker can claim the committed row before this handler resumes.
+	timings := h.audioTimingTracker()
+	acceptedAt := timings.Now()
 	if err := h.DB.CreateAudioTranscriptionWithJob(c.Request.Context(), at, tempFilePath); err != nil {
 		os.Remove(tempFilePath)
 		if quotaCreationError(c, err) {
@@ -257,6 +262,7 @@ func (h *Handler) TranscribeAudio(c *gin.Context) {
 		})
 		return
 	}
+	timings.RecordAccepted(at.ID, acceptedAt, diagnostics.Int64Ptr(header.Size))
 
 	// Create the job payload
 	payload := worker.AudioPayload{
@@ -278,12 +284,11 @@ func (h *Handler) TranscribeAudio(c *gin.Context) {
 		return
 	}
 
-	// Submit the job to the worker pool
 	job := worker.Job{
 		ID:        at.ID,
 		Type:      worker.JobAudioTranscription,
 		Payload:   payloadJSON,
-		CreatedAt: time.Now(),
+		CreatedAt: time.Now().UTC(),
 	}
 
 	if err := h.Worker.Submit(job); err != nil {
@@ -532,6 +537,10 @@ func (h *Handler) CompleteAudioUpload(c *gin.Context) {
 		return
 	}
 
+	// Record the start of acceptance only if the transaction succeeds.
+	// A worker can claim the committed row before this handler resumes.
+	timings := h.audioTimingTracker()
+	acceptedAt := timings.Now()
 	if err := h.DB.CompleteAudioUploadAndCreateTranscription(c.Request.Context(), session.ID, at); err != nil {
 		if quotaCreationError(c, err) {
 			return
@@ -554,6 +563,7 @@ func (h *Handler) CompleteAudioUpload(c *gin.Context) {
 		}
 		return
 	}
+	timings.RecordAccepted(at.ID, acceptedAt, diagnostics.Int64Ptr(at.AudioS3Size))
 
 	payload := worker.AudioPayload{
 		AudioID:      at.ID,
@@ -574,7 +584,7 @@ func (h *Handler) CompleteAudioUpload(c *gin.Context) {
 		ID:        at.ID,
 		Type:      worker.JobAudioTranscription,
 		Payload:   payloadJSON,
-		CreatedAt: time.Now(),
+		CreatedAt: time.Now().UTC(),
 	}
 
 	if err := h.Worker.Submit(job); err != nil {
@@ -764,6 +774,8 @@ func (h *Handler) RetryAudioTranscription(c *gin.Context) {
 	// Atomically swap from completed/failed to pending. The DB status predicate
 	// closes the concurrent-request window where two re-transcribe clicks could
 	// otherwise enqueue duplicate Whisper jobs.
+	timings := h.audioTimingTracker()
+	enqueueStarted := timings.Now()
 	_, prepared, err := h.DB.PrepareAudioRetranscriptionForActor(c.Request.Context(), at, actor.UserID, actor.APIKeyID)
 	if err != nil {
 		os.Remove(tempFilePath)
@@ -783,6 +795,7 @@ func (h *Handler) RetryAudioTranscription(c *gin.Context) {
 		})
 		return
 	}
+	timings.RecordQueued(at.ID, diagnostics.AttemptTranscription, enqueueStarted)
 	if err := h.Worker.Submit(job); err != nil {
 		// The pending state and an S3-backed recovery payload were committed by
 		// one UPDATE transaction. If the richer temporary-path refresh fails,
@@ -1068,6 +1081,8 @@ func (h *Handler) SummarizeAudio(c *gin.Context) {
 	at.SummaryErrorMessage = ""
 	at.SummaryLength = req.Length
 	at.ContentType = contentType
+	timings := h.audioTimingTracker()
+	enqueueStarted := timings.Now()
 	if err := h.DB.QueueAudioSummary(c.Request.Context(), at, payload, usageAccount(c)); err != nil {
 		if writeAIUsageCap(c, err) {
 			return
@@ -1084,6 +1099,7 @@ func (h *Handler) SummarizeAudio(c *gin.Context) {
 		})
 		return
 	}
+	timings.RecordQueued(at.ID, diagnostics.AttemptSummary, enqueueStarted)
 	h.Worker.Wake()
 
 	c.JSON(http.StatusAccepted, at)
