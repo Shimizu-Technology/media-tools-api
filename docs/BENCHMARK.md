@@ -89,9 +89,11 @@ one speaker's reference cannot fill a turn that lacks that word. The scorer
 prefers a matching full turn, then a phrase, then a token. An unmatched word
 stays with the turn best supported by other words in that segment. If none
 match, the closest start and end times can locate a separate but misheard
-interjection. Its word errors still count. If timing also ties and coverage
-would otherwise indicate an omission, the report marks the result incomplete
-and excludes it from ranking until a human can check it. Inspect overlapping
+interjection. Its word errors still count. If the same words could fill a
+trimmed edge of another speaker's turn, the report marks the result incomplete
+and excludes it from ranking. The same applies when tied timestamps could
+explain a gap. If a gap would remain even with every tied word assigned to
+that turn, the omission still disqualifies the candidate. Inspect overlapping
 turns manually, especially with identical timing, repeated phrases or missing
 speaker labels.
 

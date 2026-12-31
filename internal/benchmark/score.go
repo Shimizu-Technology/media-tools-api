@@ -340,15 +340,23 @@ func unitMatchesExcerpt(u speechUnit, ex Excerpt) (bool, float64) {
 	return ov > 0, ov
 }
 
+// Keep ambiguous words separate from the measured coverage. A tied
+// word could explain a gap, but cannot excuse missing speech elsewhere.
+// A word placed by timing alone may instead belong to a trimmed neighbour.
+type overlapEvidence struct {
+	tied        []Span
+	alternative []Span
+}
+
 // allocateCoverage assigns each hypothesis word to at most one audible
 // reference excerpt using maximum flow, so overlapping speakers cannot share
 // the same tokens and a single segment straddling consecutive checked windows
 // can support both windows proportionally to their expected words.
-func allocateCoverage(excerpts []Excerpt, units []speechUnit, gaps []Span) (wordsByEx []int, spansByEx [][]Span, uncertain []bool) {
+func allocateCoverage(excerpts []Excerpt, units []speechUnit, gaps []Span) (wordsByEx []int, spansByEx [][]Span, uncertain []overlapEvidence) {
 	nEx := len(excerpts)
 	wordsByEx = make([]int, nEx)
 	spansByEx = make([][]Span, nEx)
-	uncertain = make([]bool, nEx)
+	uncertain = make([]overlapEvidence, nEx)
 	nU := len(units)
 	if nEx == 0 || nU == 0 {
 		return wordsByEx, spansByEx, uncertain
@@ -486,10 +494,27 @@ func allocateCoverage(excerpts []Excerpt, units []speechUnit, gaps []Span) (word
 			// No word evidence and tied boundaries. We cannot distinguish
 			// a missing turn from a recognition error automatically.
 			for _, m := range matches[i] {
-				uncertain[m.excerpt] = true
+				uncertain[m.excerpt].tied = append(uncertain[m.excerpt].tied, u.span)
 			}
 			matches[i] = nil
 			continue
+		}
+		// A closer timestamp alone cannot distinguish a misheard edge
+		// from a separate interjection. Keep the competing span so the
+		// scorer can check for independent coverage of the other turn.
+		if len(eligible) < len(matches[i]) {
+			for _, chosen := range eligible {
+				if segmentHits[chosen.excerpt] != 0 {
+					continue
+				}
+				x := excerpts[chosen.excerpt]
+				for _, m := range matches[i] {
+					y := excerpts[m.excerpt]
+					if m.excerpt != chosen.excerpt && overlaps(x.Start, x.End, y.Start, y.End) > 0 {
+						uncertain[m.excerpt].alternative = append(uncertain[m.excerpt].alternative, u.span)
+					}
+				}
+			}
 		}
 		matches[i] = eligible
 		// Prefer an exact turn, then a phrase, then a matching word.
@@ -684,10 +709,23 @@ func ScoreSample(ref Reference, h Hypothesis, caps Capabilities, sc Scoring) Sam
 		speechSeconds += ex.End - ex.Start
 		refToks = append(refToks, normalize(ex.Text)...)
 		represented += covered
-		if hidden && uncertain[i] {
-			out.OverlapUnclear = true
-		} else if hidden {
+		if tied := uncertain[i].tied; hidden && len(tied) > 0 {
+			// Even giving this turn every tied word must explain the
+			// entire hole before we can defer the verdict to a reviewer.
+			_, _, hidden = excerptCoverage(ex, append(spansByEx[i], tied...), wordsByEx[i]+len(tied), h.Gaps, sc.TimingToleranceSec)
+			if !hidden {
+				out.OverlapUnclear = true
+			}
+		}
+		if hidden {
 			out.HiddenOmission++
+		} else if alt := uncertain[i].alternative; len(alt) > 0 && covered+1e-6 < ex.End-ex.Start {
+			// A timing-only assignment must not borrow the edge tolerance
+			// of another speaker to turn an omission into a ranked result.
+			spans := append(slices.Clone(spansByEx[i]), h.Gaps...)
+			if unionDuration(ex, append(spans, alt...)) > covered+1e-6 {
+				out.OverlapUnclear = true
+			}
 		}
 	}
 	if out.HiddenOmission > 0 {

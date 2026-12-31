@@ -601,10 +601,46 @@ func TestSeparateMisheardInterjectionIsNotAnOmission(t *testing.T) {
 					addWordTimes(h.Segments)
 				}
 				s := ScoreSample(ref, h, Capabilities{Speakers: true}, testScoring)
-				if s.WER == 0 || s.HiddenOmission > 0 || len(s.Disqualify) > 0 || s.Categories[CatReliable] != 100 {
+				if s.WER == 0 || s.HiddenOmission > 0 || s.OverlapUnclear || len(s.Disqualify) > 0 || s.Categories[CatReliable] != 100 {
 					t.Errorf("heard %q timed=%v WER=%v hidden=%d reliability=%v", tc.heard, timed, s.WER, s.HiddenOmission, s.Categories[CatReliable])
 				}
 			}
 		}
+	}
+}
+
+func TestMisheardEdgeCannotProveOverlappingSpeaker(t *testing.T) {
+	long := Excerpt{End: 10, Speaker: "A", Text: "alpha beta gamma delta epsilon zeta eta theta iota kappa"}
+	for _, leading := range []bool{false, true} {
+		short := Excerpt{Start: 9.2, End: 10, Speaker: "B", Text: "yes okay"}
+		segs := []Segment{{End: 9.2, Text: "alpha beta gamma delta epsilon zeta eta theta iota"}, {Start: 9.2, End: 10, Text: "cappa"}}
+		if leading {
+			short.Start, short.End = 0, 0.8
+			segs = []Segment{{End: 0.8, Text: "alfa"}, {Start: 0.8, End: 10, Text: "beta gamma delta epsilon zeta eta theta iota kappa"}}
+		}
+		for _, timed := range []bool{false, true} {
+			if timed {
+				addWordTimes(segs)
+			}
+			for _, turns := range [][]Excerpt{{long, short}, {short, long}} {
+				ref := Reference{DurationSec: 10, Speakers: 2, Excerpts: turns}
+				s := ScoreSample(ref, Hypothesis{Segments: segs}, Capabilities{}, testScoring)
+				if !s.OverlapUnclear || s.HiddenOmission != 0 {
+					t.Errorf("leading=%v timed=%v expected manual review, got %+v", leading, timed, s)
+				}
+			}
+		}
+	}
+}
+
+func TestTiedRecognitionErrorsCannotExcuseUnrelatedHole(t *testing.T) {
+	ref := Reference{DurationSec: 10, Speakers: 2, Excerpts: []Excerpt{
+		{End: 10, Speaker: "A", Text: "yes okay"},
+		{End: 10, Speaker: "B", Text: "alpha beta gamma delta epsilon zeta eta theta iota kappa"},
+	}}
+	h := Hypothesis{Segments: []Segment{{End: 3, Text: "alfa betta gammas"}, {Start: 3, End: 6, Text: "delta epsilon zeta"}, {Start: 6, End: 10, Text: "eta theta iota kappa"}}}
+	s := ScoreSample(ref, h, Capabilities{}, testScoring)
+	if s.HiddenOmission != 1 || len(s.Disqualify) == 0 {
+		t.Fatalf("even assigning all ambiguous words to A leaves 3–10s missing, got %+v", s)
 	}
 }
