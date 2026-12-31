@@ -36,7 +36,7 @@ Older iOS and Android builds (`a3fffc1`) decode `title` before `original_name` o
 
 - **Markdown (`format=md`, human-facing):** Keeps the canonical `# <original_name>` heading and untouched summary/transcript words, and inserts a separate blockquote warning before `## Summary` and `## Full Transcript` with exact missing ranges (or an explicit note when timecodes are unavailable) and a link to the recording. Each range links to its start in seconds, including fractions, using `/app/items/audio/<id>?t=<seconds>`. Links use the first configured HTTPS web origin in `CORS_ORIGIN`, falling back to HTTP for development or a relative path if neither exists. A recording link still requires access to the item.
 - **Plain text (`format=txt`, raw machine/text output):** Preserves the verbatim transcript words without mutating the body. Coverage status is exposed via the `X-Media-Tools-Transcript-Coverage` HTTP header (`partial`, `complete`, or `unknown`).
-- **JSON (`format=json`, machine output):** Serializes the full `AudioTranscription` including `coverage`, `quality_warning`, `omitted_ranges`, and untouched `original_name` / `transcript_text`.
+- **JSON exports (`format=json`) and `audio.completed` webhooks** include `coverage`, `quality_warning` and `omitted_ranges` when available. For partial recordings, `title` includes the display warning and invisible markers. Read `original_name` for the canonical name and `transcript_text` for the unmodified transcript.
 
 ## Known Older-Client, Cache, and Historical Export Limits
 
