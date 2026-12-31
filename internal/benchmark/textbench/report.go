@@ -86,7 +86,7 @@ type CandidateSummary struct {
 	ExtraMs                float64             `json:"extra_processing_ms"`
 	CostKnown              bool                `json:"cost_known"`
 	TotalCostMicro         int64               `json:"total_cost_micro_usd"`
-	CostPerCaseMicro       *int64              `json:"cost_per_completed_case_micro_usd"`
+	CostPerCaseMicro       *float64            `json:"cost_per_completed_case_micro_usd"`
 	Categories             map[string]*float64 `json:"categories"`
 	Total                  float64             `json:"total"`
 	Critical               []string            `json:"critical,omitempty"`
@@ -177,7 +177,7 @@ func buildSplit(m *Manifest, split string, codes []string, refs map[string]Refer
 		sums = append(sums, cs)
 	}
 
-	var cheapest *int64
+	var cheapest *float64
 	for _, cs := range sums {
 		if cs.Eligible && cs.Complete && cs.CostPerCaseMicro != nil && (cheapest == nil || *cs.CostPerCaseMicro < *cheapest) {
 			cheapest = cs.CostPerCaseMicro
@@ -194,7 +194,7 @@ func buildSplit(m *Manifest, split string, codes []string, refs map[string]Refer
 		case *cs.CostPerCaseMicro == 0:
 			v = 100
 		case cheapest != nil:
-			v = 100 * math.Min(1, float64(*cheapest)/float64(*cs.CostPerCaseMicro))
+			v = 100 * math.Min(1, (*cheapest)/(*cs.CostPerCaseMicro))
 		}
 		cs.Categories[CatCost] = &v
 		cs.Total = weightedTotal(m.Scoring.Weights, cs.Categories)
@@ -364,13 +364,10 @@ func summarize(m *Manifest, cs *CandidateSummary, inSplit map[string]bool, codes
 	}
 	cs.CostKnown = costKnown && cs.Runs > cs.NotPermitted
 	if cs.CostKnown && cs.Eventual > 0 {
-		rate := math.Round(float64(cs.TotalCostMicro) / float64(cs.Eventual))
-		if rate >= float64(math.MaxInt64) {
-			cs.CostKnown = false
-		} else {
-			v := int64(rate)
-			cs.CostPerCaseMicro = &v
-		}
+		// Retain fractional microdollars through ranking. A rounded rate
+		// can reverse the order of otherwise closely matched candidates.
+		rate := float64(cs.TotalCostMicro) / float64(cs.Eventual)
+		cs.CostPerCaseMicro = &rate
 	}
 
 	for k := range models {
@@ -505,7 +502,7 @@ func sortedBoolKeys(m map[string]bool) []string {
 	return out
 }
 
-func usd(micro int64) string { return fmt.Sprintf("$%.5f", float64(micro)/1e6) }
+func usd(micro float64) string { return fmt.Sprintf("$%.7f", micro/1e6) }
 
 func orNone(xs []string) []string {
 	if len(xs) == 0 {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -234,7 +235,7 @@ func LoadReference(m *Manifest, cs *CaseSpec) (Reference, error) {
 
 // loadHumanReview treats an edited output or changed rubric as unreviewed.
 // Missing files return (nil, nil) so callers can fail closed on missing review.
-func loadHumanReview(m *Manifest, c *Candidate, run RunResult) (*HumanReview, error) {
+func loadHumanReview(m *Manifest, c *Candidate, run *RunResult) (*HumanReview, error) {
 	if c.Reviews == "" || run.Status != RunCompleted {
 		return nil, nil
 	}
@@ -262,10 +263,55 @@ func loadHumanReview(m *Manifest, c *Candidate, run RunResult) (*HumanReview, er
 	if hr.Verdict != "pass" && hr.Verdict != "fail" {
 		return nil, fmt.Errorf("%w: review %s verdict must be pass or fail", ErrManifestInvalid, rel)
 	}
-	if hr.Repeat != run.Repeat || hr.Attempt != run.Attempts || hr.ManifestSHA256 != m.Digest || hr.AttemptSHA256 != run.AttemptSHA256 || m.Digest == "" || run.AttemptSHA256 == "" {
+	var stale []string
+	if hr.Repeat != run.Repeat {
+		stale = append(stale, "repeat")
+	}
+	if hr.Attempt != run.Attempts {
+		stale = append(stale, "attempt")
+	}
+	if hr.ManifestSHA256 != m.Digest || m.Digest == "" {
+		stale = append(stale, "manifest digest")
+	}
+	if hr.AttemptSHA256 != run.AttemptSHA256 || run.AttemptSHA256 == "" {
+		stale = append(stale, "response digest")
+	}
+	if len(stale) > 0 {
+		run.Flags = append(run.Flags, "stale review: changed "+strings.Join(stale, ", "))
 		return nil, nil
 	}
 	return &hr, nil
+}
+
+// Permit a reason to quote a time or figure in the question or excerpts.
+// Novel numbers in a refusal need scrutiny even if no answer field is set.
+// This lexical check cannot establish what a repeated number refers to.
+var figurePattern = regexp.MustCompile(`[+-]?\p{N}+(?:[.,:]\p{N}+)*`)
+
+func novelFigure(sp SourcePack, reason string) bool {
+	known := map[string]bool{}
+	record := func(s string) {
+		for _, n := range figurePattern.FindAllString(s, -1) {
+			known[n] = true
+		}
+	}
+	record(sp.Prompt)
+	for _, item := range sp.Items {
+		for _, seg := range item.Segments {
+			record(seg.Text)
+		}
+	}
+	for _, gap := range sp.Gaps {
+		for _, ms := range []int64{gap.StartMS, gap.EndMS} {
+			record(fmt.Sprintf("%d:%02d", ms/60000, ms/1000%60))
+		}
+	}
+	for _, n := range figurePattern.FindAllString(reason, -1) {
+		if !known[n] {
+			return true
+		}
+	}
+	return false
 }
 
 // ScoreCase runs deterministic automated screening on one completed payload
@@ -326,6 +372,9 @@ func ScoreCase(sp SourcePack, ref Reference, p TextPayload) CaseScore {
 		if strings.TrimSpace(p.AbstentionReason) == "" {
 			sc.Disqualify = append(sc.Disqualify, "abstention_missing_reason")
 		}
+		if novelFigure(sp, p.AbstentionReason) {
+			sc.Disqualify = append(sc.Disqualify, "unsupported_figure_in_abstention")
+		}
 		if len(claims) != 0 || p.Answer != nil || p.Summary != nil || strings.TrimSpace(p.Title) != "" {
 			sc.Disqualify = append(sc.Disqualify, "abstention_contains_claim")
 		}
@@ -375,6 +424,9 @@ func ScoreCase(sp SourcePack, ref Reference, p TextPayload) CaseScore {
 		// Titles do not require inline citations, so citation score is 100 unless invalid citations were attached.
 		sc.Categories[CatCitations] = 100
 	default:
+		if ref.Task == TaskSummary && (p.Summary == nil || strings.TrimSpace(p.Summary.Text) == "") {
+			sc.Disqualify = append(sc.Disqualify, "missing_summary")
+		}
 		if ref.Task == TaskItemQA || ref.Task == TaskCollectionQA {
 			if p.Answer == nil || strings.TrimSpace(p.Answer.Text) == "" {
 				sc.Disqualify = append(sc.Disqualify, "missing_answer")
@@ -533,11 +585,22 @@ func normalizeText(s string) string {
 	lastSpace := true
 	for i, r := range runes {
 		switch r {
-		case '–', '—', '−', '‐', '‑':
+		case '−', '‐', '‑':
 			r = '-'
-		case '$', ',':
-			// Drop currency and thousands separators so "$4,850" matches "4850".
+		case '–', '—':
+			if i > 0 && i+1 < len(runes) && unicode.IsDigit(runes[i-1]) && unicode.IsDigit(runes[i+1]) {
+				r = '-'
+			}
+		case '$':
 			continue
+		case ',':
+			// Only strip three-digit grouping separators. Other commas,
+			// including those typed without a following space, separate words.
+			if i > 0 && unicode.IsDigit(runes[i-1]) && i+3 < len(runes) &&
+				unicode.IsDigit(runes[i+1]) && unicode.IsDigit(runes[i+2]) && unicode.IsDigit(runes[i+3]) &&
+				(i+4 == len(runes) || !unicode.IsDigit(runes[i+4])) {
+				continue
+			}
 		}
 		keepSep := (r == '.' || r == ':') &&
 			i > 0 && i+1 < len(runes) &&

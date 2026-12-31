@@ -165,7 +165,7 @@ func Run(m *Manifest, opts RunOptions) (*Report, error) {
 			sc := ScoreCase(sources[p.cs.Code], refs[p.cs.Code], *rw.payload)
 			rw.Score = &sc
 		}
-		hr, err := loadHumanReview(m, p.c, rw.RunResult)
+		hr, err := loadHumanReview(m, p.c, &rw.RunResult)
 		if err != nil {
 			return nil, err
 		}
@@ -245,16 +245,22 @@ func runFixture(m *Manifest, c *Candidate, cs *CaseSpec, repeat int) (runWork, e
 			break
 		}
 
+		// A later successful retry must never conceal a reported model
+		// substitution. A transport failure may have no model metadata.
+		if (out.ActualModel != "" && out.ActualModel != c.Model) ||
+			(out.ActualVersion != "" && out.ActualVersion != c.Version) {
+			rw.Status = RunFailed
+			rw.Failures = append(rw.Failures, AttemptFailure{attempt, "model_substituted", out.ActualModel, out.ActualVersion})
+			rw.Flags = append(rw.Flags, "route reported a different model or version than pinned")
+			break
+		}
+
 		switch out.Status {
 		case AttemptCompleted:
 			switch {
 			case out.ActualModel == "" || out.ActualVersion == "":
 				rw.Status = RunUnverified
 				rw.Flags = append(rw.Flags, "actual model or version not recorded; run unverifiable")
-			case out.ActualModel != c.Model || out.ActualVersion != c.Version:
-				rw.Status = RunFailed
-				rw.Failures = append(rw.Failures, AttemptFailure{attempt, "model_substituted", out.ActualModel, out.ActualVersion})
-				rw.Flags = append(rw.Flags, "route reported a different model or version than pinned")
 			case out.Output == nil:
 				rw.Status = RunFailed
 				rw.Failures = append(rw.Failures, AttemptFailure{attempt, "empty_output", out.ActualModel, out.ActualVersion})
@@ -282,7 +288,8 @@ func runFixture(m *Manifest, c *Candidate, cs *CaseSpec, repeat int) (runWork, e
 		}
 		break
 	}
-	if rw.Status == RunFailed || rw.Status == RunAmbiguous || rw.Status == RunInputMismatch {
+	// With no verified successful output, every recorded attempt is extra work.
+	if rw.Status != RunCompleted {
 		rw.ExtraMs = totalMs
 	}
 	if rw.Attempts > 0 {
@@ -351,8 +358,13 @@ func Inspect(m *Manifest, candidateID, caseCode string, repeat int, unseal bool)
 	if !ok || !cs.Approved {
 		return nil, fmt.Errorf("%w: %q", ErrCaseNotApproved, caseCode)
 	}
-	if cs.Split == SplitHeldOut && !unseal {
-		return nil, ErrHeldOutSealed
+	if cs.Split == SplitHeldOut {
+		if !unseal {
+			return nil, ErrHeldOutSealed
+		}
+		if err := m.VerifyCases(m.CaseCodes("all")); err != nil {
+			return nil, err
+		}
 	}
 	sp, err := LoadSourcePack(m, cs)
 	if err != nil {
@@ -400,7 +412,7 @@ func Inspect(m *Manifest, candidateID, caseCode string, repeat int, unseal bool)
 		sc := ScoreCase(sp, ref, *rw.payload)
 		rw.Score = &sc
 	}
-	hr, err := loadHumanReview(m, c, rw.RunResult)
+	hr, err := loadHumanReview(m, c, &rw.RunResult)
 	if err != nil {
 		return nil, err
 	}

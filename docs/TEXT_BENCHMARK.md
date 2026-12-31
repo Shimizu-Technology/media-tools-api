@@ -40,7 +40,9 @@ go run ./internal/benchmark/textbench/testdata/synthetic/gen.go
 - **Comparable inputs:** Every case pins `source_sha256` and `reference_sha256`.
   Every recorded attempt output must also record `source_sha256` matching the
   case's pinned source digest, or it fails as `input_mismatch` and disqualifies
-  the route. When verifying or scoring held-out cases, the tool rejects a meeting ID or the same sequence of spoken words in both splits, even if the prompt differs.
+  the route. Held-out verification, scoring and inspection reject shared item IDs,
+  identical meeting text and identical passages of six or more words across
+  splits. Check shorter overlaps and paraphrases manually.
 - **Citations and abstention:** Material claims in summaries and Q&A must cite
   valid supplied evidence segment IDs. Broken IDs, uncited material claims,
   forbidden/superseded citations, leaked partial-status prefixes in titles,
@@ -58,7 +60,9 @@ go run ./internal/benchmark/textbench/testdata/synthetic/gen.go
   `attempt` into the review, along with the reviewer and RFC 3339 review time.
   Changing the manifest or successful response requires a fresh review.
   Any critical omission also excludes the route. An abstention needs a reason
-  and cannot include an answer or other material claims.
+  and cannot include an answer or other material claims. Screening flags new
+  figures in a reason, permitting numbers from the prompt, passages and gap
+  times in minutes and seconds. Reviewers must check their meaning.
 - **Retention and unavailable routes:** Each candidate records its
   `retention_check` (`zero_data_retention_required`,
   `zero_data_retention_verified`, `direct_fallback_policy`, `policy_ref`).

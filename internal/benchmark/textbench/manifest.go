@@ -189,25 +189,6 @@ func DigestBytes(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// DigestFile returns the lowercase hex SHA-256 and byte length of path.
-func DigestFile(path string) (string, int64, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", 0, err
-	}
-	return fingerprint(f)
-}
-
-func fingerprint(f *os.File) (digest string, size int64, err error) {
-	defer func() { err = errors.Join(err, f.Close()) }()
-	h := sha256.New()
-	n, err := io.Copy(h, f)
-	if err != nil {
-		return "", 0, err
-	}
-	return hex.EncodeToString(h.Sum(nil)), n, nil
-}
-
 // LoadManifest reads a text benchmark manifest and refuses it unless its
 // SHA-256 equals pinnedDigest and all validation rules pass.
 func LoadManifest(path, pinnedDigest string, now time.Time) (*Manifest, error) {
@@ -509,12 +490,20 @@ func (index splitIndex) add(cs *CaseSpec, sp SourcePack) error {
 
 	for _, item := range sp.Items {
 		var words []string
+		keys := []string{"item:" + item.ItemID}
 		for _, seg := range item.Segments {
-			words = append(words, strings.Fields(seg.Text)...)
+			fields := strings.Fields(seg.Text)
+			words = append(words, fields...)
+			// A re-labelled meeting can drop a passage or add one and evade
+			// the whole-item comparison. Ignore short stock phrases like "yes".
+			if len(fields) >= 6 {
+				keys = append(keys, "passage:"+DigestBytes([]byte(strings.Join(fields, " "))))
+			}
 		}
-		for _, key := range []string{"item:" + item.ItemID, "text:" + DigestBytes([]byte(strings.Join(words, " ")))} {
+		keys = append(keys, "text:"+DigestBytes([]byte(strings.Join(words, " "))))
+		for _, key := range keys {
 			if prior, ok := index[key]; ok && prior != cs.Split {
-				return fmt.Errorf("%w: case %s shares an item across splits", ErrManifestInvalid, cs.Code)
+				return fmt.Errorf("%w: case %s shares an item or passage across splits", ErrManifestInvalid, cs.Code)
 			}
 			index[key] = cs.Split
 		}

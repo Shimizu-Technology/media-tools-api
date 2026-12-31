@@ -3,6 +3,7 @@ package textbench
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -156,13 +157,19 @@ func TestManifestFailClosedValidation(t *testing.T) {
 func TestComparableInputsFailClosed(t *testing.T) {
 	// 1. Tampered source file fails VerifyCases and Run.
 	dir, mPath := copySynthetic(t)
-	pinBytes, _ := os.ReadFile(filepath.Join(dir, "manifest.sha256"))
+	pinBytes, err := os.ReadFile(filepath.Join(dir, "manifest.sha256"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	m, err := LoadManifest(mPath, strings.TrimSpace(string(pinBytes)), testNow)
 	if err != nil {
 		t.Fatal(err)
 	}
 	srcFile := filepath.Join(dir, "sources", "j1-sum.json")
-	raw, _ := os.ReadFile(srcFile)
+	raw, err := os.ReadFile(srcFile)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(srcFile, append(raw, ' '), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -172,19 +179,28 @@ func TestComparableInputsFailClosed(t *testing.T) {
 
 	// 2. Recorded attempt with wrong source_sha256 fails as RunInputMismatch and disqualifies candidate.
 	dir2, mPath2 := copySynthetic(t)
-	pinBytes2, _ := os.ReadFile(filepath.Join(dir2, "manifest.sha256"))
+	pinBytes2, err := os.ReadFile(filepath.Join(dir2, "manifest.sha256"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	m2, err := LoadManifest(mPath2, strings.TrimSpace(string(pinBytes2)), testNow)
 	if err != nil {
 		t.Fatal(err)
 	}
 	attPath := filepath.Join(dir2, "outputs", "cand-stronger", "J1-SUM", "r1-a1.json")
-	attRaw, _ := os.ReadFile(attPath)
+	attRaw, err := os.ReadFile(attPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var att map[string]any
 	if err := json.Unmarshal(attRaw, &att); err != nil {
 		t.Fatal(err)
 	}
 	att["source_sha256"] = strings.Repeat("f", 64)
-	newAtt, _ := json.MarshalIndent(att, "", "  ")
+	newAtt, err := json.MarshalIndent(att, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(attPath, newAtt, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -313,7 +329,7 @@ func TestReplayCannotAuthorizeOrReuseReviews(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ins.Run.HumanReview != nil || ins.Run.Score.Categories[CatFacts] != 0 || ins.Run.Score.Categories[CatAbstention] != 0 {
+	if !hasPrefix(ins.Run.Flags, "stale review: changed response digest") || ins.Run.HumanReview != nil || ins.Run.Score.Categories[CatFacts] != 0 || ins.Run.Score.Categories[CatAbstention] != 0 {
 		t.Fatalf("inspection still accepts changed answer: %+v", ins.Run)
 	}
 }
@@ -349,7 +365,10 @@ func TestEveryRepeatRequiresReviewAndCriticalFailuresBlockRanking(t *testing.T) 
 
 func TestUnverifiedSubstitutedAndUnknownCostFailClosed(t *testing.T) {
 	dir, mPath := copySynthetic(t)
-	pinBytes, _ := os.ReadFile(filepath.Join(dir, "manifest.sha256"))
+	pinBytes, err := os.ReadFile(filepath.Join(dir, "manifest.sha256"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	m, err := LoadManifest(mPath, strings.TrimSpace(string(pinBytes)), testNow)
 	if err != nil {
 		t.Fatal(err)
@@ -367,7 +386,10 @@ func TestUnverifiedSubstitutedAndUnknownCostFailClosed(t *testing.T) {
 			t.Fatal(err)
 		}
 		fn(doc)
-		b, _ := json.MarshalIndent(doc, "", "  ")
+		b, err := json.MarshalIndent(doc, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(p, b, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -462,5 +484,115 @@ func TestRouteAndTitleChecks(t *testing.T) {
 	sc := ScoreCase(SourcePack{}, ref, TextPayload{Title: "Meeting notes", Summary: &CitedClaim{Text: "Yigo", Citations: []string{"unknown"}}})
 	if sc.MatchedFacts != 0 || len(sc.Disqualify) == 0 {
 		t.Fatalf("title credited for facts in other fields: %+v", sc)
+	}
+}
+
+func TestScreenWrongPayloadAndNovelFigures(t *testing.T) {
+	sp := SourcePack{Prompt: "What was the wind speed at minute 15?", Gaps: []TranscriptGap{{StartMS: 900000, EndMS: 960000}}}
+	ref := Reference{Task: TaskItemQA, ExpectAbstention: true}
+	for reason, want := range map[string]float64{
+		"No measurement at minute 15.":                                       100,
+		"The gap spans 15:00 to 16:00.":                                      100,
+		"Wind was 25 knots at minute 15, but the gap prevents confirmation.": 0,
+	} {
+		sc := ScoreCase(sp, ref, TextPayload{Abstained: true, AbstentionReason: reason})
+		if sc.Categories[CatAbstention] != want {
+			t.Errorf("reason %q scored %+v", reason, sc)
+		}
+	}
+	sc := ScoreCase(sp, Reference{Task: TaskSummary}, TextPayload{Answer: &CitedClaim{Text: "An answer."}})
+	if !hasPrefix(sc.Disqualify, "missing_summary") {
+		t.Fatalf("answer substituted for summary: %+v", sc)
+	}
+}
+
+func TestDifferentMeetingWithSharedPassage(t *testing.T) {
+	index := make(splitIndex)
+	sp := SourcePack{Items: []SourceItem{{ItemID: "first", Segments: []EvidenceSegment{{Text: "The crew moved the inspection to Monday."}, {Text: "Done."}}}}}
+	if err := index.add(&CaseSpec{Split: SplitDev}, sp); err != nil {
+		t.Fatal(err)
+	}
+	sp.Items[0].ItemID = "second"
+	sp.Items[0].Segments[1].Text = "Another conclusion."
+	if err := index.add(&CaseSpec{Split: SplitHeldOut}, sp); !errors.Is(err, ErrManifestInvalid) {
+		t.Fatalf("reused passage: %v", err)
+	}
+}
+
+func TestCostScoresKeepFractionalMicrodollars(t *testing.T) {
+	m := loadSynthetic(t)
+	var runs []RunResult
+	code := "ITEM-HO"
+	elapsed := 100.0
+	review := &HumanReview{ReviewedAt: "2026-12-31T00:00:00Z", Reviewer: "test", Verdict: "pass", CitationAccuracy: true, FactualAccuracy: true, AssignmentsDatesFigures: true, AbstentionAppropriateness: true, NoInventedFacts: true}
+	for i, total := range []int64{7, 8} {
+		for n := range 5 {
+			cost := int64(1)
+			if n == 4 {
+				cost = total - 4
+			}
+			runs = append(runs, RunResult{Candidate: m.Candidates[i].ID, CaseCode: code, Repeat: n + 1, Attempts: 1, Status: RunCompleted, ElapsedMs: &elapsed, CostMicro: &cost, HumanReview: review, Score: &CaseScore{Categories: map[string]float64{}}})
+		}
+	}
+	sp := buildSplit(m, SplitHeldOut, []string{code}, map[string]Reference{code: {Checked: true}}, runs)
+	if got := *sp.Candidates[1].Categories[CatCost]; math.Abs(got-87.5) > 1e-8 {
+		t.Fatalf("cost score %.4f for 7 vs 8 microdollars", got)
+	}
+}
+
+func TestRetryModelAndTimeAccounting(t *testing.T) {
+	for _, field := range []string{"actual_model", "actual_version", "unverified"} {
+		t.Run(field, func(t *testing.T) {
+			m := loadSynthetic(t)
+			dir, _ := copySynthetic(t)
+			m.Dir = dir
+			path := filepath.Join(dir, "outputs", "baseline-current", "ITEM-QA")
+			if field == "unverified" {
+				writeMutatedManifest(t, filepath.Join(path, "r1-a2.json"), func(doc map[string]any) { delete(doc, "actual_model") })
+			} else {
+				writeMutatedManifest(t, filepath.Join(path, "r1-a1.json"), func(doc map[string]any) { doc[field] = "wrong" })
+			}
+			ins, err := Inspect(m, "baseline-current", "ITEM-QA", 1, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := ins.Run
+			if field == "unverified" {
+				if r.Status != RunUnverified || r.ExtraMs != 420+1400 {
+					t.Fatalf("unverified retry lost elapsed time: %+v", r)
+				}
+			} else if r.Status != RunFailed || r.Attempts != 1 || len(r.Failures) != 1 || r.Failures[0].Category != "model_substituted" || r.ExtraMs != 420 {
+				t.Fatalf("failed substitution retried: %+v", r)
+			}
+		})
+	}
+}
+
+func TestFactPunctuation(t *testing.T) {
+	for raw, want := range map[string]string{
+		"Cutover—May 19.": "cutover may 19", "Cutover–May 19.": "cutover may 19",
+		"4200,approved": "4200 approved", "$4,850": "4850", "1,200,300": "1200300",
+		"2025,2026": "2025 2026", "5–10": "5-10", "−300": "-300", "follow-up": "follow-up",
+	} {
+		if got := normalizeText(raw); got != want {
+			t.Errorf("%q got %q want %q", raw, got, want)
+		}
+	}
+}
+
+func TestInspectRejectsOverlappingSplits(t *testing.T) {
+	m := loadSynthetic(t)
+	dir, _ := copySynthetic(t)
+	m.Dir = dir
+	cs, ok := m.Case("J1-GAP-HO")
+	if !ok {
+		t.Fatal("missing gap case")
+	}
+	cs.SourceSHA256 = writeMutatedManifest(t, filepath.Join(dir, "sources", "j1-gap-ho.json"), func(doc map[string]any) {
+		doc["items"].([]any)[0].(map[string]any)["item_id"] = "item-hag-01"
+		doc["gaps"].([]any)[0].(map[string]any)["item_id"] = "item-hag-01"
+	})
+	if _, err := Inspect(m, "baseline-current", cs.Code, 1, true); !errors.Is(err, ErrManifestInvalid) || !strings.Contains(err.Error(), "shares an item") {
+		t.Fatalf("overlap not rejected: %v", err)
 	}
 }
