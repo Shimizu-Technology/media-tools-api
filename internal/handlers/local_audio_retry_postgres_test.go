@@ -142,12 +142,32 @@ func TestLocalAudioRetryLifecyclePostgres(t *testing.T) {
 				t.Fatalf("expected temp file %s after upload: %v", tempPath, err)
 			}
 
-			// Seed earlier usable results to verify explicit retry preserves them.
-			if _, err := db.ExecContext(ctx, `
+			// Seed prior results under a real live claim, then Stop must
+			// preserve both those results and the accepted local source.
+			tx, err := db.BeginTxx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			var token string
+			if err := tx.GetContext(ctx, &token, `UPDATE background_jobs SET status='running',
+				attempts=1, locked_by='local-fixture', lease_expires_at=NOW()+INTERVAL '1 minute'
+				WHERE job_type='audio_transcription' AND resource_id=$1 AND status='queued'
+				RETURNING lease_token`, created.ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.ExecContext(ctx, `SELECT set_config('app.job_lease_token',$1,true)`, token); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.ExecContext(ctx, `
 				UPDATE audio_transcriptions
 				SET transcript_text = 'Earlier usable transcript',
 				    summary_text = 'Earlier usable summary'
 				WHERE id = $1::uuid`, created.ID); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := tx.Commit(); err != nil {
 				t.Fatal(err)
 			}
 

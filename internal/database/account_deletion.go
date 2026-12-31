@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 var ErrAccountDeletionAlreadyRequested = errors.New("account deletion already requested")
@@ -62,6 +63,31 @@ func (db *DB) RequestAccountDeletion(
 }
 
 func (db *DB) RequestAccountDeletionWithReceipt(
+	ctx context.Context,
+	userID string,
+	retiredProviderID *string,
+	cleanupAfter time.Time,
+	receiptToken string,
+	verifiedPassword ...string,
+) (*models.AccountDeletionRequest, error) {
+	// A late derivative can hold its job lock and be waiting for a parent
+	// in the purge. Release all locks and take a fresh account snapshot
+	// rather than waiting for that job while holding the parent.
+	for attempt := 0; ; attempt++ {
+		request, err := db.deleteAccountAttempt(ctx, userID, retiredProviderID, cleanupAfter, receiptToken, verifiedPassword...)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "55P03" || attempt >= 3 {
+			return request, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After((5 * time.Millisecond) << attempt):
+		}
+	}
+}
+
+func (db *DB) deleteAccountAttempt(
 	ctx context.Context,
 	userID string,
 	retiredProviderID *string,
@@ -213,13 +239,13 @@ func (db *DB) RequestAccountDeletionWithReceipt(
 		return nil, fmt.Errorf("collect account local uploads: %w", err)
 	}
 
-	const purgeJobs = `DELETE FROM background_jobs WHERE
+	const ownedJobs = `
 			(job_type = 'transcript_extraction' AND resource_id IN (SELECT id FROM delete_transcripts))
 			OR (job_type = 'summary_generation' AND resource_id IN (SELECT id FROM delete_summaries))
 			OR (job_type IN ('audio_transcription', 'audio_summary', 'audio_transcript_formatting', 'audio_waveform')
 				AND resource_id IN (SELECT id FROM delete_audio))`
 	purgeStatements := []string{
-		purgeJobs,
+		`DELETE FROM background_jobs WHERE ` + ownedJobs,
 		`DELETE FROM collection_items WHERE
 			(item_type = 'transcript' AND item_id IN (SELECT id FROM delete_transcripts))
 			OR (item_type = 'audio' AND item_id IN (SELECT id FROM delete_audio))
@@ -246,7 +272,13 @@ func (db *DB) RequestAccountDeletionWithReceipt(
 		// The first pass can wait for a publisher that commits new jobs
 		// outside its snapshot. With the parents gone, a fresh statement
 		// sees those jobs and no recovery transaction can add more.
-		purgeJobs,
+		// A newly claimed derivative locks its job before its parent.
+		// NOWAIT forces a fresh transaction if the claim is still busy.
+		`WITH late AS MATERIALIZED (
+			SELECT id FROM background_jobs WHERE ` + ownedJobs + `
+			ORDER BY id FOR UPDATE NOWAIT
+		)
+		DELETE FROM background_jobs WHERE id IN (SELECT id FROM late)`,
 		`DELETE FROM pdf_extractions WHERE id IN (SELECT id FROM delete_pdfs)`,
 		`DELETE FROM batches WHERE id IN (SELECT id FROM delete_batches)`,
 		`DELETE FROM api_keys WHERE id IN (SELECT id FROM delete_api_keys)`,

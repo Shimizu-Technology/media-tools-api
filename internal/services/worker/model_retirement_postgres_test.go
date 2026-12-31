@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Shimizu-Technology/media-tools-api/internal/database"
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/audio"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/diagnostics"
@@ -50,12 +51,17 @@ func TestModelRetirementTerminalizesResumedSpeechWithoutCharging(t *testing.T) {
 	}
 	// The pending insert must enqueue through the real trigger. Simulate an
 	// older worker stopping after it acquired the job, before any paid work.
-	if _, err := db.ExecContext(ctx, `UPDATE audio_transcriptions SET status='processing' WHERE id=$1`, id); err != nil {
+	var legacy database.JobLease
+	if err := db.QueryRowContext(ctx, `UPDATE background_jobs SET status='running', locked_by='legacy-worker', attempts=1,
+		lease_expires_at=NOW()+INTERVAL '1 minute'
+		WHERE job_type='audio_transcription' AND resource_id=$1 RETURNING id,locked_by,lease_token`, id).Scan(
+		&legacy.JobID, &legacy.Owner, &legacy.Token); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE background_jobs SET status='running', locked_by='legacy-worker', attempts=1,
-		lease_expires_at=NOW()-INTERVAL '1 minute'
-		WHERE job_type='audio_transcription' AND resource_id=$1`, id); err != nil {
+	if _, started, err := db.StartAudioTranscription(ctx, legacy, id); err != nil || !started {
+		t.Fatalf("legacy start: started=%v err=%v", started, err)
+	}
+	if err := db.ExpireBackgroundJobLeaseWithLease(ctx, legacy); err != nil {
 		t.Fatal(err)
 	}
 	now = now.Add(time.Second)

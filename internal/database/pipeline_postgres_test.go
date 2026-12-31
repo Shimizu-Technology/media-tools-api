@@ -10,8 +10,8 @@ func TestPipelineFailureAndExpiredLeaseAreBounded(t *testing.T) {
 	db := openPostgresIntegrationDB(t)
 	ctx := context.Background()
 	for _, expired := range []bool{false, true} {
-		id := insertTestAudio(t, db, "pending")
-		if _, err := db.ExecContext(ctx, `UPDATE audio_transcriptions SET transcript_text='Previous speech', summary_text='Previous summary' WHERE id=$1`, id); err != nil {
+		id := insertTestAudio(t, db, "completed")
+		if _, err := db.ExecContext(ctx, `UPDATE audio_transcriptions SET status='pending', transcript_text='Previous speech', summary_text='Previous summary' WHERE id=$1`, id); err != nil {
 			t.Fatal(err)
 		}
 		leaseExpr := "NOW() + INTERVAL '1 minute'"

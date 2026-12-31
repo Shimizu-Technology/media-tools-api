@@ -220,7 +220,10 @@ func TestLegacyUnguardedSQLRejectedDuringMixedDeployment(t *testing.T) {
 		}
 	}
 
+	owner := createPasswordTestUser(t, db)
 	id := insertTestAudio(t, db, "pending")
+	_, err := db.ExecContext(ctx, "UPDATE audio_transcriptions SET user_id=$2 WHERE id=$1", id, owner)
+	must(err)
 	// Simulate an older worker claiming the job, stalling until expiry, and a
 	// newer fenced worker reclaiming it.
 	var job models.BackgroundJob
@@ -258,9 +261,25 @@ func TestLegacyUnguardedSQLRejectedDuringMixedDeployment(t *testing.T) {
 
 	// Include a retry with its attempts counter reset. The old attempt
 	// must stay fenced even while no replacement is actively running.
-	for _, state := range []string{"running", "requeued"} {
+	for _, state := range []string{"running", "requeued", "stopped then retried"} {
 		if state == "requeued" {
 			must(db.RequeueBackgroundJobWithLease(ctx, fencedLease, "", time.Minute, true))
+		}
+		wantStatus := "processing"
+		if state == "stopped then retried" {
+			_, err := db.CancelAudioTranscriptionForActor(ctx, id, &owner, nil, "Stopped")
+			must(err)
+			_, ok, err := db.PrepareAudioRetranscriptionForActor(ctx, &models.AudioTranscription{ID: id, Status: "pending", ProcessingStage: "queued"}, &owner, nil)
+			must(err)
+			if !ok {
+				t.Fatal("replacement was not admitted")
+			}
+			var queued int
+			must(db.GetContext(ctx, &queued, "SELECT count(*) FROM background_jobs WHERE resource_id=$1 AND job_type='audio_transcription' AND status='queued' AND started_at IS NULL", id))
+			if queued != 1 {
+				t.Fatalf("expected one new unclaimed retry, got %d", queued)
+			}
+			wantStatus = "pending"
 		}
 		t.Run(state, func(t *testing.T) {
 			// Now simulate the resumed legacy worker executing every unguarded SQL path
@@ -300,7 +319,7 @@ func TestLegacyUnguardedSQLRejectedDuringMixedDeployment(t *testing.T) {
 			}
 			got, err := db.GetAudioTranscription(ctx, id)
 			must(err)
-			if got.Status != "processing" || got.TranscriptText != "" {
+			if got.Status != wantStatus || got.TranscriptText != "" {
 				t.Fatalf("legacy attempt corrupted audio state: status=%q text=%q", got.Status, got.TranscriptText)
 			}
 		})

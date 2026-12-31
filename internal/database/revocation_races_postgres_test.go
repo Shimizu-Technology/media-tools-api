@@ -197,3 +197,65 @@ func TestRecoverySkipsJobClosingOutsideItsSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A derivative can commit after the first DELETE's snapshot. Once a
+// formatter owns that job, deletion cannot wait on it while holding audio.
+func TestAccountDeletionWithNewClaimReleasesParentBeforeWaiting(t *testing.T) {
+	db := openPostgresIntegrationDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	owner := createPasswordTestUser(t, db)
+	id := insertTestAudio(t, db, "completed")
+	if _, err := db.ExecContext(ctx, "UPDATE audio_transcriptions SET user_id=$2 WHERE id=$1", id, owner); err != nil {
+		t.Fatal(err)
+	}
+	cleanupLeaseFixture(t, db, "DELETE FROM account_deletion_requests WHERE app_user_id=$1", owner)
+	cleanupLeaseFixture(t, db, "DELETE FROM background_jobs WHERE resource_id IN (SELECT id FROM account_deletion_requests WHERE app_user_id=$1)", owner)
+	parent, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.Rollback()
+	var pid int
+	if err := parent.GetContext(ctx, &pid, "SELECT pg_backend_pid() FROM audio_transcriptions WHERE id=$1 FOR UPDATE", id); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := db.RequestAccountDeletion(ctx, owner, nil, time.Now())
+		done <- err
+	}()
+	waitForFixtureLock(t, ctx, db, pid, done)
+	var jobID string
+	if err := db.GetContext(ctx, &jobID, `INSERT INTO background_jobs(job_type,resource_id,status,attempts,locked_by,lease_expires_at)
+		VALUES ('audio_transcript_formatting',$1,'running',1,'formatter',NOW()+interval '1 minute') RETURNING id`, id); err != nil {
+		t.Fatal(err)
+	}
+	worker, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer worker.Rollback()
+	if err := worker.GetContext(ctx, &pid, "SELECT pg_backend_pid() FROM background_jobs WHERE id=$1 FOR UPDATE", jobID); err != nil {
+		t.Fatal(err)
+	}
+	if err := parent.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	waitForFixtureLock(t, ctx, db, pid, done)
+	// NOWAIT makes the inversion deterministic without waiting on the
+	// database's deadlock detector to choose a victim.
+	if _, err := worker.ExecContext(ctx, "SELECT id FROM audio_transcriptions WHERE id=$1 FOR UPDATE NOWAIT", id); err != nil {
+		t.Errorf("purge holds audio while waiting for its job: %v", err)
+	}
+	if err := worker.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	var remaining int
+	if err := db.GetContext(ctx, &remaining, "SELECT count(*) FROM background_jobs WHERE resource_id=$1", id); err != nil || remaining != 0 {
+		t.Fatalf("jobs after deletion: %d %v", remaining, err)
+	}
+}

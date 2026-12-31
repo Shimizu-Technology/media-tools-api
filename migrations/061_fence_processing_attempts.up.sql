@@ -1,6 +1,6 @@
 -- Require a fresh token for each job claim. The extra triggers on audio
 -- transcription fields, checkpoints and evidence also reject old SQL during
--- a running attempt and its retry delay. Drain every job type before upgrade.
+-- any active job, including an unclaimed replacement after Stop. Drain every job type before upgrade.
 -- Older writers of other media and enrichment fields lack these checks.
 
 -- Several workers can finish a batch together. A status read may also
@@ -157,7 +157,7 @@ BEGIN
     FROM background_jobs
     WHERE job_type = 'audio_transcription'
       AND resource_id = NEW.id
-      AND (status = 'running' OR (status = 'queued' AND started_at IS NOT NULL))
+      AND status IN ('running', 'queued')
     LIMIT 1;
 
     IF FOUND THEN
@@ -221,7 +221,7 @@ BEGIN
     FROM background_jobs
     WHERE job_type = 'audio_transcription'
       AND resource_id = NEW.audio_id
-      AND (status = 'running' OR (status = 'queued' AND started_at IS NOT NULL))
+      AND status IN ('running', 'queued')
     LIMIT 1;
 
     IF FOUND THEN
@@ -268,7 +268,7 @@ BEGIN
     FROM background_jobs
     WHERE job_type = 'audio_transcription'
       AND resource_id = target_id
-      AND (status = 'running' OR (status = 'queued' AND started_at IS NOT NULL))
+      AND status IN ('running', 'queued')
     LIMIT 1;
 
     IF FOUND THEN
