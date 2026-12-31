@@ -59,7 +59,7 @@ func testOutOfCreditsStopsTheJobAndSaysSo(t *testing.T) {
 
 	p := NewPool(1, 1, nil, nil, nil)
 	p.chunkConcurrency = 2
-	p.SetAudioTranscriber(audio.NewTranscriber("fake-key"))
+	p.SetAudioTranscriber(audio.NewTranscriberWithOptions("fake-key", audio.TranscriberOptions{Model: "fixture-speech"}))
 	_, err := p.transcribeChunks(context.Background(), "audio", "meeting.m4a", paths, 60, 120)
 	if err == nil {
 		t.Fatal("expected an error")
@@ -103,7 +103,7 @@ func TestAStrayRefusalAfterAddingCreditsDoesNotEndTheJob(t *testing.T) {
 			t.Fatal(err)
 		}
 		p := NewPool(1, 1, nil, nil, nil)
-		p.SetAudioTranscriber(audio.NewTranscriber("fake-key"))
+		p.SetAudioTranscriber(audio.NewTranscriberWithOptions("fake-key", audio.TranscriberOptions{Model: "fixture-speech"}))
 		result, err := p.transcribeFile(context.Background(), path, "meeting.m4a")
 		if err != nil || result.Text != "Please call tomorrow." {
 			t.Fatalf("result=%v err=%v", result, err)

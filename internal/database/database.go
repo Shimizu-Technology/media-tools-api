@@ -287,7 +287,12 @@ func (db *DB) DeleteTranscript(ctx context.Context, id string) error {
 // --- Summary Operations ---
 
 // CreateSummary inserts a new summary record.
-func (db *DB) CreateSummary(ctx context.Context, s *models.Summary) error {
+func (db *DB) CreateSummary(ctx context.Context, s *models.Summary, payload []byte) error {
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	if len(s.Evidence) == 0 {
 		s.Evidence = []byte(`{}`)
 	}
@@ -299,11 +304,21 @@ func (db *DB) CreateSummary(ctx context.Context, s *models.Summary) error {
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 		RETURNING created_at, updated_at`
 
-	return db.QueryRowContext(ctx, query,
+	if err := tx.QueryRowContext(ctx, query,
 		s.ID, s.TranscriptID, s.ModelUsed, s.PromptUsed,
 		s.SummaryText, s.KeyPoints, s.Evidence, s.Length, s.Style,
 		s.ContentType, s.Status, s.ErrorMessage,
-	).Scan(&s.CreatedAt, &s.UpdatedAt)
+	).Scan(&s.CreatedAt, &s.UpdatedAt); err != nil {
+		return err
+	}
+	// Replace the trigger's legacy payload before it can be claimed.
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE background_jobs SET payload = $2::jsonb
+		WHERE job_type = 'summary_generation' AND resource_id = $1 AND status = 'queued'`,
+		s.ID, string(payload)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // UpdateSummary persists the latest lifecycle state and generated content.

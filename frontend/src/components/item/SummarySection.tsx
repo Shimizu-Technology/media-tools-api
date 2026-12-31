@@ -22,13 +22,14 @@ export type SummaryView = {
  * The summary comes first. While it is being written the section says so,
  * after a reload too, and it keeps waiting however long that takes.
  */
-export function SummarySection({ summary, onSummarize, busy, onCitationClick, automaticSummaries }: {
+export function SummarySection({ summary, onSummarize, busy, onCitationClick, automaticSummaries, canSummarize = true }: {
   summary: SummaryView;
   onSummarize: () => void;
   busy: boolean;
   onCitationClick: (citation: Citation) => void;
   /** The account summarizes new transcripts by itself. */
   automaticSummaries?: boolean;
+  canSummarize?: boolean;
 }) {
   const pending = summary.status === 'pending' || summary.status === 'processing';
   // Fade the summary in only when it arrives while the page is open.
@@ -39,7 +40,7 @@ export function SummarySection({ summary, onSummarize, busy, onCitationClick, au
     wasPendingRef.current = pending;
   }, [pending, summary.status]);
 
-  const hasSummary = summary.status === 'completed' && Boolean(summary.text.trim() || summary.keyPoints.length);
+  const hasSummary = Boolean(summary.text.trim() || summary.keyPoints.length);
 
   return (
     <section aria-labelledby="summary-heading">
@@ -47,7 +48,7 @@ export function SummarySection({ summary, onSummarize, busy, onCitationClick, au
       <h2 id="summary-heading" className="sr-only">Summary</h2>
       {pending && (
         <div className="mt-3" role="status" aria-live="polite">
-          <p className="text-callout text-text-secondary">Writing the summary. It appears here when it is ready, even if you leave and come back.</p>
+          <p className="text-callout text-text-secondary">{hasSummary ? 'Writing a new summary. The earlier summary is below.' : 'Writing the summary. It appears here when it is ready, even if you leave and come back.'}</p>
           <div className="mt-3 space-y-2.5" aria-hidden="true">
             <div className="h-3.5 w-full animate-pulse rounded-sm bg-fill" />
             <div className="h-3.5 w-11/12 animate-pulse rounded-sm bg-fill" />
@@ -57,15 +58,15 @@ export function SummarySection({ summary, onSummarize, busy, onCitationClick, au
       )}
       {summary.status === 'failed' && (
         <div className="mt-3">
-          <Notice tone="error" action={<Button variant="plain" onClick={onSummarize} busy={busy}>Try again</Button>}>
-            The summary could not be written. {getSummaryErrorMessage(summary.errorMessage)}
+          <Notice tone="error" action={canSummarize ? <Button variant="plain" onClick={onSummarize} busy={busy}>Try again</Button> : undefined}>
+            {getSummaryErrorMessage(summary.errorMessage)}{hasSummary && ' The earlier summary is below.'}
           </Notice>
         </div>
       )}
       {summary.status === 'none' && (
         <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1">
           <p className="text-callout text-text-secondary">{automaticSummaries === false ? 'Automatic summaries are off for this account.' : 'No summary yet.'}</p>
-          <Button variant="plain" className="-ml-4 sm:ml-0" onClick={onSummarize} busy={busy}>Summarize</Button>
+          {canSummarize && <Button variant="plain" className="-ml-4 sm:ml-0" onClick={onSummarize} busy={busy}>Summarize</Button>}
         </div>
       )}
       {hasSummary && (

@@ -1271,8 +1271,7 @@ paths:
                   example: "What are the main takeaways?"
                 model:
                   type: string
-                  description: Optional server-allowlisted model override; unknown values return 400 invalid_model. Owner accounts may request any model.
-                  example: "openai/gpt-4o-mini"
+                  description: Optional server-allowlisted model override; unknown values return 400 invalid_model. All requests are subject to model availability. Omit this field to use the default.
       responses:
         "200":
           description: User + assistant messages
@@ -1324,8 +1323,7 @@ paths:
                   example: "Summarize the key takeaways."
                 model:
                   type: string
-                  description: Optional server-allowlisted model override; unknown values return 400 invalid_model. Owner accounts may request any model.
-                  example: "openai/gpt-4.1-mini"
+                  description: Optional server-allowlisted model override; unknown values return 400 invalid_model. All requests are subject to model availability. Omit this field to use the default.
       responses:
         "200":
           description: User + assistant messages
@@ -1377,8 +1375,7 @@ paths:
                   example: "What are the main points in this document?"
                 model:
                   type: string
-                  description: Optional server-allowlisted model override; unknown values return 400 invalid_model. Owner accounts may request any model.
-                  example: "openai/gpt-4.1-mini"
+                  description: Optional server-allowlisted model override; unknown values return 400 invalid_model. All requests are subject to model availability. Omit this field to use the default.
       responses:
         "200":
           description: User + assistant messages
@@ -1492,8 +1489,8 @@ paths:
                   default: bullet
                 model:
                   type: string
-                  description: Override with a server-allowlisted AI model; unknown values return 400 invalid_model. Owner accounts may request any model.
-                  example: "openai/gpt-4o"
+                  description: Override with a server-allowlisted AI model; unknown values return 400 invalid_model. All requests are subject to model availability. Omit this field to use the default.
+
       responses:
         "202":
           description: Summary generation started

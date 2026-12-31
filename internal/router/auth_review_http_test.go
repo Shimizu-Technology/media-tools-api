@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/database"
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
@@ -189,7 +190,7 @@ func TestAuthHTTPPaidMalformedChatStaysChargedAndModelsAreRestricted(t *testing.
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":"provider returned malformed JSON"}}]}`))}, nil
 	})
 	t.Cleanup(func() { http.DefaultTransport = original })
-	f := newAuthHTTPFixture(t, true, summary.New("synthetic-provider-key", "openai/gpt-4o-mini"))
+	f := newAuthHTTPFixture(t, true, syntheticLegacyModel())
 	email := uuid.NewString() + "@example.invalid"
 	f.signup(email, "synthetic AI quota fixture password")
 	pair := f.login(email, "synthetic AI quota fixture password")
@@ -213,11 +214,11 @@ func TestAuthHTTPPaidMalformedChatStaysChargedAndModelsAreRestricted(t *testing.
 	if err != nil || usage.AIRequests != 2 {
 		t.Fatal("paid parse failure refunded", err)
 	}
-	f.request("POST", "/api/v1/audio/transcriptions/"+audioID+"/format", gin.H{}, pair.AccessToken, 402)
+	f.request("POST", "/api/v1/audio/transcriptions/"+audioID+"/format", gin.H{}, pair.AccessToken, 422)
 }
 
 func TestAuthHTTPOwnerModelBypassUsesExactIdentity(t *testing.T) {
-	f := newAuthHTTPFixture(t, true, summary.New("synthetic-provider-key", "openai/gpt-4o-mini"))
+	f := newAuthHTTPFixture(t, true, syntheticLegacyModel())
 	email := uuid.NewString() + "@example.invalid"
 	password := "synthetic owner model fixture password"
 	f.signup(email, password)
@@ -239,7 +240,7 @@ func TestAuthHTTPOwnerModelBypassUsesExactIdentity(t *testing.T) {
 		user, key string
 		want      int
 	}{{"", "", 400}, {"", keyID, 409}, {pair.UserID, "", 409}} {
-		engine := Setup(RouterConfig{DB: f.db, FirstPartyAuthEnabled: true, FirstPartyPasswordAuthEnabled: true, OwnerUserID: owner.user, OwnerKeyID: owner.key, OwnerKeyPrefix: "owner-same", Summarizer: summary.New("synthetic-provider-key", "openai/gpt-4o-mini")})
+		engine := Setup(RouterConfig{DB: f.db, FirstPartyAuthEnabled: true, FirstPartyPasswordAuthEnabled: true, OwnerUserID: owner.user, OwnerKeyID: owner.key, OwnerKeyPrefix: "owner-same", Summarizer: syntheticLegacyModel()})
 		request := httptest.NewRequest("POST", "/api/v1/collections/"+collectionID+"/chat", strings.NewReader(`{"message":"Question","model":"arbitrary/owner-model"}`))
 		request.Header.Set("Content-Type", "application/json")
 		request.Header.Set("Authorization", "Bearer "+pair.AccessToken)
@@ -308,4 +309,10 @@ func TestAuthHTTPBrowserLostRefreshResponseThenReuse(t *testing.T) {
 	if _, _, err := f.db.GetUserByFirstPartyAccessToken(context.Background(), access.Value); !errors.Is(err, database.ErrSessionInvalid) {
 		t.Fatal("latest cookie survived reuse")
 	}
+}
+
+func syntheticLegacyModel() *summary.Service {
+	service := summary.New("synthetic-provider-key", "openai/gpt-4o-mini")
+	service.Policy.Now = func() time.Time { return time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC) }
+	return service
 }

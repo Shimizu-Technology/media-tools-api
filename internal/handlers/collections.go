@@ -266,12 +266,6 @@ func (h *Handler) GetCollectionChat(c *gin.Context) {
 // PostCollectionChat sends a message about all items in a collection.
 // POST /api/v1/collections/:id/chat
 func (h *Handler) PostCollectionChat(c *gin.Context) {
-	if h.Summarizer == nil {
-		c.JSON(http.StatusServiceUnavailable, models.ErrorResponse{
-			Error: "service_unavailable", Message: "AI chat not configured. Set OPENROUTER_API_KEY.", Code: http.StatusServiceUnavailable,
-		})
-		return
-	}
 
 	id := c.Param("id")
 	actor := getActorOwnership(c)
@@ -292,7 +286,7 @@ func (h *Handler) PostCollectionChat(c *gin.Context) {
 		})
 		return
 	}
-	if !h.allowAIModel(c, req.Model) {
+	if !h.allowTextProcessing(c, req.Model, true) {
 		return
 	}
 
@@ -323,6 +317,11 @@ func (h *Handler) PostCollectionChat(c *gin.Context) {
 	contextLabel := fmt.Sprintf("collection '%s' containing %d items", col.Name, len(contents))
 
 	// Chat session
+	dispatchContext, allowed := h.chatDispatch(c)
+	if !allowed {
+		return
+	}
+
 	session, err := h.DB.GetOrCreateChatSession(c.Request.Context(), "collection", id, userID, apiKeyID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
@@ -335,12 +334,6 @@ func (h *Handler) PostCollectionChat(c *gin.Context) {
 
 	// Save user message
 	userMsg := &models.TranscriptChatMessage{SessionID: session.ID, Role: "user", Content: req.Message}
-	if err := h.DB.CreateChatMessage(c.Request.Context(), userMsg); err != nil {
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
-			Error: "database_error", Message: "Failed to save message", Code: http.StatusInternalServerError,
-		})
-		return
-	}
 
 	// Build history for AI
 	chatHistory := make([]summary.ChatMessage, 0, len(history)+1)
@@ -383,15 +376,25 @@ func (h *Handler) PostCollectionChat(c *gin.Context) {
 	}
 
 	answer, err := h.Summarizer.ChatEvidence(
-		c.Request.Context(),
+		dispatchContext,
 		contextLabel,
 		evidenceSegments,
 		chatHistory,
 		req.Model,
 	)
+	if writeModelUnavailable(c, err) || writeAIUsageCap(c, err) {
+		return
+	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
 			Error: "ai_error", Message: summary.PublicChatErrorMessage(err), Code: http.StatusInternalServerError,
+		})
+		return
+	}
+
+	if err := h.DB.CreateChatMessage(c.Request.Context(), userMsg); err != nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
+			Error: "database_error", Message: "Failed to save message", Code: http.StatusInternalServerError,
 		})
 		return
 	}

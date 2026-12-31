@@ -7,6 +7,7 @@ import { useNavigate } from 'react-router-dom';
 import { CitationRow } from './CitationChip';
 import { getChat, getErrorMessage, sendChatMessage, type ChatItemType, type ChatMessage, type Citation } from '../lib/api';
 import { itemDetailPath } from '../lib/library';
+import { useAuthContext } from '../contexts/useAuthContext';
 import { useAIProcessingConsent } from '../contexts/useAIProcessingConsent';
 import { AIContentReportButton } from './AIContentReportButton';
 import { Notice } from './ui/Field';
@@ -16,7 +17,7 @@ import { Notice } from './ui/Field';
  * scrolls inside its own box, and only when a new message arrives: opening an
  * item never moves the page.
  */
-export function ChatPanel({ itemId, itemType, placeholder, onCitationClick, autoFocus = false, fill = false }: {
+export function ChatPanel({ itemId, itemType, placeholder, onCitationClick, autoFocus = false, fill = false, readOnly = false }: {
   itemId: string;
   itemType: ChatItemType;
   placeholder: string;
@@ -24,10 +25,23 @@ export function ChatPanel({ itemId, itemType, placeholder, onCitationClick, auto
   autoFocus?: boolean;
   /** Grow to the container's height (sheet, side panel) instead of a fixed box. */
   fill?: boolean;
+  readOnly?: boolean;
 }) {
   const { requestConsent } = useAIProcessingConsent();
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [input, setInput] = useState('');
+  const { user } = useAuthContext();
+  const draftKey = user?.id ? `media-tools:chat-draft:${user.id}:${itemType}:${itemId}` : '';
+  const [draft, setDraft] = useState(() => ({ key: draftKey, text: readDraft(draftKey) }));
+  const input = draft.key === draftKey ? draft.text : readDraft(draftKey);
+  const setInput = (text: string) => {
+    setDraft({ key: draftKey, text });
+    try {
+      if (draftKey && text) sessionStorage.setItem(draftKey, text);
+      else if (draftKey) sessionStorage.removeItem(draftKey);
+    } catch {
+      // The current form remains usable when browser storage is unavailable.
+    }
+  };
   const [isLoading, setIsLoading] = useState(true);
   const [isSending, setIsSending] = useState(false);
   const [error, setError] = useState('');
@@ -66,17 +80,16 @@ export function ChatPanel({ itemId, itemType, placeholder, onCitationClick, auto
   const send = async (event?: FormEvent) => {
     event?.preventDefault();
     const text = input.trim();
-    if (!text || isSending) return;
+    if (!text || isSending || readOnly) return;
     if (!(await requestConsent())) return;
     setIsSending(true);
     setError('');
-    setInput('');
     try {
       const response = await sendChatMessage(itemType, itemId, text);
+      setInput('');
       setMessages((previous) => [...previous, ...response.messages]);
     } catch (err) {
       setError(getErrorMessage(err));
-      setInput(text);
     } finally {
       setIsSending(false);
     }
@@ -123,14 +136,23 @@ export function ChatPanel({ itemId, itemType, placeholder, onCitationClick, auto
           }}
           placeholder={placeholder}
           rows={1}
+          readOnly={readOnly || isSending}
           autoFocus={autoFocus}
           data-autofocus={autoFocus || undefined}
           className="max-h-40 min-h-[42px] flex-1 resize-none bg-transparent py-2.5 leading-6 text-text outline-none placeholder:text-text-secondary [field-sizing:content]"
         />
-        <button type="submit" aria-label="Send" disabled={isSending || !input.trim()} className="pressable flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-accent-fill text-on-accent disabled:opacity-40">
+        <button type="submit" aria-label="Send" disabled={readOnly || isSending || !input.trim()} className="pressable flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-accent-fill text-on-accent disabled:opacity-40">
           {isSending ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowUp className="h-[18px] w-[18px]" />}
         </button>
       </form>
     </div>
   );
+}
+
+function readDraft(key: string) {
+  try {
+    return key ? sessionStorage.getItem(key) || '' : '';
+  } catch {
+    return '';
+  }
 }

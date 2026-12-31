@@ -120,8 +120,8 @@ export function TranscriptSection({ title, text, originalText, segments, onCitat
       {formatting && mode === 'readable' && (formatting.status === 'pending' || formatting.status === 'processing') && (
         <p className="mt-3 flex items-center gap-2 text-callout text-text-secondary" role="status"><Loader2 className="h-4 w-4 animate-spin" />Tidying paragraphs for easier reading. The words are already here.</p>
       )}
-      {formatting && mode === 'readable' && formatting.status === 'failed' && onFormat && (
-        <p className="mt-3 text-callout text-text-secondary">{formatting.error || 'Readable formatting did not finish, so this is the original transcript.'} <Button variant="plain" className="-my-2 inline-flex" onClick={onFormat} busy={formatBusy}>Try again</Button></p>
+      {formatting && mode === 'readable' && (formatting.status === 'failed' || formatting.error) && (
+        <p className="mt-3 text-callout text-text-secondary">{formatting.error || 'Readable formatting did not finish, so this is the original transcript.'} {onFormat && <Button variant="plain" className="-my-2 inline-flex" onClick={onFormat} busy={formatBusy}>Try again</Button>}</p>
       )}
 
       <div className="mt-3 max-w-[68ch]">

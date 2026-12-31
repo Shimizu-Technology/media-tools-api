@@ -174,9 +174,6 @@ func (db *DB) QueueAudioTranscriptFormatting(ctx context.Context, audioID string
 	result, err := tx.ExecContext(ctx, `
 		UPDATE audio_transcriptions
 		SET formatting_status = 'pending',
-			formatted_transcript_text = '',
-			formatting_model = '',
-			formatting_version = '',
 			formatting_error_message = ''
 		WHERE id = $1
 		  AND status = 'completed'
@@ -252,10 +249,7 @@ func (db *DB) CompleteAudioTranscriptFormatting(ctx context.Context, audioID, te
 func (db *DB) FailAudioTranscriptFormatting(ctx context.Context, audioID, message string) error {
 	result, err := db.ExecContext(ctx, `
 		UPDATE audio_transcriptions
-		SET formatted_transcript_text = '',
-			formatting_status = 'failed',
-			formatting_model = '',
-			formatting_version = '',
+		SET formatting_status = CASE WHEN formatted_transcript_text <> '' THEN 'completed' ELSE 'failed' END,
 			formatting_error_message = $2
 		WHERE id = $1 AND status = 'completed'
 		  AND formatting_status IN ('pending', 'processing')`, audioID, message)
@@ -529,7 +523,7 @@ func failJobResource(ctx context.Context, tx *sqlx.Tx, kind, id, message string)
 	case "audio_summary":
 		query = `UPDATE audio_transcriptions SET summary_status='failed', summary_error_message=$2 WHERE id=$1 AND summary_status IN ('pending','processing')`
 	case "audio_transcript_formatting":
-		query = `UPDATE audio_transcriptions SET formatting_status='failed', formatting_error_message=$2 WHERE id=$1 AND formatting_status IN ('pending','processing')`
+		query = `UPDATE audio_transcriptions SET formatting_status=CASE WHEN formatted_transcript_text <> '' THEN 'completed' ELSE 'failed' END, formatting_error_message=$2 WHERE id=$1 AND formatting_status IN ('pending','processing')`
 	default:
 		return nil
 	}

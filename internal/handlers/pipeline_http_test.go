@@ -83,7 +83,8 @@ func TestPipelineHTTPUploadToTitleAndCitedSummary(t *testing.T) {
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
 	})
 	defer func() { http.DefaultTransport = original }()
-	transcriber := audio.NewTranscriber("fake-key")
+	transcriber := audio.NewTranscriberWithOptions("fake-key", audio.TranscriberOptions{Model: "fixture-speech"})
+	t.Setenv("OPENROUTER_TITLE_MODEL", "fake/title")
 	pool := worker.NewPool(1, 4, db, nil, summary.New("fake-key", "fake/model"))
 	pool.SetAudioTranscriber(transcriber)
 	pool.Start()

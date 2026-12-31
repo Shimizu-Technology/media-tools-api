@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
 	"time"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
@@ -31,6 +33,7 @@ const (
 
 // Service handles AI summary generation.
 type Service struct {
+	Policy              modelpolicy.Policy
 	apiKey              string
 	model               string
 	chatModel           string
@@ -49,6 +52,55 @@ func (s *Service) WithOpenAIFallback(apiKey, model string) *Service {
 	s.openAIAPIKey = strings.TrimSpace(apiKey)
 	s.openAIFallbackModel = strings.TrimSpace(model)
 	return s
+}
+
+// CheckSummary and CheckChat use the same route selection as dispatch.
+func (s *Service) CheckSummary(override string) error {
+	if s == nil {
+		return &modelpolicy.Unavailable{Operation: modelpolicy.Text}
+	}
+	return s.checkModel(s.model, override)
+}
+
+func (s *Service) CheckChat(override string) error {
+	if s == nil {
+		return &modelpolicy.Unavailable{Operation: modelpolicy.Text}
+	}
+	return s.checkModel(s.chatModel, override)
+}
+
+type selectedModelKey struct{}
+
+func withSelectedModel(ctx context.Context, model string) context.Context {
+	if model = strings.TrimSpace(model); model != "" {
+		return context.WithValue(ctx, selectedModelKey{}, model)
+	}
+	return ctx
+}
+
+func (s *Service) checkModel(defaultModel, override string) error {
+	model := strings.TrimSpace(override)
+	if model != "" {
+		if err := s.Policy.Check(modelpolicy.Text, model); err != nil {
+			return &modelpolicy.Unavailable{Operation: modelpolicy.Text, Selection: true}
+		}
+	} else {
+		model = defaultModel
+	}
+	if !s.hasCompletionProvider() {
+		return &modelpolicy.Unavailable{Operation: modelpolicy.Text}
+	}
+	if s.useDirectRoute() {
+		model = s.openAIFallbackModel
+	}
+	if model == "" {
+		return &modelpolicy.Unavailable{Operation: modelpolicy.Text}
+	}
+	return s.Policy.Check(modelpolicy.Text, model)
+}
+
+func (s *Service) useDirectRoute() bool {
+	return strings.TrimSpace(s.apiKey) == "" || s.shouldBypassOpenRouter()
 }
 
 func (s *Service) hasCompletionProvider() bool {
@@ -257,6 +309,10 @@ func (e *ProviderError) Error() string {
 // safe to persist and display. The original error remains available to server
 // logs, while provider payloads, account links, and identifiers stay private.
 func PublicErrorMessage(err error) string {
+	var unavailable *modelpolicy.Unavailable
+	if errors.As(err, &unavailable) {
+		return unavailable.Error()
+	}
 	if err == nil {
 		return ""
 	}
@@ -297,6 +353,10 @@ func PublicErrorMessage(err error) string {
 // boundary. Chat endpoints are synchronous, so their handler responses must be
 // safe even when a caller accidentally renders the returned message verbatim.
 func PublicChatErrorMessage(err error) string {
+	var unavailable *modelpolicy.Unavailable
+	if errors.As(err, &unavailable) {
+		return unavailable.Error()
+	}
 	if err == nil {
 		return ""
 	}
@@ -381,9 +441,10 @@ type ChatMessage struct {
 
 // Summarize generates an AI summary of the given transcript text.
 func (s *Service) Summarize(ctx context.Context, transcriptText string, opts Options) (*Result, error) {
-	if !s.hasCompletionProvider() {
-		return nil, fmt.Errorf("AI provider key not configured; set OPENROUTER_API_KEY or OPENAI_API_KEY")
+	if err := s.CheckSummary(opts.Model); err != nil {
+		return nil, err
 	}
+	ctx = withSelectedModel(ctx, opts.Model)
 
 	// Use provided model or fall back to default
 	model := s.model
@@ -437,9 +498,10 @@ func (s *Service) Summarize(ctx context.Context, transcriptText string, opts Opt
 
 // ChatTranscript answers a user question using transcript context.
 func (s *Service) ChatTranscript(ctx context.Context, contextLabel, transcriptText string, messages []ChatMessage, modelOverride string) (string, string, error) {
-	if !s.hasCompletionProvider() {
-		return "", "", fmt.Errorf("AI provider key not configured; set OPENROUTER_API_KEY or OPENAI_API_KEY")
+	if err := s.CheckChat(modelOverride); err != nil {
+		return "", "", err
 	}
+	ctx = withSelectedModel(ctx, modelOverride)
 
 	model := s.chatModel
 	if modelOverride != "" {
@@ -482,9 +544,10 @@ func (s *Service) ChatTranscript(ctx context.Context, contextLabel, transcriptTe
 // SummarizeAudio generates a structured summary of audio transcription text (MTA-22).
 // Returns structured output with summary, key points, action items, and decisions.
 func (s *Service) SummarizeAudio(ctx context.Context, transcriptText string, opts Options) (*AudioResult, error) {
-	if !s.hasCompletionProvider() {
-		return nil, fmt.Errorf("AI provider key not configured; set OPENROUTER_API_KEY or OPENAI_API_KEY")
+	if err := s.CheckSummary(opts.Model); err != nil {
+		return nil, err
 	}
+	ctx = withSelectedModel(ctx, opts.Model)
 
 	model := s.model
 	if opts.Model != "" {

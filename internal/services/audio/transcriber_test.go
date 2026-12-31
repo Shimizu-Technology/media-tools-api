@@ -2,9 +2,13 @@ package audio
 
 import (
 	"bytes"
+	"context"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
 	"mime/multipart"
+	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestWhisperContentType(t *testing.T) {
@@ -72,5 +76,36 @@ func TestWriteTranscriptionMultipartStreamsAudioAndVerboseTimingFields(t *testin
 		fields["prompt"] != "Product names" ||
 		fields["response_format"] != "verbose_json" {
 		t.Fatalf("multipart fields = %#v, want model, language, prompt, and verbose timing", fields)
+	}
+}
+
+type fakeTranscriptionTransport func(*http.Request) (*http.Response, error)
+
+func (f fakeTranscriptionTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestModelRetirementRechecksSpeechAfterEarlierAdmission(t *testing.T) {
+	cutoff := time.Date(2027, 2, 25, 0, 0, 0, 0, time.UTC)
+	now := cutoff.Add(-time.Second)
+	transcriber := NewTranscriber("synthetic-key")
+	transcriber.Policy.Now = func() time.Time { return now }
+	transcriber.httpClient = &http.Client{Transport: fakeTranscriptionTransport(func(*http.Request) (*http.Response, error) {
+		t.Fatal("retired speech provider called")
+		return nil, nil
+	})}
+	if err := transcriber.CheckAvailability(); err != nil {
+		t.Fatal(err)
+	}
+	now = cutoff
+	ctx := modelpolicy.WithReservation(context.Background(), func() error {
+		t.Fatal("retired speech charged")
+		return nil
+	})
+	if _, err := transcriber.Transcribe(ctx, strings.NewReader("synthetic audio"), "fixture.wav"); !modelpolicy.Refused(err) {
+		t.Fatalf("refused speech error = %v", err)
+	}
+	if _, err := NewWhisperAdapter(transcriber).TranscribeForYouTube(ctx, strings.NewReader("synthetic audio"), "fixture.mp3"); !modelpolicy.Refused(err) {
+		t.Fatalf("refused video speech error = %v", err)
 	}
 }

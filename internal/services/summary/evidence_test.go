@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
 	"io"
 	"net/http"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -129,6 +131,7 @@ func TestCompleteJSONMessagesFallsBackToOpenAIAndBypassesKnownPaymentFailure(t *
 	openAICalls := 0
 	service := NewWithModels("openrouter-key", "test/model", "test/model", "throughput").
 		WithOpenAIFallback("openai-key", "gpt-4.1-mini")
+	service.Policy.Now = func() time.Time { return time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC) }
 	service.httpClient = &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
 		body, err := io.ReadAll(request.Body)
 		if err != nil {
@@ -192,6 +195,7 @@ func TestCompleteJSONMessagesFallsBackToOpenAIAfterTransportFailure(t *testing.T
 	openAICalls := 0
 	service := NewWithModels("openrouter-key", "test/model", "test/model", "").
 		WithOpenAIFallback("openai-key", "gpt-4.1-mini")
+	service.Policy.Now = func() time.Time { return time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC) }
 	service.httpClient = &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
 		if request.URL.Host == "openrouter.ai" {
 			return nil, errors.New("private connection detail")
@@ -469,7 +473,7 @@ func validCitedSummaryJSON() string {
 }
 
 func TestProviderCallTrackerSurvivesMalformedOutput(t *testing.T) {
-	service := New("synthetic-provider-key", "openai/gpt-4o-mini")
+	service := New("synthetic-provider-key", "fixture/model")
 	service.httpClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":"not JSON"}}]}`))}, nil
 	})}
@@ -483,4 +487,75 @@ func TestProviderCallTrackerSurvivesMalformedOutput(t *testing.T) {
 	if err == nil || called.Load() {
 		t.Fatal("pre-provider rejection marked a paid call")
 	}
+}
+
+func TestModelRetirementRechecksEveryTextRoute(t *testing.T) {
+	cutoff := time.Date(2027, 1, 13, 0, 0, 0, 0, time.UTC)
+
+	t.Run("queued explicit choice refused even with usable direct default", func(t *testing.T) {
+		service := New("", "fixture/summary").WithOpenAIFallback("fixture-key", "fixture-summary")
+		service.Policy.Now = func() time.Time { return cutoff }
+		err := service.CheckSummary("openai/gpt-4.1-mini")
+		var unavailable *modelpolicy.Unavailable
+		if !errors.As(err, &unavailable) || !unavailable.Selection {
+			t.Fatalf("forced model error = %v", err)
+		}
+		if err := service.CheckSummary(""); err != nil {
+			t.Fatalf("default route refused after recovery: %v", err)
+		}
+	})
+
+	t.Run("direct route cannot hide a retired actual model", func(t *testing.T) {
+		service := New("", "fixture/summary").WithOpenAIFallback("fixture-key", "gpt-4.1")
+		service.Policy.Now = func() time.Time { return cutoff }
+		service.httpClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			t.Fatal("retired direct model dispatched")
+			return nil, nil
+		})}
+		ctx := modelpolicy.WithReservation(context.Background(), func() error {
+			t.Fatal("retired direct model charged")
+			return nil
+		})
+		if _, _, err := service.ChatTranscript(ctx, "recording", "Synthetic evidence.", nil, ""); !modelpolicy.Refused(err) {
+			t.Fatalf("chat error = %v", err)
+		}
+	})
+
+	t.Run("cutoff between primary and direct fallback", func(t *testing.T) {
+		now := cutoff.Add(-time.Second)
+		service := New("fixture-key", "fixture/summary").WithOpenAIFallback("fixture-key", "gpt-4.1-mini")
+		service.Policy.Now = func() time.Time { return now }
+		calls, charges := 0, 0
+		service.httpClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			calls++
+			if req.URL.Host != "openrouter.ai" {
+				t.Fatal("retired fallback dispatched")
+			}
+			now = cutoff
+			return &http.Response{StatusCode: 503, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+		})}
+		ctx := modelpolicy.WithReservation(context.Background(), func() error { charges++; return nil })
+		if _, _, err := service.ChatTranscript(ctx, "recording", "Synthetic evidence.", nil, ""); !modelpolicy.Refused(err) {
+			t.Fatalf("fallback error = %v", err)
+		}
+		if calls != 1 || charges != 1 {
+			t.Fatalf("got %d calls and %d charges, want one for the pre-cutoff attempt", calls, charges)
+		}
+	})
+
+	t.Run("cutoff during JSON retry", func(t *testing.T) {
+		now := cutoff.Add(-time.Second)
+		service := New("fixture-key", "openai/gpt-4o-mini")
+		service.Policy.Now = func() time.Time { return now }
+		calls := 0
+		service.httpClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			calls++
+			now = cutoff
+			return &http.Response{StatusCode: 400, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"message":"unsupported response_format"}}`))}, nil
+		})}
+		_, err := service.completeJSON(context.Background(), "openai/gpt-4o-mini", "Synthetic system", "Synthetic input", 100)
+		if !modelpolicy.Refused(err) || calls != 1 {
+			t.Fatalf("JSON retry error = %v, outbound calls = %d", err, calls)
+		}
+	})
 }

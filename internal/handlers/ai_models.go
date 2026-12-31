@@ -1,10 +1,13 @@
 package handlers
 
 import (
+	"errors"
 	"log"
+	"net/http"
 	"strings"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/middleware"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
 	"github.com/gin-gonic/gin"
 )
 
@@ -46,4 +49,31 @@ func (h *Handler) allowAIModel(c *gin.Context, model string) bool {
 	}
 	authError(c, 400, "invalid_model", "Choose an allowed AI model or omit model to use the default")
 	return false
+}
+
+func writeModelUnavailable(c *gin.Context, err error) bool {
+	var unavailable *modelpolicy.Unavailable
+	if !errors.As(err, &unavailable) {
+		return false
+	}
+	if unavailable.Selection {
+		authError(c, http.StatusBadRequest, "model_unavailable", unavailable.Error())
+	} else {
+		// Existing upload clients automatically retry 5xx responses. This
+		// result requires a later explicit retry after route recovery.
+		authError(c, http.StatusUnprocessableEntity, "model_unavailable", unavailable.Error())
+	}
+	return true
+}
+
+func (h *Handler) allowTextProcessing(c *gin.Context, model string, chat bool) bool {
+	if h.Summarizer == nil {
+		writeModelUnavailable(c, &modelpolicy.Unavailable{Operation: modelpolicy.Text})
+		return false
+	}
+	check := h.Summarizer.CheckSummary
+	if chat {
+		check = h.Summarizer.CheckChat
+	}
+	return !writeModelUnavailable(c, check(model)) && h.allowAIModel(c, model)
 }

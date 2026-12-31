@@ -163,8 +163,7 @@ export function DocsPage() {
             requestExample={`{
   "transcript_id": "uuid",
   "length": "medium",
-  "style": "bullet",
-  "model": "openai/gpt-4o"
+  "style": "bullet"
 }`}
             responseExample={`{
   "message": "Summary generation started",

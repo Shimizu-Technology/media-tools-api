@@ -118,9 +118,14 @@ func TestAutomaticEnrichmentChecksCapBeforeProvider(t *testing.T) {
 	if err = db.QueryRow(`INSERT INTO audio_transcriptions(filename,original_name,status,transcript_text,summary_status,user_id) VALUES('quota.m4a','New Recording','completed','Synthetic quota fixture.','pending',$1) RETURNING id`, userID).Scan(&audioID); err != nil {
 		t.Fatal(err)
 	}
-	// A nonnil but unconfigured service would reject a provider call. Receiving
-	// the cap error instead proves both automatic paths stop at the quota gate.
-	pool := NewPool(1, 10, db, nil, &summary.Service{})
+	// A configured synthetic route must stop at the usage gate.
+	original := http.DefaultTransport
+	http.DefaultTransport = emailTestTransport(func(*http.Request) (*http.Response, error) {
+		t.Fatal("quota-refused work reached HTTP transport")
+		return nil, nil
+	})
+	t.Cleanup(func() { http.DefaultTransport = original })
+	pool := NewPool(1, 10, db, nil, summary.New("synthetic-key", "fixture/model"))
 	defer pool.cancel()
 	for _, source := range []string{"New Recording", ""} {
 		payload, _ := json.Marshal(AudioSummaryPayload{AudioID: audioID, Automatic: true, TitleSource: source})
@@ -168,7 +173,9 @@ func TestFormattingJobsChargeCapAndCannotRequeueWhenCapped(t *testing.T) {
 	t.Cleanup(func() { http.DefaultTransport = original })
 	pool := NewPool(1, 10, db, nil, nil)
 	defer pool.cancel()
-	pool.SetTranscriptFormatter(transcriptformat.New("synthetic-test-key", ""))
+	formatter := transcriptformat.New("synthetic-test-key", "")
+	formatter.Policy.Now = func() time.Time { return time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC) }
+	pool.SetTranscriptFormatter(formatter)
 	var ids []string
 	for i := 0; i < 2; i++ {
 		var audioID string

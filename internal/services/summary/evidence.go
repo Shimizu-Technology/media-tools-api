@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
+
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
 )
 
@@ -115,6 +117,10 @@ func (s *Service) SummarizeAudioEvidence(ctx context.Context, segments []Evidenc
 }
 
 func (s *Service) summarizeEvidence(ctx context.Context, segments []EvidenceSegment, opts Options, audio bool) (*citedPartial, error) {
+	if err := s.CheckSummary(opts.Model); err != nil {
+		return nil, err
+	}
+	ctx = withSelectedModel(ctx, opts.Model)
 	segments = usableEvidence(segments)
 	if len(segments) == 0 {
 		return nil, fmt.Errorf("no source evidence is available")
@@ -260,9 +266,10 @@ func (s *Service) ChatEvidence(
 	messages []ChatMessage,
 	modelOverride string,
 ) (*CitedChatResult, error) {
-	if !s.hasCompletionProvider() {
-		return nil, fmt.Errorf("AI provider key not configured; set OPENROUTER_API_KEY or OPENAI_API_KEY")
+	if err := s.CheckChat(modelOverride); err != nil {
+		return nil, err
 	}
+	ctx = withSelectedModel(ctx, modelOverride)
 	segments = usableEvidence(segments)
 	if len(segments) == 0 {
 		return nil, fmt.Errorf("no source evidence is available")
@@ -376,7 +383,7 @@ func (s *Service) sendJSONCompletion(
 	ctx context.Context,
 	reqBody chatRequest,
 ) (completion completionResult, status int, responseBody []byte, err error) {
-	if strings.TrimSpace(s.apiKey) == "" || s.shouldBypassOpenRouter() {
+	if s.useDirectRoute() {
 		return s.sendOpenAICompletion(ctx, reqBody)
 	}
 
@@ -392,6 +399,9 @@ func (s *Service) sendJSONCompletion(
 		return completion, status, responseBody, err
 	}
 
+	if policyErr := s.Policy.Check(modelpolicy.Text, s.openAIFallbackModel); policyErr != nil {
+		return completionResult{}, 0, nil, policyErr
+	}
 	fallbackStatus := status
 	var providerErr *ProviderError
 	if errors.As(err, &providerErr) {
@@ -409,7 +419,7 @@ func (s *Service) sendOpenAICompletion(
 	reqBody chatRequest,
 ) (completion completionResult, status int, responseBody []byte, err error) {
 	if strings.TrimSpace(s.openAIAPIKey) == "" || strings.TrimSpace(s.openAIFallbackModel) == "" {
-		return completionResult{}, 0, nil, fmt.Errorf("OpenAI summary fallback not configured")
+		return completionResult{}, 0, nil, &modelpolicy.Unavailable{Operation: modelpolicy.Text}
 	}
 	reqBody.Model = s.openAIFallbackModel
 	reqBody.Provider = nil
@@ -445,6 +455,17 @@ func (s *Service) sendProviderCompletion(
 		req.Header.Set("X-Title", "Media Tools API")
 	}
 
+	if selected, _ := ctx.Value(selectedModelKey{}).(string); selected != "" {
+		if err := s.Policy.Check(modelpolicy.Text, selected); err != nil {
+			return completionResult{}, 0, nil, &modelpolicy.Unavailable{Operation: modelpolicy.Text, Selection: true}
+		}
+	}
+	if err := s.Policy.Check(modelpolicy.Text, reqBody.Model); err != nil {
+		return completionResult{}, 0, nil, err
+	}
+	if err := modelpolicy.ReserveForDispatch(ctx); err != nil {
+		return completionResult{}, 0, nil, err
+	}
 	markProviderCall(ctx)
 	resp, err := s.httpClient.Do(req)
 	if err != nil {

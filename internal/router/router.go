@@ -18,6 +18,7 @@ import (
 	emailservice "github.com/Shimizu-Technology/media-tools-api/internal/services/email"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/storage"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/summary"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/transcriptformat"
 	webhookservice "github.com/Shimizu-Technology/media-tools-api/internal/services/webhook"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/worker"
 )
@@ -41,6 +42,7 @@ type RouterConfig struct {
 	AudioTranscriber              *audio.Transcriber
 	AudioStorage                  *storage.S3
 	Webhooks                      *webhookservice.Service
+	TranscriptFormatter           *transcriptformat.Formatter
 	Summarizer                    *summary.Service
 	JWTSecret                     string
 	FirstPartyAuthEnabled         bool
@@ -78,6 +80,7 @@ func Setup(cfg RouterConfig) *gin.Engine {
 
 	h := handlers.NewHandler(cfg.DB, cfg.WorkerPool, cfg.AudioTranscriber, cfg.AudioStorage, cfg.Webhooks, cfg.Summarizer, cfg.JWTSecret, cfg.AdminAPIKey, cfg.OwnerKeyID, cfg.OwnerKeyPrefix, cfg.YtDlpCookiesConfigured)
 	h.Version = cfg.Version
+	h.TranscriptFormatter = cfg.TranscriptFormatter
 	h.MonthlyMinutes = cfg.DefaultMonthlyTranscriptionMinutes
 	h.MonthlyAIRequests = cfg.DefaultMonthlyAIRequests
 	h.OwnerUserID = cfg.OwnerUserID
