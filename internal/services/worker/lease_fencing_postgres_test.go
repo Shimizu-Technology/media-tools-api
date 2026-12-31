@@ -6,11 +6,9 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -49,6 +47,45 @@ func writeSyntheticWAV(t *testing.T, path string) {
 	}
 }
 
+// Each queued notification gets one delivery record, even when transport
+// retries or shuts down. Use a deliberately non-deliverable URL so the test
+// observes the real queue without making external requests.
+func registerLeaseTestWebhook(t *testing.T, db *database.DB, userID string) *models.Webhook {
+	t.Helper()
+	wh := &models.Webhook{
+		UserID: &userID,
+		URL:    "http://localhost/lease-test",
+		Events: []string{"audio.completed", "audio.failed"},
+		Secret: "synthetic-test-secret",
+		Active: true,
+	}
+	if err := db.CreateWebhook(context.Background(), wh); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := db.ExecContext(context.Background(), "DELETE FROM webhooks WHERE id = $1", wh.ID); err != nil {
+			t.Errorf("remove test webhook: %v", err)
+		}
+	})
+	return wh
+}
+
+// Both simulated workers have returned, so there are no more producers.
+// Let dispatch finish before Stop cancels workers, then drain the service.
+func leaseTestEvents(t *testing.T, db *database.DB, wh *models.Webhook, svc *webhook.Service, pools ...*Pool) []string {
+	t.Helper()
+	for _, pool := range pools {
+		pool.webhookWG.Wait()
+		pool.Stop()
+	}
+	svc.Shutdown()
+	var events []string
+	if err := db.SelectContext(context.Background(), &events, "SELECT event FROM webhook_deliveries WHERE webhook_id = $1", wh.ID); err != nil {
+		t.Fatal(err)
+	}
+	return events
+}
+
 func TestWorkerExpiryReclaimSinglePublicationAndSingleWebhook(t *testing.T) {
 	db := backfillDB(t)
 	ctx := context.Background()
@@ -62,32 +99,7 @@ func TestWorkerExpiryReclaimSinglePublicationAndSingleWebhook(t *testing.T) {
 	}
 	defer db.ExecContext(ctx, `DELETE FROM users WHERE id = $1`, userID)
 
-	// Record every webhook delivery to verify exactly one completion and zero duplicates.
-	var mu sync.Mutex
-	var events []string
-	webhookServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			Event string `json:"event"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		mu.Lock()
-		events = append(events, body.Event)
-		mu.Unlock()
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer webhookServer.Close()
-
-	wh := &models.Webhook{
-		UserID: &userID,
-		URL:    webhookServer.URL,
-		Events: []string{"audio.completed", "audio.failed"},
-		Secret: "synthetic-test-secret",
-		Active: true,
-	}
-	if err := db.CreateWebhook(ctx, wh); err != nil {
-		t.Fatal(err)
-	}
-	defer db.ExecContext(ctx, `DELETE FROM webhooks WHERE id = $1`, wh.ID)
+	wh := registerLeaseTestWebhook(t, db, userID)
 
 	audioPathA := filepath.Join(t.TempDir(), "synthetic-race-a.wav")
 	audioPathB := filepath.Join(t.TempDir(), "synthetic-race-b.wav")
@@ -116,9 +128,6 @@ func TestWorkerExpiryReclaimSinglePublicationAndSingleWebhook(t *testing.T) {
 	var callNum atomic.Int32
 	originalTransport := http.DefaultTransport
 	http.DefaultTransport = checkpointTransport(func(r *http.Request) (*http.Response, error) {
-		if strings.HasPrefix(r.URL.String(), webhookServer.URL) {
-			return originalTransport.RoundTrip(r)
-		}
 		_, _ = io.Copy(io.Discard, r.Body)
 		n := callNum.Add(1)
 		if n == 1 {
@@ -202,10 +211,7 @@ func TestWorkerExpiryReclaimSinglePublicationAndSingleWebhook(t *testing.T) {
 	close(releaseWorkerA)
 	<-workerADone
 
-	// Flush async webhooks cleanly before asserting delivery count.
-	poolA.Stop()
-	poolB.Stop()
-	whSvc.Shutdown()
+	events := leaseTestEvents(t, db, wh, whSvc, poolA, poolB)
 
 	got, err := db.GetAudioTranscription(ctx, audioID)
 	if err != nil {
@@ -228,8 +234,6 @@ func TestWorkerExpiryReclaimSinglePublicationAndSingleWebhook(t *testing.T) {
 		t.Fatalf("expected poolB timing to record succeeded, got ok=%t trace=%+v", ok, trB)
 	}
 
-	mu.Lock()
-	defer mu.Unlock()
 	if len(events) != 1 || events[0] != "audio.completed" {
 		t.Fatalf("webhook events = %v, want exactly [audio.completed]", events)
 	}
@@ -248,31 +252,7 @@ func TestWorkerLateFailureAfterReplacementDoesNotOverwriteOrNotify(t *testing.T)
 	}
 	defer db.ExecContext(ctx, `DELETE FROM users WHERE id = $1`, userID)
 
-	var mu sync.Mutex
-	var events []string
-	webhookServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			Event string `json:"event"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		mu.Lock()
-		events = append(events, body.Event)
-		mu.Unlock()
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer webhookServer.Close()
-
-	wh := &models.Webhook{
-		UserID: &userID,
-		URL:    webhookServer.URL,
-		Events: []string{"audio.completed", "audio.failed"},
-		Secret: "synthetic-test-secret",
-		Active: true,
-	}
-	if err := db.CreateWebhook(ctx, wh); err != nil {
-		t.Fatal(err)
-	}
-	defer db.ExecContext(ctx, `DELETE FROM webhooks WHERE id = $1`, wh.ID)
+	wh := registerLeaseTestWebhook(t, db, userID)
 
 	audioPathA := filepath.Join(t.TempDir(), "synthetic-fail-a.wav")
 	writeSyntheticWAV(t, audioPathA)
@@ -296,9 +276,6 @@ func TestWorkerLateFailureAfterReplacementDoesNotOverwriteOrNotify(t *testing.T)
 	releaseWorkerA := make(chan struct{})
 	originalTransport := http.DefaultTransport
 	http.DefaultTransport = checkpointTransport(func(r *http.Request) (*http.Response, error) {
-		if strings.HasPrefix(r.URL.String(), webhookServer.URL) {
-			return originalTransport.RoundTrip(r)
-		}
 		_, _ = io.Copy(io.Discard, r.Body)
 		close(workerAInProvider)
 		<-releaseWorkerA
@@ -362,8 +339,7 @@ func TestWorkerLateFailureAfterReplacementDoesNotOverwriteOrNotify(t *testing.T)
 	close(releaseWorkerA)
 	<-done
 
-	pool.Stop()
-	whSvc.Shutdown()
+	events := leaseTestEvents(t, db, wh, whSvc, pool)
 
 	// Replacement job and audio status must remain active and untouched.
 	var jobStatus, lockedBy string
@@ -381,8 +357,6 @@ func TestWorkerLateFailureAfterReplacementDoesNotOverwriteOrNotify(t *testing.T)
 		t.Fatalf("late failure corrupted audio status = %q, want processing", got.Status)
 	}
 
-	mu.Lock()
-	defer mu.Unlock()
 	if len(events) != 0 {
 		t.Fatalf("late failure emitted unexpected webhook events: %v", events)
 	}
