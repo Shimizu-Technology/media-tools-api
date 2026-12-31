@@ -104,6 +104,12 @@ function useBackoffRefresh(active: boolean, refresh: () => Promise<void>) {
 
 export function ItemDetailPage() {
   const { itemType, itemId } = useParams();
+  // Keep all item-specific work, including in-flight URL refreshes and
+  // edits, on its own React instance. Changing only ?t= keeps the player.
+  return <ItemDetail key={`${itemType}:${itemId}`} itemType={itemType} itemId={itemId} />;
+}
+
+function ItemDetail({ itemType, itemId }: { itemType?: string; itemId?: string }) {
   const type = itemType as ItemDetailType;
   const validType = type === 'transcript' || type === 'audio' || type === 'pdf';
   const navigate = useNavigate();
@@ -111,16 +117,7 @@ export function ItemDetailPage() {
   const backLabel = (location.state as { from?: string } | null)?.from ?? 'Library';
   const [searchParams, setSearchParams] = useSearchParams();
   const { requestConsent } = useAIProcessingConsent();
-  const routeKey = itemId && validType ? `${type}:${itemId}` : '';
-  const [itemState, setItemState] = useState<{ key: string; item: DetailItem } | null>(null);
-  const item = itemState && itemState.key === routeKey ? itemState.item : null;
-  const setItem = useCallback((next: DetailItem | null) => {
-    if (!next || !routeKey) {
-      setItemState(null);
-      return;
-    }
-    setItemState({ key: routeKey, item: next });
-  }, [routeKey]);
+  const [item, setItem] = useState<DetailItem | null>(null);
   const [loadError, setLoadError] = useState('');
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
@@ -132,8 +129,8 @@ export function ItemDetailPage() {
   const [videoSummaries, setVideoSummaries] = useState<Summary[] | undefined>(undefined);
   const videoSummary = videoSummaries?.[0];
   const savedVideoSummary = videoSummaries?.find((summary) => summary.status === 'completed');
-  const [audioSource, setAudioSource] = useState<{ id: string; url: string } | null>(null);
-  const [audioPlaybackFailed, setAudioPlaybackFailed] = useState<{ id: string; failed: boolean } | null>(null);
+  const [audioSource, setAudioSource] = useState<string | null>(null);
+  const [playbackFailed, setPlaybackFailed] = useState(false);
   const [automaticSummaries, setAutomaticSummaries] = useState<boolean | undefined>(undefined);
   const [showVideo, setShowVideo] = useState(false);
   const [videoStart, setVideoStart] = useState(0);
@@ -144,61 +141,38 @@ export function ItemDetailPage() {
   const videoRef = useRef<HTMLIFrameElement | null>(null);
   const consumedLink = useRef('');
   const landingRef = useRef<Citation | null>(null);
-  const activeRouteKeyRef = useRef(routeKey);
-  const loadSeqRef = useRef(0);
-  const audioRequestSeqRef = useRef(0);
   const setActiveDialog = useCallback((next: 'collection' | 'rename' | 'tags' | 'summarize' | 'ask' | 'export' | null) => {
     setError('');
     setDialog(next);
   }, []);
 
-  useEffect(() => {
-    activeRouteKeyRef.current = routeKey;
-    loadSeqRef.current += 1;
-    audioRequestSeqRef.current += 1;
-    landingRef.current = null;
-    return () => {
-      loadSeqRef.current += 1;
-      audioRequestSeqRef.current += 1;
-    };
-  }, [routeKey]);
-
   const load = useCallback(async () => {
-    if (!itemId || !validType || !routeKey) return;
-    const requestKey = routeKey;
-    const seq = ++loadSeqRef.current;
+    if (!itemId || !validType) return;
     try {
       const next = type === 'transcript' ? await getTranscript(itemId) : type === 'audio' ? await getAudioTranscription(itemId) : await getPDFExtraction(itemId);
-      if (activeRouteKeyRef.current !== requestKey || loadSeqRef.current !== seq) return;
-      setItemState({ key: requestKey, item: next });
+      setItem(next);
       setLoadError('');
     } catch (err) {
-      if (activeRouteKeyRef.current !== requestKey || loadSeqRef.current !== seq) return;
       setLoadError(getErrorMessage(err));
     }
-  }, [itemId, routeKey, type, validType]);
+  }, [itemId, type, validType]);
 
   const loadVideoSummary = useCallback(async () => {
-    if (type !== 'transcript' || !itemId || !routeKey) return;
-    const requestKey = routeKey;
+    if (type !== 'transcript' || !itemId) return;
     try {
       const summaries = await getSummaries(itemId);
-      if (activeRouteKeyRef.current !== requestKey) return;
       setVideoSummaries(summaries);
     } catch {
-      if (activeRouteKeyRef.current !== requestKey) return;
       setVideoSummaries((current) => current ?? []);
     }
-  }, [itemId, routeKey, type]);
+  }, [itemId, type]);
 
   useEffect(() => {
-    queueMicrotask(() => { setLoadError(''); setError(''); setMessage(''); setVideoSummaries(undefined); setShowVideo(false); setTab('summary'); setPlayback({ segment: null, playing: false }); });
     void load();
-    if (!itemId || !validType || !routeKey) return;
-    const requestKey = routeKey;
-    getLibraryPreferences(type, itemId).then((value) => { if (activeRouteKeyRef.current === requestKey) setPreferences(value); }).catch(() => undefined);
+    if (!itemId || !validType) return;
+    getLibraryPreferences(type, itemId).then(setPreferences).catch(() => undefined);
     getProcessingPreferences().then((value) => setAutomaticSummaries(value.automatic_summaries)).catch(() => undefined);
-  }, [itemId, load, routeKey, type, validType]);
+  }, [itemId, load, type, validType]);
 
   const status = item?.status ?? '';
   const audio = type === 'audio' ? (item as AudioTranscription | null) : null;
@@ -233,39 +207,25 @@ export function ItemDetailPage() {
   // the item, so background polling never resets the player.
   const playable = type === 'audio' && canFetchAudioPlaybackUrl(audio);
   const fetchAudioURL = useCallback(async (): Promise<AudioExpiredResult> => {
-    if (!itemId || type !== 'audio' || !routeKey) return { status: 'aborted' };
-    const targetId = itemId;
-    const targetRouteKey = routeKey;
-    const seq = ++audioRequestSeqRef.current;
+    if (!itemId) return { status: 'failed' };
     try {
-      const result = await getAudioPlaybackUrl(targetId);
-      if (activeRouteKeyRef.current !== targetRouteKey || audioRequestSeqRef.current !== seq) {
-        return { status: 'aborted' };
+      const { url } = await getAudioPlaybackUrl(itemId);
+      if (url) {
+        setPlaybackFailed(false);
+        setAudioSource(url);
+        return { status: 'refreshed', url };
       }
-      if (!result.url) {
-        setAudioSource({ id: targetId, url: '' });
-        setAudioPlaybackFailed({ id: targetId, failed: true });
-        return { status: 'failed' };
-      }
-      setAudioPlaybackFailed((current) => (current?.id === targetId ? null : current));
-      setAudioSource({ id: targetId, url: result.url });
-      return { status: 'refreshed', url: result.url };
     } catch {
-      if (activeRouteKeyRef.current !== targetRouteKey || audioRequestSeqRef.current !== seq) {
-        return { status: 'aborted' };
-      }
-      setAudioSource({ id: targetId, url: '' });
-      setAudioPlaybackFailed({ id: targetId, failed: true });
-      return { status: 'failed' };
+      // A failed refresh leaves the current player mounted to show its error.
     }
-  }, [itemId, routeKey, type]);
-  const currentAudio = audioSource && audioSource.id === itemId ? audioSource : null;
-  const audioURL = currentAudio?.url ?? '';
-  const playbackFailed = Boolean(audioPlaybackFailed && audioPlaybackFailed.id === itemId && audioPlaybackFailed.failed);
-  const audioPlaybackState = useMemo(
-    () => resolveAudioPlaybackState({ audio, currentAudioLoaded: currentAudio !== null, currentAudioUrl: audioURL, playbackFailed }),
-    [audio, audioURL, currentAudio, playbackFailed],
-  );
+    setAudioSource((previous) => previous ?? '');
+    setPlaybackFailed(true);
+    return { status: 'failed' };
+  }, [itemId]);
+  const audioURL = playable ? audioSource ?? '' : '';
+  const audioPlaybackState = resolveAudioPlaybackState({
+    audio, currentAudioLoaded: audioSource !== null, currentAudioUrl: audioURL, playbackFailed,
+  });
   const audioUnavailable = audioPlaybackState === 'unavailable';
   useEffect(() => { if (playable) void fetchAudioURL(); }, [fetchAudioURL, playable]);
 
@@ -512,18 +472,13 @@ export function ItemDetailPage() {
         {type === 'audio' && audioURL && (
           <div id="player">
             <AudioPlayer
-              key={itemId}
               src={audioURL}
               fallbackDuration={audio?.duration}
               waveform={audio?.waveform}
               handleRef={playerRef}
               onExpired={fetchAudioURL}
               onTime={onPlaybackTime}
-              onPlaybackError={() => {
-                if (itemId && activeRouteKeyRef.current === routeKey) {
-                  setAudioPlaybackFailed({ id: itemId, failed: true });
-                }
-              }}
+              onPlaybackError={() => setPlaybackFailed(true)}
             />
           </div>
         )}

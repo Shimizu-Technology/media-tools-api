@@ -1,8 +1,9 @@
+// @vitest-environment jsdom
 import { act, createElement, useEffect } from 'react';
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AudioTranscription } from '../lib/api';
-import { createTestDom, FakeEvent, flushPromises, type TestDomHandle } from '../lib/testDom';
+import { createTestDom, type TestDomHandle } from '../lib/testDom';
 
 const apiMocks = vi.hoisted(() => ({
   getAudioTranscription: vi.fn(),
@@ -120,7 +121,6 @@ describe('ItemDetailPage audio playback route-switch and recovery regressions', 
     await dom.render(
       createElement(MemoryRouter, { initialEntries: ['/app/items/audio/audio-a'] }, createElement(Harness)),
     );
-    await flushPromises();
 
     expect(dom.container.textContent).toContain('Recording A');
     expect(apiMocks.getAudioPlaybackUrl).toHaveBeenCalledTimes(1);
@@ -130,7 +130,6 @@ describe('ItemDetailPage audio playback route-switch and recovery regressions', 
     await act(async () => {
       go('/app/items/audio/audio-b?t=45');
     });
-    await flushPromises();
 
     // Must NOT use stale item A to fetch B's playback URL or consume ?t=45
     expect(dom.container.textContent).not.toContain('Recording A');
@@ -138,21 +137,23 @@ describe('ItemDetailPage audio playback route-switch and recovery regressions', 
     expect(currentLocation).toBe('/app/items/audio/audio-b?t=45');
 
     // Item B loads -> fetches playback URL for B exactly ONCE, ?t=45 still waits
-    loadB.resolve(audioB);
-    await flushPromises();
+    await act(async () => { loadB.resolve(audioB); });
     expect(dom.container.textContent).toContain('Recording B');
     expect(apiMocks.getAudioPlaybackUrl).toHaveBeenCalledTimes(2);
     expect(apiMocks.getAudioPlaybackUrl).toHaveBeenLastCalledWith('audio-b');
     expect(currentLocation).toBe('/app/items/audio/audio-b?t=45');
 
     // B's playback URL arrives -> player mounts and ?t=45 is consumed and landed
-    urlB.resolve({ url: 'https://example.test/b.m4a' });
-    await flushPromises();
-    await flushPromises();
+    await act(async () => { urlB.resolve({ url: 'https://example.test/b.m4a' }); });
 
     const audioEl = dom.container.querySelector('audio');
     expect(audioEl).not.toBeNull();
     expect(audioEl?.src).toBe('https://example.test/b.m4a');
+    await act(async () => {
+      audioEl!.dispatchEvent(new Event('loadedmetadata'));
+    });
+    expect(audioEl?.currentTime).toBe(45);
+    expect(dom.play).toHaveBeenCalledTimes(1);
     expect(currentLocation).toBe('/app/items/audio/audio-b');
     expect(apiMocks.getAudioPlaybackUrl).toHaveBeenCalledTimes(2);
   });
@@ -191,14 +192,12 @@ describe('ItemDetailPage audio playback route-switch and recovery regressions', 
     await dom.render(
       createElement(MemoryRouter, { initialEntries: ['/app/items/audio/audio-a'] }, createElement(Harness)),
     );
-    await flushPromises();
 
     // Resolve A's item so A's playback URL request starts, then switch to B while urlA is still pending
-    loadA.resolve(audioA);
-    await flushPromises();
+    await act(async () => { loadA.resolve(audioA); });
     expect(apiMocks.getAudioPlaybackUrl).toHaveBeenCalledWith('audio-a');
 
-    // Also simulate a late getAudioTranscription('audio-a') by starting a second route switch A -> B
+    // Returning to A while it loads must also isolate a late item response.
     const lateLoadA = deferred<AudioTranscription>();
     apiMocks.getAudioTranscription.mockImplementation((id: string) => {
       if (id === 'audio-a') return lateLoadA.promise;
@@ -209,15 +208,17 @@ describe('ItemDetailPage audio playback route-switch and recovery regressions', 
     await act(async () => {
       go('/app/items/audio/audio-b');
     });
-    await flushPromises();
 
     expect(dom.container.textContent).toContain('Recording B');
     expect(dom.container.querySelector('audio')?.src).toBe('https://example.test/b.m4a');
 
-    // A's slow playback URL and item response finally resolve late -> must NOT overwrite or unmount B's player
-    urlA.resolve({ url: 'https://example.test/a-late.m4a' });
-    lateLoadA.resolve(audioA);
-    await flushPromises();
+    await act(async () => { urlA.resolve({ url: 'https://example.test/a-late.m4a' }); });
+    expect(dom.container.querySelector('audio')?.src).toBe('https://example.test/b.m4a');
+    await act(async () => { go('/app/items/audio/audio-a'); });
+    expect(apiMocks.getAudioTranscription).toHaveBeenLastCalledWith('audio-a');
+    expect(dom.container.querySelector('audio')).toBeNull();
+    await act(async () => { go('/app/items/audio/audio-b'); });
+    await act(async () => { lateLoadA.resolve(audioA); });
 
     expect(dom.container.textContent).toContain('Recording B');
     expect(dom.container.querySelector('audio')?.src).toBe('https://example.test/b.m4a');
@@ -253,8 +254,6 @@ describe('ItemDetailPage audio playback route-switch and recovery regressions', 
     await dom.render(
       createElement(MemoryRouter, { initialEntries: ['/app/items/audio/audio-legacy?t=15'] }, createElement(Harness)),
     );
-    await flushPromises();
-    await flushPromises();
 
     expect(apiMocks.getAudioPlaybackUrl).not.toHaveBeenCalled();
     expect(dom.container.textContent).toContain('Audio playback is unavailable');
@@ -287,7 +286,6 @@ describe('ItemDetailPage audio playback route-switch and recovery regressions', 
         ),
       ),
     );
-    await flushPromises();
 
     const audioEl = dom.container.querySelector('audio')!;
     expect(audioEl).not.toBeNull();
@@ -295,9 +293,8 @@ describe('ItemDetailPage audio playback route-switch and recovery regressions', 
 
     // Playback errors -> refresh fails -> parent transitions to unavailable
     await act(async () => {
-      audioEl.dispatchEvent(new FakeEvent('error'));
+      audioEl.dispatchEvent(new Event('error'));
     });
-    await flushPromises();
 
     expect(apiMocks.getAudioPlaybackUrl).toHaveBeenCalledTimes(2);
     expect(dom.container.textContent).toContain('Audio playback is unavailable');

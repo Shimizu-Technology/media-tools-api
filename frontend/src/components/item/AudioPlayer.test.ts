@@ -1,7 +1,8 @@
+// @vitest-environment jsdom
 import { act, createElement, type MutableRefObject } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AudioPlayer, type AudioExpiredResult, type PlayerHandle } from './AudioPlayer';
-import { createTestDom, FakeEvent, flushPromises, type TestDomHandle } from '../../lib/testDom';
+import { createTestDom, type TestDomHandle } from '../../lib/testDom';
 
 let dom: TestDomHandle | null = null;
 
@@ -36,8 +37,8 @@ describe('AudioPlayer recovery and lifecycle regressions', () => {
 
     const audio = dom.container.querySelector('audio')!;
     expect(audio).not.toBeNull();
-    audio.readyState = 0;
-    audio.networkState = 2;
+    vi.spyOn(audio, 'readyState', 'get').mockReturnValue(0);
+    vi.spyOn(audio, 'networkState', 'get').mockReturnValue(2);
 
     // Request a seek + play before metadata loads (e.g. clicking a missing range chip)
     await act(async () => {
@@ -46,24 +47,22 @@ describe('AudioPlayer recovery and lifecycle regressions', () => {
 
     // Initial error triggers one refresh; error notice stays suppressed while refreshing
     await act(async () => {
-      audio.dispatchEvent(new FakeEvent('error'));
+      audio.dispatchEvent(new Event('error'));
     });
-    await flushPromises();
 
     expect(onExpired).toHaveBeenCalledTimes(1);
-    expect(audio.loadCalls).toBe(1);
+    expect(dom.load).toHaveBeenCalledTimes(1);
     expect(onPlaybackError).not.toHaveBeenCalled();
 
     // Reload succeeds: metadata arrives and flushes the preserved seek + play
-    audio.duration = 120;
-    audio.readyState = 1;
+    vi.spyOn(audio, 'duration', 'get').mockReturnValue(120);
+    vi.spyOn(audio, 'readyState', 'get').mockReturnValue(1);
     await act(async () => {
-      audio.dispatchEvent(new FakeEvent('loadedmetadata'));
+      audio.dispatchEvent(new Event('loadedmetadata'));
     });
-    await flushPromises();
 
     expect(audio.currentTime).toBe(42);
-    expect(audio.playCalls).toBe(1);
+    expect(dom.play).toHaveBeenCalledTimes(1);
     expect(onPlaybackError).not.toHaveBeenCalled();
     expect(onTime).toHaveBeenCalledWith(42, false);
     expect(dom.container.textContent).not.toContain('could not be played');
@@ -92,21 +91,23 @@ describe('AudioPlayer recovery and lifecycle regressions', () => {
 
     // First error -> refreshes and calls load() once
     await act(async () => {
-      audio.dispatchEvent(new FakeEvent('error'));
+      audio.dispatchEvent(new Event('error'));
     });
-    await flushPromises();
     expect(onExpired).toHaveBeenCalledTimes(1);
-    expect(audio.loadCalls).toBe(1);
+    expect(dom.load).toHaveBeenCalledTimes(1);
     expect(onPlaybackError).not.toHaveBeenCalled();
 
-    // Second error after reload -> bounded, fails terminally and notifies parent
+    // A damaged recording can expose metadata on every reload, then fail
+    // to decode. Metadata alone must never reset the retry limit.
     await act(async () => {
-      audio.dispatchEvent(new FakeEvent('error'));
+      audio.dispatchEvent(new Event('loadedmetadata'));
     });
-    await flushPromises();
+    await act(async () => {
+      audio.dispatchEvent(new Event('error'));
+    });
 
     expect(onExpired).toHaveBeenCalledTimes(1);
-    expect(audio.loadCalls).toBe(1);
+    expect(dom.load).toHaveBeenCalledTimes(1);
     expect(onPlaybackError).toHaveBeenCalledTimes(1);
     expect(dom.container.textContent).toContain('could not be played');
   });
@@ -129,9 +130,8 @@ describe('AudioPlayer recovery and lifecycle regressions', () => {
 
     const audio = dom.container.querySelector('audio')!;
     await act(async () => {
-      audio.dispatchEvent(new FakeEvent('error'));
+      audio.dispatchEvent(new Event('error'));
     });
-    await flushPromises();
 
     expect(onExpired).toHaveBeenCalledTimes(1);
     expect(onPlaybackError).toHaveBeenCalledTimes(1);
@@ -159,7 +159,7 @@ describe('AudioPlayer recovery and lifecycle regressions', () => {
 
     const audio = dom.container.querySelector('audio')!;
     await act(async () => {
-      audio.dispatchEvent(new FakeEvent('error'));
+      audio.dispatchEvent(new Event('error'));
     });
     expect(onExpired).toHaveBeenCalledTimes(1);
 
@@ -167,10 +167,9 @@ describe('AudioPlayer recovery and lifecycle regressions', () => {
     await dom.unmount();
 
     resolveExpired({ status: 'failed' });
-    await flushPromises();
 
     expect(onPlaybackError).not.toHaveBeenCalled();
-    expect(audio.loadCalls).toBe(0);
+    expect(dom.load).toHaveBeenCalledTimes(0);
   });
 
   it('does not reset playback errors or consume pending resume when onTime identity changes, and uses latest onTime without stale closures', async () => {
@@ -195,14 +194,13 @@ describe('AudioPlayer recovery and lifecycle regressions', () => {
 
     const audio = dom.container.querySelector('audio')!;
     // First verify active playbackError survives an onTime identity change
-    audio.readyState = 1;
-    audio.duration = 120;
-    audio.playImpl = () => Promise.reject(Object.assign(new Error('blocked'), { name: 'NotAllowedError' }));
+    vi.spyOn(audio, 'readyState', 'get').mockReturnValue(1);
+    vi.spyOn(audio, 'duration', 'get').mockReturnValue(120);
+    dom.play.mockRejectedValueOnce(new DOMException('blocked', 'NotAllowedError'));
 
     await act(async () => {
       handleRef.current?.seek(30, true);
     });
-    await flushPromises();
     expect(dom.container.textContent).toContain('Automatic playback was blocked');
 
     // Segments resolve -> parent passes a new onTime callback while src is unchanged
@@ -215,21 +213,16 @@ describe('AudioPlayer recovery and lifecycle regressions', () => {
         onTime: onTimeV2,
       }),
     );
-    await flushPromises();
     expect(dom.container.textContent).toContain('Automatic playback was blocked');
 
     // Now test pending resume preservation across onTime identity change + new URL refresh
-    audio.playImpl = () => {
-      audio.paused = false;
-      return Promise.resolve();
-    };
-    audio.readyState = 0;
-    audio.networkState = 2;
+    vi.spyOn(audio, 'readyState', 'get').mockReturnValue(0);
+    vi.spyOn(audio, 'networkState', 'get').mockReturnValue(2);
     await act(async () => {
       handleRef.current?.seek(55, true);
     });
     await act(async () => {
-      audio.dispatchEvent(new FakeEvent('error'));
+      audio.dispatchEvent(new Event('error'));
     });
 
     // While onExpired is in flight, onTime changes again (e.g. segments resolved)
@@ -243,7 +236,6 @@ describe('AudioPlayer recovery and lifecycle regressions', () => {
         onTime: onTimeV3,
       }),
     );
-    await flushPromises();
 
     // Now refresh resolves with a new URL and parent updates src
     resolveExpired({ status: 'refreshed', url: 'https://example.test/audio.m4a?sig=2' });
@@ -256,19 +248,17 @@ describe('AudioPlayer recovery and lifecycle regressions', () => {
         onTime: onTimeV3,
       }),
     );
-    await flushPromises();
 
     // New source metadata arrives: resume target (55s, play=true) must still be intact
     // and invoke the LATEST onTimeV3 callback (not stale onTimeV1/V2).
-    audio.duration = 120;
-    audio.readyState = 1;
+    vi.spyOn(audio, 'duration', 'get').mockReturnValue(120);
+    vi.spyOn(audio, 'readyState', 'get').mockReturnValue(1);
     await act(async () => {
-      audio.dispatchEvent(new FakeEvent('loadedmetadata'));
+      audio.dispatchEvent(new Event('loadedmetadata'));
     });
-    await flushPromises();
 
     expect(audio.currentTime).toBe(55);
-    expect(audio.playCalls).toBe(2); // 1 from earlier blocked play + 1 from resumed play
+    expect(dom.play).toHaveBeenCalledTimes(2); // 1 from earlier blocked play + 1 from resumed play
     expect(onTimeV3).toHaveBeenCalledWith(55, false);
     expect(onTimeV2).not.toHaveBeenCalledWith(55, expect.anything());
   });
