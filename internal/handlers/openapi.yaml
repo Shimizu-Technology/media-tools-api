@@ -2459,6 +2459,7 @@ paths:
             type: string
       responses:
         "200": {description: Recording server timing trace}
+        "400": {description: Missing timing lookup ID}
         "403": {description: Owner access required}
         "404": {description: Timing trace not found or expired}
   /ops/ai-content-reports:

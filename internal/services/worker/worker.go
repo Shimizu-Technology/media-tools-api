@@ -930,9 +930,9 @@ func (p *Pool) runClaimedJob(workerNumber int, claimed *models.BackgroundJob) {
 		if changed, markErr := p.db.FailBackgroundJobWithResult(markCtx, job.QueueID, job.leaseOwner, failureMessage); markErr != nil {
 			log.Printf("⚠️  Failed to mark durable job %s failed: %v", job.QueueID, markErr)
 		} else {
-			if changed {
-				timing.Refine(diagnostics.OutcomeFailed, diagnostics.ErrorNone, false)
-			}
+			// The job is terminal even when the resource was already failed.
+			// Refine preserves a completed, skipped or cancelled outcome.
+			timing.Refine(diagnostics.OutcomeFailed, diagnostics.ErrorNone, false)
 			leaseRecovery.stopSignaling()
 			if job.Type == JobAudioTranscription {
 				p.finishAudioFailure(markCtx, job.ID, failureMessage)
@@ -1232,6 +1232,12 @@ func (p *Pool) processAudioSummary(job Job) (retErr error) {
 		return fmt.Errorf("audio transcription is not ready for summarization")
 	}
 
+	enabled := true
+	var preferenceErr error
+	if payload.Automatic {
+		preferenceErr = p.db.GetContext(ctx, &enabled, `SELECT COALESCE(p.automatic_summaries,true) FROM audio_transcriptions a LEFT JOIN api_keys k ON k.id=a.api_key_id LEFT JOIN processing_preferences p ON p.user_id=COALESCE(a.user_id,k.user_id) WHERE a.id=$1`, at.ID)
+	}
+
 	var (
 		summaryAttempt  diagnostics.Attempt
 		summaryStarted  time.Time
@@ -1242,7 +1248,10 @@ func (p *Pool) processAudioSummary(job Job) (retErr error) {
 		recordTiming    bool
 		summaryFinished bool
 	)
-	if !payload.TitleOnly {
+	// A title retry can retain the original payload after the user turned
+	// summaries off. The skipped summary must not accrue another attempt.
+	titleRetry := preferenceErr == nil && !enabled && at.SummaryStatus == "skipped"
+	if !payload.TitleOnly && !titleRetry {
 		summaryAttempt = p.startTiming(job, payload.AudioID, diagnostics.AttemptSummary, 1)
 		recordTiming = true
 		defer func() {
@@ -1254,6 +1263,9 @@ func (p *Pool) processAudioSummary(job Job) (retErr error) {
 			}
 			if retErr != nil {
 				summaryOutcome, summaryErrCat = classifySummaryTimingError(retErr)
+			} else if summaryOutcome == diagnostics.OutcomeFailed {
+				// dispatchJob recovers a panic after this defer unwinds.
+				summaryErrCat = diagnostics.ErrorUnknown
 			}
 			summaryAttempt.Finish(diagnostics.AttemptUpdate{
 				Stages:        summaryStages,
@@ -1266,9 +1278,9 @@ func (p *Pool) processAudioSummary(job Job) (retErr error) {
 	}
 
 	if payload.Automatic {
-		var enabled bool
-		if err := p.db.GetContext(ctx, &enabled, `SELECT COALESCE(p.automatic_summaries,true) FROM audio_transcriptions a LEFT JOIN api_keys k ON k.id=a.api_key_id LEFT JOIN processing_preferences p ON p.user_id=COALESCE(a.user_id,k.user_id) WHERE a.id=$1`, at.ID); err != nil {
-			return err
+		// Return after registering the attempt so lookup failures are counted.
+		if preferenceErr != nil {
+			return preferenceErr
 		}
 		if !enabled {
 			payload.TitleOnly = true

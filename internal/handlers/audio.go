@@ -244,6 +244,10 @@ func (h *Handler) TranscribeAudio(c *gin.Context) {
 		return
 	}
 
+	// Record the start of acceptance only if the transaction succeeds.
+	// A worker can claim the committed row before this handler resumes.
+	timings := h.audioTimingTracker()
+	acceptedAt := timings.Now()
 	if err := h.DB.CreateAudioTranscriptionWithJob(c.Request.Context(), at, tempFilePath); err != nil {
 		os.Remove(tempFilePath)
 		if quotaCreationError(c, err) {
@@ -258,6 +262,7 @@ func (h *Handler) TranscribeAudio(c *gin.Context) {
 		})
 		return
 	}
+	timings.RecordAccepted(at.ID, acceptedAt, diagnostics.Int64Ptr(header.Size))
 
 	// Create the job payload
 	payload := worker.AudioPayload{
@@ -279,14 +284,11 @@ func (h *Handler) TranscribeAudio(c *gin.Context) {
 		return
 	}
 
-	// Submit the job to the worker pool
-	acceptedAt := time.Now().UTC()
-	h.audioTimingTracker().RecordAccepted(at.ID, acceptedAt, diagnostics.Int64Ptr(header.Size))
 	job := worker.Job{
 		ID:        at.ID,
 		Type:      worker.JobAudioTranscription,
 		Payload:   payloadJSON,
-		CreatedAt: acceptedAt,
+		CreatedAt: time.Now().UTC(),
 	}
 
 	if err := h.Worker.Submit(job); err != nil {
@@ -535,6 +537,10 @@ func (h *Handler) CompleteAudioUpload(c *gin.Context) {
 		return
 	}
 
+	// Record the start of acceptance only if the transaction succeeds.
+	// A worker can claim the committed row before this handler resumes.
+	timings := h.audioTimingTracker()
+	acceptedAt := timings.Now()
 	if err := h.DB.CompleteAudioUploadAndCreateTranscription(c.Request.Context(), session.ID, at); err != nil {
 		if quotaCreationError(c, err) {
 			return
@@ -557,6 +563,7 @@ func (h *Handler) CompleteAudioUpload(c *gin.Context) {
 		}
 		return
 	}
+	timings.RecordAccepted(at.ID, acceptedAt, diagnostics.Int64Ptr(at.AudioS3Size))
 
 	payload := worker.AudioPayload{
 		AudioID:      at.ID,
@@ -573,18 +580,11 @@ func (h *Handler) CompleteAudioUpload(c *gin.Context) {
 		return
 	}
 
-	acceptedAt := time.Now().UTC()
-	var acceptedSize *int64
-	if at.AudioS3Size > 0 {
-		acceptedSize = diagnostics.Int64Ptr(at.AudioS3Size)
-	}
-	h.audioTimingTracker().RecordAccepted(at.ID, acceptedAt, acceptedSize)
-
 	job := worker.Job{
 		ID:        at.ID,
 		Type:      worker.JobAudioTranscription,
 		Payload:   payloadJSON,
-		CreatedAt: acceptedAt,
+		CreatedAt: time.Now().UTC(),
 	}
 
 	if err := h.Worker.Submit(job); err != nil {

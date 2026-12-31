@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 	"time"
 
@@ -133,7 +134,9 @@ func classifySummaryTimingError(err error) (diagnostics.Outcome, diagnostics.Err
 	var providerErr *summary.ProviderError
 	if errors.As(err, &providerErr) {
 		switch {
-		case providerErr.StatusCode == 429:
+		case providerErr.StatusCode == http.StatusPaymentRequired:
+			return diagnostics.OutcomeUnavailable, diagnostics.ErrorProviderOutOfCredits
+		case providerErr.StatusCode == http.StatusTooManyRequests:
 			return diagnostics.OutcomeRetryableError, diagnostics.ErrorProviderRateLimit
 		case providerErr.StatusCode >= 500:
 			return diagnostics.OutcomeRetryableError, diagnostics.ErrorProviderServer

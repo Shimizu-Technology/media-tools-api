@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -118,6 +119,11 @@ func TestClassifySummaryTimingError(t *testing.T) {
 	outcome, cat := classifySummaryTimingError(&summary.ProviderError{StatusCode: 502})
 	if outcome != diagnostics.OutcomeRetryableError || cat != diagnostics.ErrorProviderServer {
 		t.Fatalf("got (%s, %s), want (retryable_error, provider_server_error)", outcome, cat)
+	}
+	creditErr := fmt.Errorf("generate audio summary: %w", &summary.ProviderError{StatusCode: http.StatusPaymentRequired})
+	outcome, cat = classifySummaryTimingError(creditErr)
+	if outcome != diagnostics.OutcomeUnavailable || cat != diagnostics.ErrorProviderOutOfCredits {
+		t.Fatalf("summary credit refusal got (%s, %s), want (unavailable, provider_out_of_credits)", outcome, cat)
 	}
 	outcome, cat = classifySummaryTimingError(database.ErrSummaryLeaseLost)
 	if outcome != diagnostics.OutcomeFailed || cat != diagnostics.ErrorLeaseLost {
@@ -252,5 +258,24 @@ func TestTimingDisabledAutomaticSummary(t *testing.T) {
 	if !ok || tr.SummaryAttemptCount != 0 || tr.SummaryEventualOutcome != diagnostics.OutcomeSkipped ||
 		tr.Stages.Summary.Status != diagnostics.StageOmitted || tr.AcceptanceToSummary.Status != diagnostics.StageOmitted {
 		t.Fatalf("disabled summary timing: %+v", tr)
+	}
+
+	// The preference can also change after an automatic job was queued.
+	// Replay its original payload as a title retry after the first skip.
+	if _, err := db.Exec("UPDATE audio_transcriptions SET summary_status='pending' WHERE id=$1", id); err != nil {
+		t.Fatal(err)
+	}
+	payload, err = json.Marshal(AudioSummaryPayload{AudioID: id, Automatic: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := runAudioSummaryFixture(t, p, id, payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tr, ok = p.timings.Get(id)
+	if !ok || tr.SummaryAttemptCount != 1 || tr.SummaryEventualOutcome != diagnostics.OutcomeSkipped {
+		t.Fatalf("title retry changed skipped summary: %+v", tr)
 	}
 }

@@ -8,7 +8,9 @@ Issue: [#147](https://github.com/Shimizu-Technology/media-tools-api/issues/147) 
 
 Media Tools tracks bounded, short-lived, privacy-safe server timing diagnostics in process memory for recent audio recordings. No additional infrastructure, external telemetry service, production configuration change, or database schema migration is required.
 
-Each recording trace separates six processing stages plus two end-to-end server totals:
+The server records acceptance at the start of the database transaction that creates the recording and its job, after validation and upload. Only a successful commit contributes a timestamp. The initial queue duration includes that transaction. A worker can claim the new job before the upload handler resumes, so the tracker reconciles those callbacks using the original timestamp.
+
+Each recording trace separates six processing stages plus two end-to-end server totals.
 
 | Stage / Total | What it measures |
 | --- | --- |

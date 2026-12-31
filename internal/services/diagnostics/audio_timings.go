@@ -453,10 +453,36 @@ func (t *AudioTimingTracker) RecordAccepted(recordingID string, acceptedAt time.
 	now := t.now().UTC()
 	t.purgeExpiredLocked(now)
 	entry := t.getOrCreateLocked(id, now)
-	if !acceptedAt.IsZero() && entry.trace.AttemptCount == 0 && entry.trace.AcceptedAt == nil {
+	tr := &entry.trace
+	if !acceptedAt.IsZero() && tr.AcceptedAt == nil {
 		ts := acceptedAt.UTC()
-		entry.trace.AcceptedAt = &ts
-		entry.queuedAt = &ts
+		tr.AcceptedAt = &ts
+		if tr.AttemptCount == 0 {
+			entry.queuedAt = &ts
+		}
+		// The durable queue becomes visible at commit. A worker can already
+		// have claimed or even published the result when the handler returns.
+		// Reconcile only observed events, never seed a future retry clock.
+		for i := range tr.Attempts {
+			a := &tr.Attempts[i]
+			if a.AttemptNumber != 1 || a.StartedAt == nil || a.StartedAt.Before(ts) {
+				continue
+			}
+			if a.Kind == AttemptSummary {
+				tr.SummaryFirstAttemptOutcome = a.Outcome
+			} else {
+				a.Stages.Queue = ObservedDuration(a.StartedAt.Sub(ts))
+				if tr.AttemptCount == 1 {
+					tr.Stages.Queue = a.Stages.Queue.clone()
+				}
+			}
+		}
+		if tr.ReadableAt != nil {
+			tr.AcceptanceToReadable = ObservedDuration(tr.ReadableAt.Sub(ts))
+		}
+		if tr.SummaryCompletedAt != nil {
+			tr.AcceptanceToSummary = ObservedDuration(tr.SummaryCompletedAt.Sub(ts))
+		}
 	}
 	if sourceBytes != nil && *sourceBytes >= 0 {
 		v := *sourceBytes
@@ -612,7 +638,7 @@ type AttemptUpdate struct {
 
 // update holds the tracker lock for both the attempt and its aggregate.
 // History can finish out of order. Only the latest attempt drives the report.
-func (a Attempt) update(fn func(*traceEntry, *AttemptRecord, bool, time.Time)) {
+func (a Attempt) update(fn func(*traceEntry, *AttemptRecord, bool, time.Time) bool) {
 	t := a.tracker
 	if t == nil {
 		return
@@ -635,7 +661,10 @@ func (a Attempt) update(fn func(*traceEntry, *AttemptRecord, bool, time.Time)) {
 		if rec.Kind != a.kind || rec.AttemptNumber != a.number {
 			continue
 		}
-		fn(entry, rec, latest == a.number, now)
+		// Ignored callbacks must not refresh the trace's retention window.
+		if !fn(entry, rec, latest == a.number, now) {
+			return
+		}
 		if a.kind == AttemptSummary {
 			if a.number == 1 && tr.AcceptedAt != nil {
 				tr.SummaryFirstAttemptOutcome = rec.Outcome
@@ -659,9 +688,9 @@ func (a Attempt) update(fn func(*traceEntry, *AttemptRecord, bool, time.Time)) {
 // Finish snapshots one processing result. Preserve the first durable
 // publication time even if a user later requests a fresh transcription.
 func (a Attempt) Finish(u AttemptUpdate) {
-	a.update(func(entry *traceEntry, rec *AttemptRecord, latest bool, now time.Time) {
+	a.update(func(entry *traceEntry, rec *AttemptRecord, latest bool, now time.Time) bool {
 		if rec.FinishedAt != nil {
-			return
+			return false
 		}
 		rec.Outcome = sanitizeOutcome(u.Outcome)
 		rec.ErrorCategory = sanitizeErrorCategory(u.ErrorCategory)
@@ -672,7 +701,7 @@ func (a Attempt) Finish(u AttemptUpdate) {
 		}
 		applyAttemptMetrics(rec, u.Metrics)
 		if !latest {
-			return
+			return true
 		}
 		tr := &entry.trace
 		if a.kind == AttemptSummary {
@@ -688,7 +717,7 @@ func (a Attempt) Finish(u AttemptUpdate) {
 					tr.AcceptanceToSummary = OmittedStage()
 				}
 			}
-			return
+			return true
 		}
 		applyTraceMetrics(tr, u.Metrics)
 		summary := tr.Stages.Summary
@@ -700,15 +729,16 @@ func (a Attempt) Finish(u AttemptUpdate) {
 				tr.AcceptanceToReadable = ObservedDuration(now.Sub(*tr.AcceptedAt))
 			}
 		}
+		return true
 	})
 }
 
 // Refine records a durable queue decision without erasing a more precise
 // stage error. Optional title failures cannot undo a published summary.
 func (a Attempt) Refine(outcome Outcome, category ErrorCategory, requeued bool) {
-	a.update(func(entry *traceEntry, rec *AttemptRecord, latest bool, now time.Time) {
+	a.update(func(entry *traceEntry, rec *AttemptRecord, latest bool, now time.Time) bool {
 		if rec.Outcome == OutcomeSucceeded || rec.Outcome == OutcomeSkipped || (outcome == OutcomeFailed && (rec.Outcome == OutcomeUnavailable || rec.Outcome == OutcomeCancelled)) {
-			return
+			return false
 		}
 		rec.Outcome = sanitizeOutcome(outcome)
 		if category != ErrorNone && (rec.ErrorCategory == ErrorNone || rec.ErrorCategory == ErrorUnknown || category == ErrorLeaseLost || category == ErrorCancelled) {
@@ -721,6 +751,7 @@ func (a Attempt) Refine(outcome Outcome, category ErrorCategory, requeued bool) 
 				entry.queuedAt = &now
 			}
 		}
+		return true
 	})
 }
 

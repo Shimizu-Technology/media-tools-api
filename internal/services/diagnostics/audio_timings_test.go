@@ -566,3 +566,55 @@ func TestClaimBeforeEnqueueCallback(t *testing.T) {
 		})
 	}
 }
+
+func TestLateAcceptance(t *testing.T) {
+	for _, when := range []string{"during claim", "after publication"} {
+		t.Run(when, func(t *testing.T) {
+			clock := newFakeClock(time.Unix(100, 0))
+			tracker := NewAudioTimingTracker(AudioTimingOptions{Now: clock.Now})
+			id := uuid.NewString()
+			accepted := clock.Now()
+			clock.Advance(100 * time.Millisecond)
+			a := tracker.StartClaim(id, AttemptTranscription, time.Time{}, clock.Now(), 1)
+			if when == "during claim" {
+				tracker.RecordAccepted(id, accepted, nil)
+			}
+			clock.Advance(900 * time.Millisecond)
+			a.Finish(AttemptUpdate{Outcome: OutcomeSucceeded, Readable: true})
+			b := tracker.StartAttempt(id, AttemptSummary, clock.Now())
+			clock.Advance(time.Second)
+			b.Finish(AttemptUpdate{Outcome: OutcomeSucceeded, SummarySaved: true})
+			if when == "after publication" {
+				tracker.RecordAccepted(id, accepted, nil)
+			}
+			tr, _ := tracker.Get(id)
+			if tr.AcceptedAt == nil || !tr.AcceptedAt.Equal(accepted) ||
+				tr.Stages.Queue.DurationMS == nil || *tr.Stages.Queue.DurationMS != 100 ||
+				tr.AcceptanceToReadable.DurationMS == nil || *tr.AcceptanceToReadable.DurationMS != 1000 ||
+				tr.AcceptanceToSummary.DurationMS == nil || *tr.AcceptanceToSummary.DurationMS != 2000 ||
+				tr.SummaryFirstAttemptOutcome != OutcomeSucceeded {
+				t.Errorf("missing first claim after delayed acceptance: accepted=%v queue=%s readable=%s summary=%s first=%s",
+					tr.AcceptedAt, tr.Stages.Queue.Status, tr.AcceptanceToReadable.Status, tr.AcceptanceToSummary.Status, tr.SummaryFirstAttemptOutcome)
+			}
+			tracker.StartClaim(id, AttemptTranscription, accepted, clock.Now(), 2)
+			if tr, _ := tracker.Get(id); tr.Stages.Queue.Status != StageUnknown {
+				t.Error("the original acceptance clock timed a later claim")
+			}
+		})
+	}
+}
+
+func TestIgnoredCallbacksDoNotExtendRetention(t *testing.T) {
+	clock := newFakeClock(time.Unix(100, 0))
+	tracker := NewAudioTimingTracker(AudioTimingOptions{Now: clock.Now, TTL: time.Minute})
+	id := uuid.NewString()
+	a := tracker.StartAttempt(id, AttemptSummary, clock.Now())
+	a.Finish(AttemptUpdate{Outcome: OutcomeSucceeded, SummarySaved: true})
+	clock.Advance(50 * time.Second)
+	a.Finish(AttemptUpdate{Outcome: OutcomeFailed})
+	a.Refine(OutcomeFailed, ErrorSummary, false)
+	clock.Advance(10 * time.Second)
+	if _, ok := tracker.Get(id); ok {
+		t.Error("ignored title and completion callbacks kept the trace alive")
+	}
+}
