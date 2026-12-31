@@ -78,7 +78,7 @@ type localAudioSource struct {
 }
 
 // Include stopped jobs. Stop preserves the source for the recording owner.
-func collectLocalAudioSourcesForDelete(ctx context.Context, tx *sqlx.Tx, audioID, expectedFilename string) ([]localAudioSource, error) {
+func collectLocalAudioSources(ctx context.Context, tx *sqlx.Tx, audioID, expectedFilename string) ([]localAudioSource, error) {
 	var uploads []localAudioSource
 	err := tx.SelectContext(ctx, &uploads, `
 		SELECT DISTINCT $2::text AS filename, payload->>'temp_file_path' AS path

@@ -36,7 +36,11 @@ func TestTransactionalHandlersWakeWithoutPostCommitSubmit(t *testing.T) {
 			if err != nil {
 				t.Fatalf("connect test database (%s): %v", tc.name, err)
 			}
-			t.Cleanup(func() { _ = db.Close() })
+			t.Cleanup(func() {
+				if err := db.Close(); err != nil {
+					t.Error(err)
+				}
+			})
 			if err := db.RunMigrations("../../migrations"); err != nil {
 				t.Fatalf("run migrations (%s): %v", tc.name, err)
 			}
@@ -49,11 +53,16 @@ func TestTransactionalHandlersWakeWithoutPostCommitSubmit(t *testing.T) {
 			if _, err := db.ExecContext(ctx, `INSERT INTO users(id, email, password_hash) VALUES($1, $2, 'unused')`, ownerID, ownerID+"@example.invalid"); err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _, _ = db.ExecContext(context.Background(), `DELETE FROM users WHERE id = $1`, ownerID) })
+			t.Cleanup(func() {
+				if _, err := db.ExecContext(context.Background(), `DELETE FROM users WHERE id = $1`, ownerID); err != nil {
+					t.Error(err)
+				}
+			})
 
 			// Pool with db=nil has no enqueueBackgroundJob; if any handler still
 			// called Submit instead of Wake, Submit would fail instead of waking cleanly.
 			pool := worker.NewPool(1, 1, nil, nil, nil)
+			t.Cleanup(pool.Stop)
 			h := &Handler{
 				DB:                  db,
 				Worker:              pool,
@@ -97,8 +106,12 @@ func TestTransactionalHandlersWakeWithoutPostCommitSubmit(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() {
-				_, _ = db.ExecContext(context.Background(), `DELETE FROM audio_transcriptions WHERE id = $1`, created.ID)
-				_, _ = db.ExecContext(context.Background(), `DELETE FROM background_jobs WHERE resource_id = $1`, created.ID)
+				if _, err := db.ExecContext(context.Background(), `DELETE FROM audio_transcriptions WHERE id = $1`, created.ID); err != nil {
+					t.Error(err)
+				}
+				if _, err := db.ExecContext(context.Background(), `DELETE FROM background_jobs WHERE resource_id = $1`, created.ID); err != nil {
+					t.Error(err)
+				}
 			})
 
 			var tempPath string

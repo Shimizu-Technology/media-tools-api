@@ -13,7 +13,6 @@ package database
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -858,168 +857,127 @@ func (db *DB) UpdateAudioTranscriptionWithSummary(ctx context.Context, at *model
 	return nil
 }
 
-// ErrLocalAudioSourceUnavailable is returned when an explicit retry is
-// requested for a non-S3 audio transcription whose server-generated local
-// upload file is missing, untrusted, or absent from durable job metadata.
-var ErrLocalAudioSourceUnavailable = errors.New("trusted local audio source is not available")
-
-type audioTranscriptionJobPayload struct {
-	AudioID      string `json:"audio_id"`
-	TempFilePath string `json:"temp_file_path,omitempty"`
-	AudioS3Key   string `json:"audio_s3_key"`
-	OriginalName string `json:"original_name"`
-}
-
-func marshalAudioTranscriptionJobPayload(audioID, tempFilePath, audioS3Key, originalName string) (string, error) {
-	payload, err := json.Marshal(audioTranscriptionJobPayload{
-		AudioID:      audioID,
-		TempFilePath: tempFilePath,
-		AudioS3Key:   audioS3Key,
-		OriginalName: originalName,
-	})
-	if err != nil {
-		return "", fmt.Errorf("marshal audio transcription job payload: %w", err)
-	}
-	return string(payload), nil
-}
-
-// resolveTrustedLocalAudioSourceForRetry inspects durable audio_transcription
-// job payloads for audioID inside an existing transaction and returns the exact
-// cleaned path only when it passes trustedLocalAudioSourcePath for expectedFilename.
-func resolveTrustedLocalAudioSourceForRetry(
-	ctx context.Context,
-	tx *sqlx.Tx,
-	audioID, expectedFilename string,
-) (string, bool, error) {
-	var candidates []string
-	err := tx.SelectContext(ctx, &candidates, `
-		SELECT payload->>'temp_file_path'
-		FROM background_jobs
-		WHERE job_type = 'audio_transcription'
-		  AND resource_id = $1::uuid
-		  AND COALESCE(payload->>'audio_s3_key', '') = ''
-		  AND COALESCE(payload->>'temp_file_path', '') <> ''
-		ORDER BY created_at DESC, id DESC`, audioID)
-	if err != nil {
-		return "", false, fmt.Errorf("lookup durable local audio source: %w", err)
-	}
-	for _, candidate := range candidates {
-		if trustedPath, ok := trustedLocalAudioSourcePath(candidate, expectedFilename); ok {
-			return trustedPath, true, nil
-		}
-	}
-	return "", false, nil
-}
-
 // PrepareAudioRetranscriptionForActor atomically swaps a completed/failed audio
 // row to the provided pending state and returns the prior row for rollback.
 // The status predicate is part of the UPDATE transaction so simultaneous
 // re-transcribe clicks cannot enqueue multiple jobs for the same recording.
 func (db *DB) PrepareAudioRetranscriptionForActor(ctx context.Context, at *models.AudioTranscription, userID, apiKeyID *string) (*models.AudioTranscription, bool, error) {
-	return db.prepareAudioRetranscriptionForActor(ctx, at, userID, apiKeyID, false)
+	return prepareAudioRetranscription(ctx, db, at, userID, apiKeyID)
 }
 
-// PrepareLocalAudioRetranscriptionForActor atomically transitions a non-S3
-// completed/failed audio row to pending and attaches its verified, server-
-// generated local temp_file_path to the newly queued background job in the
-// same transaction under the owner-scoped FOR UPDATE row lock.
+var ErrLocalAudioSourceUnavailable = errors.New("trusted local audio source is not available")
+
+// Only a local upload needs an extra transaction. The existing owner-scoped
+// UPDATE holds the parent lock while we verify the original server path.
+// A missing file rolls back both the pending state and the new queue row.
 func (db *DB) PrepareLocalAudioRetranscriptionForActor(ctx context.Context, at *models.AudioTranscription, userID, apiKeyID *string) (*models.AudioTranscription, bool, error) {
-	return db.prepareAudioRetranscriptionForActor(ctx, at, userID, apiKeyID, true)
+	if at == nil || (userID == nil && apiKeyID == nil) {
+		return nil, false, fmt.Errorf("audio and actor are required")
+	}
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	defer tx.Rollback()
+	previous, prepared, err := prepareAudioRetranscription(ctx, tx, at, userID, apiKeyID)
+	if err != nil || !prepared {
+		return nil, false, err
+	}
+	if previous.AudioS3Key != "" {
+		return nil, false, ErrLocalAudioSourceUnavailable
+	}
+	sources, err := collectLocalAudioSources(ctx, tx, previous.ID, previous.Filename)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, source := range sources {
+		path, ok := trustedLocalAudioSourcePath(source.Path, source.Filename)
+		if !ok {
+			continue
+		}
+		// The trigger captured the current audio ID, storage key and name.
+		// Add just the validated path before the job becomes visible.
+		result, err := tx.ExecContext(ctx, `
+			UPDATE background_jobs
+			SET payload=jsonb_set(payload,'{temp_file_path}',to_jsonb($2::text)), updated_at=NOW()
+			WHERE job_type='audio_transcription' AND resource_id=$1 AND status='queued'`, previous.ID, path)
+		if err != nil {
+			return nil, false, err
+		}
+		rows, err := result.RowsAffected()
+		if err != nil {
+			return nil, false, err
+		}
+		if rows != 1 {
+			return nil, false, fmt.Errorf("missing queued local transcription")
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, false, err
+		}
+		return previous, true, nil
+	}
+	return nil, false, ErrLocalAudioSourceUnavailable
 }
 
-func (db *DB) prepareAudioRetranscriptionForActor(
-	ctx context.Context,
-	at *models.AudioTranscription,
-	userID, apiKeyID *string,
-	requireTrustedLocalSource bool,
-) (*models.AudioTranscription, bool, error) {
+func prepareAudioRetranscription(ctx context.Context, q sqlx.QueryerContext, at *models.AudioTranscription, userID, apiKeyID *string) (*models.AudioTranscription, bool, error) {
 	if at == nil {
 		return nil, false, fmt.Errorf("audio transcription is required")
 	}
-	if userID == nil && apiKeyID == nil {
+	// Never write the caller's snapshot of the summary back. Even an
+	// unchanged pending status fires the enqueue trigger and can replace a
+	// manual model choice and its pending_usage marker. Serialize admission
+	// with QueueAudioSummary on this row until the summary is terminal.
+	const updateSQL = `
+		updated AS (
+			UPDATE audio_transcriptions AS a
+			SET status = $3, error_message = $4,
+				processing_stage = $5, processing_progress = $6
+			FROM previous AS p
+			WHERE a.id = p.id
+			RETURNING a.id
+		)
+		SELECT p.* FROM previous AS p INNER JOIN updated AS u ON p.id = u.id`
+
+	var query string
+	var ownerArg string
+	switch {
+	case apiKeyID != nil:
+		query = `
+			WITH previous AS (
+				SELECT ` + audioTranscriptionSelectColumns + ` FROM audio_transcriptions
+				WHERE id = $1
+				  AND api_key_id = $2
+				  AND status IN ('completed', 'failed')
+				  AND summary_status NOT IN ('pending', 'processing')
+				FOR UPDATE
+			),
+			` + updateSQL
+		ownerArg = *apiKeyID
+	case userID != nil:
+		query = `
+			WITH previous AS (
+				SELECT ` + audioTranscriptionSelectColumns + ` FROM audio_transcriptions
+				WHERE id = $1
+				  AND user_id = $2
+				  AND status IN ('completed', 'failed')
+				  AND summary_status NOT IN ('pending', 'processing')
+				FOR UPDATE
+			),
+			` + updateSQL
+		ownerArg = *userID
+	default:
 		return nil, false, fmt.Errorf("actor is required")
 	}
 
-	tx, err := db.BeginTxx(ctx, nil)
-	if err != nil {
-		return nil, false, fmt.Errorf("begin prepare audio retranscription: %w", err)
-	}
-	defer tx.Rollback()
-
-	// Lock the owned audio row first so Stop, Delete, QueueAudioSummary, and
-	// concurrent Retry serialize on the exact same row before any source check
-	// or outbox write.
 	var previous models.AudioTranscription
-	lockQuery := `
-		SELECT ` + audioTranscriptionSelectColumns + `
-		FROM audio_transcriptions
-		WHERE id = $1::uuid
-		  AND (($2::uuid IS NOT NULL AND user_id = $2::uuid)
-		    OR ($3::uuid IS NOT NULL AND api_key_id = $3::uuid))
-		  AND status IN ('completed', 'failed')
-		  AND summary_status NOT IN ('pending', 'processing')
-		FOR UPDATE`
-	err = tx.GetContext(ctx, &previous, lockQuery, at.ID, userID, apiKeyID)
+	err := sqlx.GetContext(ctx, q, &previous, query,
+		at.ID, ownerArg, at.Status, at.ErrorMessage, at.ProcessingStage, at.ProcessingProgress,
+	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}
 	if err != nil {
 		return nil, false, err
-	}
-
-	var trustedLocalPath string
-	if previous.AudioS3Key == "" {
-		var ok bool
-		trustedLocalPath, ok, err = resolveTrustedLocalAudioSourceForRetry(ctx, tx, previous.ID, previous.Filename)
-		if err != nil {
-			return nil, false, err
-		}
-		if requireTrustedLocalSource && !ok {
-			return nil, false, ErrLocalAudioSourceUnavailable
-		}
-	} else if requireTrustedLocalSource {
-		return nil, false, ErrLocalAudioSourceUnavailable
-	}
-
-	// Never write the caller's snapshot of the summary back. Even an
-	// unchanged pending status fires the enqueue trigger and can replace a
-	// manual model choice and its pending_usage marker.
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE audio_transcriptions
-		SET status = $2, error_message = $3,
-			processing_stage = $4, processing_progress = $5
-		WHERE id = $1::uuid`,
-		previous.ID, at.Status, at.ErrorMessage, at.ProcessingStage, at.ProcessingProgress,
-	); err != nil {
-		return nil, false, err
-	}
-
-	if trustedLocalPath != "" {
-		payload, err := marshalAudioTranscriptionJobPayload(
-			previous.ID, trustedLocalPath, "", previous.OriginalName,
-		)
-		if err != nil {
-			return nil, false, err
-		}
-		result, err := tx.ExecContext(ctx, `
-			UPDATE background_jobs
-			SET payload = $2::jsonb,
-				updated_at = NOW()
-			WHERE job_type = 'audio_transcription'
-			  AND resource_id = $1::uuid
-			  AND status = 'queued'`,
-			previous.ID, payload,
-		)
-		if err != nil {
-			return nil, false, fmt.Errorf("prepare local audio transcription job: %w", err)
-		}
-		if rows, _ := result.RowsAffected(); rows != 1 {
-			return nil, false, fmt.Errorf("prepare local audio transcription job: queue trigger did not create a queued job")
-		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		return nil, false, fmt.Errorf("commit prepare audio retranscription: %w", err)
 	}
 	return &previous, true, nil
 }
@@ -1284,7 +1242,7 @@ func (db *DB) DeleteAudioTranscription(ctx context.Context, id string) error {
 	}
 	var localSources []localAudioSource
 	if deleted.AudioS3Key == "" {
-		localSources, err = collectLocalAudioSourcesForDelete(ctx, tx, id, deleted.Filename)
+		localSources, err = collectLocalAudioSources(ctx, tx, id, deleted.Filename)
 		if err != nil {
 			return fmt.Errorf("collect local audio sources on delete: %w", err)
 		}

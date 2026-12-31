@@ -148,7 +148,7 @@ func (db *DB) DeleteAudioTranscriptionForActor(ctx context.Context, id string, u
 	}
 	var localSources []localAudioSource
 	if deleted.AudioS3Key == "" {
-		localSources, err = collectLocalAudioSourcesForDelete(ctx, tx, id, deleted.Filename)
+		localSources, err = collectLocalAudioSources(ctx, tx, id, deleted.Filename)
 		if err != nil {
 			return fmt.Errorf("collect local audio sources on delete: %w", err)
 		}

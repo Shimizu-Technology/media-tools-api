@@ -250,20 +250,7 @@ func TestPrepareLocalAudioRetranscriptionForActorPostgres(t *testing.T) {
 			}, &ownerID, nil)
 			retryDone <- err
 		}()
-		for {
-			var blocked bool
-			if err := db.GetContext(raceCtx, &blocked, `SELECT EXISTS(SELECT FROM pg_stat_activity WHERE datname = current_database() AND $1::integer = ANY(pg_blocking_pids(pid)))`, pid); err != nil {
-				t.Fatal(err)
-			}
-			if blocked {
-				break
-			}
-			select {
-			case err := <-retryDone:
-				t.Fatalf("retry did not wait for source row lock: %v", err)
-			case <-time.After(5 * time.Millisecond):
-			}
-		}
+		waitForFixtureLock(t, raceCtx, db, pid, retryDone)
 		if err := lockTx.Rollback(); err != nil {
 			t.Fatal(err)
 		}

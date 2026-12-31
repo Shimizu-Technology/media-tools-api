@@ -2,7 +2,6 @@ package database
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -148,23 +147,6 @@ func TestIsAutomaticOrTitleOnlyAudioSummaryPayload(t *testing.T) {
 	}
 	if !isAutomaticOrTitleOnlyAudioSummaryPayload([]byte(`{"title_only":true}`)) {
 		t.Fatal("title_only=true should be detected")
-	}
-}
-
-func TestMarshalAudioTranscriptionJobPayload(t *testing.T) {
-	raw, err := marshalAudioTranscriptionJobPayload("audio-123", "/tmp/file.wav", "", "Memo.wav")
-	if err != nil {
-		t.Fatalf("marshalAudioTranscriptionJobPayload: %v", err)
-	}
-	var decoded map[string]string
-	if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
-		t.Fatalf("unmarshal payload: %v", err)
-	}
-	if decoded["audio_id"] != "audio-123" ||
-		decoded["temp_file_path"] != "/tmp/file.wav" ||
-		decoded["audio_s3_key"] != "" ||
-		decoded["original_name"] != "Memo.wav" {
-		t.Fatalf("unexpected decoded payload: %+v", decoded)
 	}
 }
 
