@@ -92,7 +92,10 @@ match, the closest start and end times can locate a separate but misheard
 interjection. Its word errors still count. If the same words could fill a
 trimmed edge of another speaker's turn, the report marks the result incomplete
 and excludes it from ranking. The same applies when tied timestamps could
-explain a gap. If a gap would remain even with every tied word assigned to
+explain a gap. When an output segment extends into the next excerpt, a tie
+between simultaneous speakers does not shift unmatched words into that
+excerpt unless its timing is closer. A direct word match still counts.
+If a gap would remain even with every tied word assigned to
 that turn, the omission still disqualifies the candidate. Inspect overlapping
 turns manually, especially with identical timing, repeated phrases or missing
 speaker labels.

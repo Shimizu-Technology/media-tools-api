@@ -2,6 +2,7 @@ package benchmark
 
 import (
 	"math"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -642,5 +643,62 @@ func TestTiedRecognitionErrorsCannotExcuseUnrelatedHole(t *testing.T) {
 	s := ScoreSample(ref, h, Capabilities{}, testScoring)
 	if s.HiddenOmission != 1 || len(s.Disqualify) == 0 {
 		t.Fatalf("even assigning all ambiguous words to A leaves 3–10s missing, got %+v", s)
+	}
+}
+
+func TestTiedTurnsDoNotDonateWordsAcrossABoundary(t *testing.T) {
+	a := Excerpt{End: 10, Speaker: "A", Text: "one two three four"}
+	b := Excerpt{End: 10, Speaker: "B", Text: "hafa adai"}
+	next := Excerpt{Start: 10, End: 12, Speaker: "A", Text: "five six"}
+	for _, turns := range [][]Excerpt{{a, b, next}, {b, a, next}, {next, a, b}} {
+		ref := Reference{DurationSec: 12, Speakers: 2, Excerpts: turns}
+		for _, tc := range []struct {
+			name   string
+			end    float64
+			last   string
+			hidden int
+		}{
+			{"slight drift", 10.1, "five six", 0},
+			{"missing next turn", 12, "", 1},
+			{"closer adjacent speech", 9.95, "fife sicks", 0},
+		} {
+			h := Hypothesis{Segments: []Segment{{End: 10, Speaker: "x", Text: a.Text}, {End: tc.end, Speaker: "y", Text: "hoffa a day"}}}
+			if tc.last != "" {
+				h.Segments = append(h.Segments, Segment{Start: tc.end, End: 12, Speaker: "x", Text: tc.last})
+			}
+			s := ScoreSample(ref, h, Capabilities{Speakers: true}, testScoring)
+			counts, _, _ := allocateCoverage(turns, extractSpeechUnits(h), nil)
+			if tc.hidden == 1 && counts[slices.IndexFunc(turns, func(e Excerpt) bool { return e.Start == 10 })] != 0 {
+				t.Error("unmatched overlapping words filled the missing next turn")
+			}
+			if !s.OverlapUnclear || s.HiddenOmission != tc.hidden || (len(s.Disqualify) > 0) != (tc.hidden > 0) {
+				t.Errorf("%s: hidden=%d unclear=%v disqualified=%v", tc.name, s.HiddenOmission, s.OverlapUnclear, s.Disqualify)
+			}
+		}
+	}
+}
+
+func TestTiedTimingKeepsDirectMatchesAndUnrelatedOmissions(t *testing.T) {
+	a := Excerpt{End: 10, Speaker: "A", Text: "one two three four"}
+	b := Excerpt{End: 10, Speaker: "B", Text: "hafa adai"}
+	next := Excerpt{Start: 10, End: 12, Speaker: "A", Text: "five six"}
+	ref := Reference{DurationSec: 12, Speakers: 2, Excerpts: []Excerpt{a, b, next}}
+	h := Hypothesis{Segments: []Segment{{End: 10, Text: a.Text}, {End: 12, Text: "hoffa a day five six"}}}
+	counts, _, _ := allocateCoverage(ref.Excerpts, extractSpeechUnits(h), nil)
+	if counts[2] != 2 {
+		t.Fatalf("adjacent turn should get only its two matching words, got %v", counts)
+	}
+	s := ScoreSample(ref, h, Capabilities{}, testScoring)
+	if !s.OverlapUnclear || s.HiddenOmission != 0 {
+		t.Fatalf("overlap should require review while adjacent words are present: %+v", s)
+	}
+	// A third simultaneous turn is too far from the tied boundaries
+	// to be explained by the same unresolved segment.
+	ref.Excerpts[2] = Excerpt{Start: 4, End: 6, Speaker: "C", Text: "separate turn"}
+	ref.Speakers = 3
+	h.Segments[1] = Segment{End: 10, Text: "hoffa a day"}
+	s = ScoreSample(ref, h, Capabilities{}, testScoring)
+	if !s.OverlapUnclear || s.HiddenOmission != 1 || len(s.Disqualify) == 0 {
+		t.Fatalf("missing third turn must still disqualify: %+v", s)
 	}
 }

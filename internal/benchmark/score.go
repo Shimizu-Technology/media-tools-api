@@ -457,10 +457,14 @@ func allocateCoverage(excerpts []Excerpt, units []speechUnit, gaps []Span) (word
 		// Do not let flow reassign a word to a simultaneous turn with
 		// no matching text simply to fill that turn's quota. Adjacent
 		// windows remain eligible when a segment crosses a boundary.
+		distance := func(ex Excerpt) float64 {
+			return math.Abs(u.span.Start-ex.Start) + math.Abs(u.span.End-ex.End)
+		}
 		eligible := make([]match, 0, len(matches[i]))
+		var tied []match
 		for _, m := range matches[i] {
 			x := excerpts[m.excerpt]
-			weaker := false
+			weaker, equal := false, false
 			for _, other := range matches[i] {
 				y := excerpts[other.excerpt]
 				if m.affinity > 0 || other.excerpt == m.excerpt || overlaps(x.Start, x.End, y.Start, y.End) == 0 {
@@ -475,27 +479,44 @@ func allocateCoverage(excerpts []Excerpt, units []speechUnit, gaps []Span) (word
 					break
 				}
 				if segmentHits[m.excerpt] == 0 {
-					// Require a better match to both segment boundaries.
-					// An indistinguishable span cannot prove another turn.
-					distance := func(ex Excerpt) float64 {
-						return math.Abs(u.span.Start-ex.Start) + math.Abs(u.span.End-ex.End)
-					}
-					if distance(x) >= distance(y) {
+					delta := distance(x) - distance(y)
+					if delta > 1e-6 {
 						weaker = true
 						break
 					}
+					// Keep looking. A third turn might be a closer match.
+					equal = equal || math.Abs(delta) <= 1e-6
 				}
 			}
-			if !weaker {
+			if weaker {
+				continue
+			}
+			if equal {
+				tied = append(tied, m)
+			} else {
 				eligible = append(eligible, m)
 			}
 		}
-		if len(eligible) == 0 {
-			// No word evidence and tied boundaries. We cannot distinguish
-			// a missing turn from a recognition error automatically.
-			for _, m := range matches[i] {
-				uncertain[m.excerpt].tied = append(uncertain[m.excerpt].tied, u.span)
+		if len(tied) > 0 {
+			// A segment can drift over a boundary. Tied speakers must
+			// not donate all their unrecognized words to the next turn
+			// simply because that turn has no simultaneous competitor.
+			nearest := math.Inf(1)
+			for _, m := range tied {
+				nearest = min(nearest, distance(excerpts[m.excerpt]))
 			}
+			eligible = slices.DeleteFunc(eligible, func(m match) bool {
+				return m.affinity == 0 && distance(excerpts[m.excerpt]) >= nearest-1e-6
+			})
+			if len(eligible) == 0 {
+				for _, m := range tied {
+					if distance(excerpts[m.excerpt]) <= nearest+1e-6 {
+						uncertain[m.excerpt].tied = append(uncertain[m.excerpt].tied, u.span)
+					}
+				}
+			}
+		}
+		if len(eligible) == 0 {
 			matches[i] = nil
 			continue
 		}
