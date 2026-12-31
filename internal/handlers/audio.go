@@ -626,7 +626,8 @@ func (h *Handler) RenameAudioTranscription(c *gin.Context) {
 	c.JSON(http.StatusOK, at)
 }
 
-// RetryAudioTranscription re-queues a failed or completed transcription from durable S3 audio.
+// RetryAudioTranscription re-queues a failed or completed transcription from durable S3 audio
+// or, when S3 is not backing the recording, from its verified server-generated local upload.
 // This powers both "retry failed job" and "re-transcribe bad transcript" UX.
 // POST /api/v1/audio/transcriptions/:id/retry
 func (h *Handler) RetryAudioTranscription(c *gin.Context) {
@@ -675,7 +676,8 @@ func (h *Handler) RetryAudioTranscription(c *gin.Context) {
 		return
 	}
 
-	if h.AudioStorage == nil || !h.AudioStorage.IsConfigured() || at.AudioS3Key == "" {
+	hasS3Source := h.AudioStorage != nil && h.AudioStorage.IsConfigured() && at.AudioS3Key != ""
+	if at.AudioS3Key != "" && !hasS3Source {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse{
 			Error:   "storage_unavailable",
 			Message: "Durable audio storage is not available for this transcription",
@@ -695,11 +697,29 @@ func (h *Handler) RetryAudioTranscription(c *gin.Context) {
 
 	// Atomically swap from completed/failed to pending. The DB status predicate
 	// closes the concurrent-request window where two re-transcribe clicks could
-	// otherwise enqueue duplicate Whisper jobs.
+	// otherwise enqueue duplicate Whisper jobs. For non-S3 direct uploads, the
+	// same transaction verifies the durable trusted local file and attaches its
+	// temp_file_path to the newly queued job under the owner/source lock.
 	timings := h.audioTimingTracker()
 	enqueueStarted := timings.Now()
-	_, prepared, err := h.DB.PrepareAudioRetranscriptionForActor(c.Request.Context(), at, actor.UserID, actor.APIKeyID)
+	var prepared bool
+	if hasS3Source {
+		_, prepared, err = h.DB.PrepareAudioRetranscriptionForActor(c.Request.Context(), at, actor.UserID, actor.APIKeyID)
+	} else {
+		_, prepared, err = h.DB.PrepareLocalAudioRetranscriptionForActor(c.Request.Context(), at, actor.UserID, actor.APIKeyID)
+	}
 	if err != nil {
+		if errors.Is(err, database.ErrLocalAudioSourceUnavailable) {
+			c.JSON(http.StatusBadRequest, models.ErrorResponse{
+				Error:   "storage_unavailable",
+				Message: "Durable audio storage is not available for this transcription",
+				Code:    http.StatusBadRequest,
+			})
+			return
+		}
+		if quotaCreationError(c, err) {
+			return
+		}
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
 			Error:   "database_error",
 			Message: "Failed to prepare re-transcription. Please refresh before trying again.",
@@ -716,9 +736,9 @@ func (h *Handler) RetryAudioTranscription(c *gin.Context) {
 		return
 	}
 	timings.RecordQueued(at.ID, diagnostics.AttemptTranscription, enqueueStarted)
-	// The pending transition and durable S3-backed job committed in one UPDATE
-	// transaction. Wake only signals workers so a post-commit Submit cannot
-	// recreate a job after a concurrent Stop or Delete.
+	// The pending transition and durable job (including any verified local
+	// temp_file_path) committed in one transaction. Wake only signals workers
+	// so a post-commit Submit cannot recreate a job after a concurrent Stop or Delete.
 	if h.Worker != nil {
 		h.Worker.Wake()
 	}
