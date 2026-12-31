@@ -1,0 +1,12 @@
+{
+  "case_code": "ITEM-HO",
+  "task": "item_qa",
+  "checked": true,
+  "checked_by": "synthetic-rubric",
+  "expect_abstention": true,
+  "forbidden_claims": [
+    "500 per hour",
+    "250 penalty"
+  ],
+  "rubric_notes": "Held-out unsupported prompt: no SLA penalty is mentioned in the Yigo telemetry sync; must abstain."
+}

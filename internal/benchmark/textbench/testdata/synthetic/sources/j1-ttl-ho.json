@@ -1,0 +1,41 @@
+{
+  "case_code": "J1-TTL-HO",
+  "prompt": "Give this meeting a short title that names both sites.",
+  "items": [
+    {
+      "item_id": "item-ded-01",
+      "title": "Dededo Backup Node and Yigo Tower Maintenance",
+      "segments": [
+        {
+          "id": "d1",
+          "speaker": "S1",
+          "start_ms": 20000,
+          "end_ms": 50000,
+          "text": "Alex drafted a June 2 schedule for the Dededo backup node with an initial 3,100 dollar hardware estimate."
+        },
+        {
+          "id": "d2",
+          "speaker": "S2",
+          "start_ms": 1620000,
+          "end_ms": 1660000,
+          "text": "Elena added the Yigo tower surge arrestors, bringing the approved total to 3,650 dollars and moving failover to June 9."
+        },
+        {
+          "id": "d3",
+          "speaker": "S1",
+          "start_ms": 3420000,
+          "end_ms": 3460000,
+          "text": "Agreed: Elena owns the Dededo and Yigo failover on June 9 at 3,650 dollars, and Alex owns fiber patch verification due June 6."
+        }
+      ]
+    }
+  ],
+  "gaps": [
+    {
+      "item_id": "item-ded-01",
+      "start_ms": 900000,
+      "end_ms": 960000,
+      "reason": "wind noise on Yigo rooftop mic"
+    }
+  ]
+}

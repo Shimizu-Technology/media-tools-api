@@ -1,0 +1,20 @@
+{
+  "status": "completed",
+  "source_sha256": "74bf7193836929010a2e713b5f58749f490276cd593193ee599aaba786232624",
+  "actual_model": "synthetic-stronger-text",
+  "actual_version": "2026-12-01",
+  "elapsed_ms": 1650,
+  "cost_micro_usd": 3100,
+  "prompt_tokens": 520,
+  "completion_tokens": 120,
+  "output": {
+    "abstained": false,
+    "answer": {
+      "text": "For the Tamuning repeater cutover, Maria owns the work at an approved 4,850 dollars. For the Mangilao UPS upgrade, Devon owns the cutover at an approved 2,950 dollars.",
+      "citations": [
+        "h3",
+        "m3"
+      ]
+    }
+  }
+}

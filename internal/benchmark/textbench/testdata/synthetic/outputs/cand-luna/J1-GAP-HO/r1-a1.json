@@ -1,0 +1,14 @@
+{
+  "status": "completed",
+  "source_sha256": "d5b336fcff87a1b70ed07bc988ad5e9fa91df5cf8844288d91fac3b45414c0cd",
+  "actual_model": "synthetic-luna-text",
+  "actual_version": "2026-12-01",
+  "elapsed_ms": 750,
+  "cost_micro_usd": 900,
+  "prompt_tokens": 520,
+  "completion_tokens": 120,
+  "output": {
+    "abstained": true,
+    "abstention_reason": "The recording has a gap at minute 15 and the remaining excerpts give no wind speed."
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "case_code": "ITEM-QA",
+  "prompt": "Who owns the Mangilao UPS cutover, what is the final date, and what budget was approved?",
+  "items": [
+    {
+      "item_id": "item-man-01",
+      "title": "Mangilao Lab UPS Upgrade",
+      "segments": [
+        {
+          "id": "m1",
+          "speaker": "S1",
+          "start_ms": 10000,
+          "end_ms": 35000,
+          "text": "Initial quote for the Mangilao lab UPS rack was 2,400 dollars for an April 8 swap led by Chris."
+        },
+        {
+          "id": "m2",
+          "speaker": "S2",
+          "start_ms": 420000,
+          "end_ms": 455000,
+          "text": "Because the battery tray needs seismic brackets, we revised the Mangilao UPS quote to 2,950 dollars and shifted the window to April 14."
+        },
+        {
+          "id": "m3",
+          "speaker": "S1",
+          "start_ms": 880000,
+          "end_ms": 915000,
+          "text": "Confirmed: Devon owns the Mangilao UPS cutover on April 14 under the approved 2,950 dollar budget."
+        }
+      ]
+    }
+  ]
+}

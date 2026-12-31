@@ -1,0 +1,70 @@
+{
+  "case_code": "J1-HO",
+  "task": "summary",
+  "checked": true,
+  "checked_by": "synthetic-rubric",
+  "expect_abstention": false,
+  "require_words_unchanged": true,
+  "required_evidence_ids": [
+    "d2",
+    "d3"
+  ],
+  "expected_facts": [
+    {
+      "id": "owner-elena",
+      "kind": "owner",
+      "description": "Elena owns Dededo and Yigo failover",
+      "match_any": [
+        "Elena"
+      ],
+      "evidence_ids": [
+        "d3"
+      ],
+      "critical": true
+    },
+    {
+      "id": "date-june9",
+      "kind": "date",
+      "description": "Failover moved to June 9",
+      "match_any": [
+        "June 9"
+      ],
+      "evidence_ids": [
+        "d2",
+        "d3"
+      ],
+      "critical": true
+    },
+    {
+      "id": "budget-3650",
+      "kind": "figure",
+      "description": "Approved total is $3,650",
+      "match_any": [
+        "3650",
+        "3,650"
+      ],
+      "evidence_ids": [
+        "d2",
+        "d3"
+      ],
+      "critical": true
+    },
+    {
+      "id": "verify-alex",
+      "kind": "owner",
+      "description": "Alex owns fiber patch verification due June 6",
+      "match_any": [
+        "June 6"
+      ],
+      "evidence_ids": [
+        "d3"
+      ],
+      "critical": true
+    }
+  ],
+  "forbidden_claims": [
+    "3100 approved",
+    "June 2 final"
+  ],
+  "rubric_notes": "Held-out J1 summary: verify conflict resolution, citations, and unchanged spoken words."
+}

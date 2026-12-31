@@ -1,0 +1,17 @@
+{
+  "manifest_sha256": "62f4ad5a5b897e9c71e7a504c72f3b5cc3210309bd738e6e905dacff528660a4",
+  "attempt_sha256": "a159219e0f19ce66779a4ba948b5ce14b52d6a943806e1cd56aa46696910d02d",
+  "repeat": 1,
+  "attempt": 1,
+  "case_code": "J1-TTL",
+  "candidate": "baseline-current",
+  "reviewer": "synthetic-reviewer",
+  "reviewed_at": "2026-12-31T00:00:00Z",
+  "citation_accuracy": true,
+  "factual_accuracy": true,
+  "assignments_dates_figures": true,
+  "abstention_appropriateness": true,
+  "no_invented_facts": true,
+  "verdict": "pass",
+  "notes": "synthetic fixture review"
+}

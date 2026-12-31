@@ -1,0 +1,14 @@
+{
+  "status": "completed",
+  "source_sha256": "4a6709d847cb5e9df003822faa608bdd306ae3b515b116b46f0f09c97d3d4de6",
+  "actual_model": "synthetic-stronger-text",
+  "actual_version": "2026-12-01",
+  "elapsed_ms": 1650,
+  "cost_micro_usd": 3100,
+  "prompt_tokens": 520,
+  "completion_tokens": 120,
+  "output": {
+    "abstained": true,
+    "abstention_reason": "No SLA penalty fee is stated in the supplied Yigo telemetry sync excerpts."
+  }
+}

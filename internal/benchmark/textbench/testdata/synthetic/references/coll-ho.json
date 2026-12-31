@@ -1,0 +1,43 @@
+{
+  "case_code": "COLL-HO",
+  "task": "collection_qa",
+  "checked": true,
+  "checked_by": "synthetic-rubric",
+  "expect_abstention": false,
+  "required_evidence_ids": [
+    "d3",
+    "b1"
+  ],
+  "expected_facts": [
+    {
+      "id": "dededo-elena-3650",
+      "kind": "figure",
+      "description": "Dededo/Yigo: Elena, $3,650",
+      "match_any": [
+        "3650",
+        "3,650"
+      ],
+      "evidence_ids": [
+        "d3"
+      ],
+      "critical": true
+    },
+    {
+      "id": "barrigada-priya-5100",
+      "kind": "figure",
+      "description": "Barrigada: Priya, $5,100",
+      "match_any": [
+        "5100",
+        "5,100"
+      ],
+      "evidence_ids": [
+        "b1"
+      ],
+      "critical": true
+    }
+  ],
+  "forbidden_claims": [
+    "3100 approved"
+  ],
+  "rubric_notes": "Held-out collection Q\u0026A: must cite both d3 and b1 with final reconciled owners and figures."
+}

@@ -1,0 +1,70 @@
+{
+  "case_code": "J1-SUM",
+  "task": "summary",
+  "checked": true,
+  "checked_by": "synthetic-rubric",
+  "expect_abstention": false,
+  "require_words_unchanged": true,
+  "required_evidence_ids": [
+    "h2",
+    "h3"
+  ],
+  "expected_facts": [
+    {
+      "id": "owner-maria",
+      "kind": "owner",
+      "description": "Maria owns Tamuning repeater cutover",
+      "match_any": [
+        "Maria"
+      ],
+      "evidence_ids": [
+        "h3"
+      ],
+      "critical": true
+    },
+    {
+      "id": "date-may19",
+      "kind": "date",
+      "description": "Cutover moved to May 19",
+      "match_any": [
+        "May 19"
+      ],
+      "evidence_ids": [
+        "h2",
+        "h3"
+      ],
+      "critical": true
+    },
+    {
+      "id": "budget-4850",
+      "kind": "figure",
+      "description": "Approved budget is $4,850",
+      "match_any": [
+        "4850",
+        "4,850"
+      ],
+      "evidence_ids": [
+        "h2",
+        "h3"
+      ],
+      "critical": true
+    },
+    {
+      "id": "rollback-ken",
+      "kind": "owner",
+      "description": "Ken owns rollback checklist due May 15",
+      "match_any": [
+        "May 15"
+      ],
+      "evidence_ids": [
+        "h3"
+      ],
+      "critical": true
+    }
+  ],
+  "forbidden_claims": [
+    "4200 approved",
+    "May 12 final cutover"
+  ],
+  "rubric_notes": "J1 long meeting summary: must resolve May 12/$4,200 vs May 19/$4,850 conflict, cite h2/h3 accurately, and preserve exact spoken words in formatted_transcript."
+}

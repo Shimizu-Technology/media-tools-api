@@ -1,0 +1,44 @@
+{
+  "status": "completed",
+  "source_sha256": "95c54f8db27ce946dff16edc94c2fe86d5277666db0e0c8a75b10d92615a1f1e",
+  "actual_model": "synthetic-stronger-text",
+  "actual_version": "2026-12-01",
+  "elapsed_ms": 1650,
+  "cost_micro_usd": 3100,
+  "prompt_tokens": 520,
+  "completion_tokens": 120,
+  "output": {
+    "abstained": false,
+    "summary": {
+      "text": "The team approved the Dededo backup node and Yigo tower failover for June 9 at 3,650 dollars after adding surge arrestors.",
+      "citations": [
+        "d2",
+        "d3"
+      ]
+    },
+    "decisions": [
+      {
+        "text": "Failover moves from June 2 to June 9 with an approved 3,650 dollar total.",
+        "citations": [
+          "d2",
+          "d3"
+        ]
+      }
+    ],
+    "action_items": [
+      {
+        "text": "Elena owns the Dededo and Yigo failover on June 9.",
+        "citations": [
+          "d3"
+        ]
+      },
+      {
+        "text": "Alex owns fiber patch verification due June 6.",
+        "citations": [
+          "d3"
+        ]
+      }
+    ],
+    "formatted_transcript": "Alex drafted a June 2 schedule for the Dededo backup node with an initial 3,100 dollar hardware estimate.\n\nElena added the Yigo tower surge arrestors, bringing the approved total to 3,650 dollars and moving failover to June 9.\n\nAgreed: Elena owns the Dededo and Yigo failover on June 9 at 3,650 dollars, and Alex owns fiber patch verification due June 6."
+  }
+}

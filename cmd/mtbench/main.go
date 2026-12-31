@@ -60,6 +60,8 @@ func run(args []string, out, stderr io.Writer) (status int) {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 		defer stop()
 		err = cmdLedger(ctx, args[1:], stdout)
+	case "text":
+		err = cmdText(args[1:], stdout)
 	case "help", "-h", "--help":
 		usage(stdout)
 		return 0
@@ -86,6 +88,7 @@ func usage(w io.Writer) {
   mtbench show    --manifest <path> --pin <sha256> --candidate <id> --sample <code> [--repeat N] [--unseal-heldout]
   mtbench ledger status  --dir <path> --trial <id>
   mtbench ledger recover --dir <path> --trial <id> --reason <text>
+  mtbench text verify|run|show --manifest <path> --pin <sha256> [...]
 `)
 }
 
