@@ -24,7 +24,7 @@ func TestExactTokensEqualAndLexicallyEquivalent(t *testing.T) {
 		t.Fatal("paragraph break only should remain lexically equivalent")
 	}
 	for _, bad := range []string{
-		"Testing this and I’m still testing.\n\nOne, two, three—let’s see!", // dropped comma
+		"Testing this and I’m still testing.\n\nOne, two, three—let’s see!",  // dropped comma
 		"testing this, and I’m still testing.\n\nOne, two, three—let’s see!", // changed case
 		"Testing this, and I'm still testing.\n\nOne, two, three—let’s see!", // changed apostrophe
 		"Testing this, and I’m still testing. One, three, two—let’s see!",    // reordered
