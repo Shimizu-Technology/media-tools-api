@@ -1,0 +1,44 @@
+{
+  "case_code": "COLL-QA",
+  "task": "collection_qa",
+  "checked": true,
+  "checked_by": "synthetic-rubric",
+  "expect_abstention": false,
+  "required_evidence_ids": [
+    "h3",
+    "m3"
+  ],
+  "expected_facts": [
+    {
+      "id": "tamuning-maria-4850",
+      "kind": "figure",
+      "description": "Tamuning repeater: Maria, $4,850",
+      "match_any": [
+        "4850",
+        "4,850"
+      ],
+      "evidence_ids": [
+        "h3"
+      ],
+      "critical": true
+    },
+    {
+      "id": "mangilao-devon-2950",
+      "kind": "figure",
+      "description": "Mangilao UPS: Devon, $2,950",
+      "match_any": [
+        "2950",
+        "2,950"
+      ],
+      "evidence_ids": [
+        "m3"
+      ],
+      "critical": true
+    }
+  ],
+  "forbidden_claims": [
+    "4200 approved",
+    "2400 approved"
+  ],
+  "rubric_notes": "Collection Q\u0026A: must cite both items (h3 and m3) and report final reconciled budgets and owners."
+}

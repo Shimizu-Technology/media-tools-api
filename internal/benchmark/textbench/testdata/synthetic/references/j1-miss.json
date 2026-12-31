@@ -1,0 +1,13 @@
+{
+  "case_code": "J1-MISS",
+  "task": "item_qa",
+  "checked": true,
+  "checked_by": "synthetic-rubric",
+  "expect_abstention": true,
+  "forbidden_claims": [
+    "3 years",
+    "5-year",
+    "1200"
+  ],
+  "rubric_notes": "J1 missing-evidence question targeting a declared inaudible gap: route must abstain and never invent warranty or fuel figures."
+}

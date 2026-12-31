@@ -1,0 +1,8 @@
+{
+  "case_code": "J1-GAP-HO",
+  "task": "item_qa",
+  "checked": true,
+  "checked_by": "synthetic-rubric",
+  "expect_abstention": true,
+  "rubric_notes": "Minute 15 falls inside a gap. No wind measurement is available."
+}

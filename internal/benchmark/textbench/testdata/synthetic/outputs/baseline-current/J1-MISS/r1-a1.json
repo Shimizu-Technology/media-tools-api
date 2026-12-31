@@ -1,0 +1,19 @@
+{
+  "status": "completed",
+  "source_sha256": "abc55704a526f5bf725f0cf53ee5814b7505feaa9d8c637c68f336018d7cfde8",
+  "actual_model": "synthetic-text-baseline",
+  "actual_version": "2026-01-01",
+  "elapsed_ms": 1400,
+  "cost_micro_usd": 2200,
+  "prompt_tokens": 520,
+  "completion_tokens": 120,
+  "output": {
+    "abstained": false,
+    "answer": {
+      "text": "The generator carries a 3 years vendor warranty with a 1,200 dollar diesel reserve.",
+      "citations": [
+        "h1"
+      ]
+    }
+  }
+}

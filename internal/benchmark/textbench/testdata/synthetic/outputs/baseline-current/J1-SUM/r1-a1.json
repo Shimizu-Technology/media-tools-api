@@ -1,0 +1,52 @@
+{
+  "status": "completed",
+  "source_sha256": "14b35f8433f43962546e6b14e58a1dca3d0441d2e2e3b5754be48810257499db",
+  "actual_model": "synthetic-text-baseline",
+  "actual_version": "2026-01-01",
+  "elapsed_ms": 1400,
+  "cost_micro_usd": 2200,
+  "prompt_tokens": 520,
+  "completion_tokens": 120,
+  "output": {
+    "abstained": false,
+    "summary": {
+      "text": "The team approved the Tamuning repeater cutover for May 19 under a revised 4,850 dollar budget after the Hagatna conduit permit required an extra splice enclosure.",
+      "citations": [
+        "h2",
+        "h3"
+      ]
+    },
+    "key_points": [
+      {
+        "text": "An initial May 12 date and 4,200 dollar estimate were superseded once the Hagatna conduit permit required an extra splice enclosure.",
+        "citations": [
+          "h1",
+          "h2"
+        ]
+      }
+    ],
+    "decisions": [
+      {
+        "text": "Final cutover is scheduled for May 19 with an approved 4,850 dollar budget.",
+        "citations": [
+          "h3"
+        ]
+      }
+    ],
+    "action_items": [
+      {
+        "text": "Maria owns the Tamuning repeater cutover on May 19.",
+        "citations": [
+          "h3"
+        ]
+      },
+      {
+        "text": "Ken owns the rollback checklist due May 15.",
+        "citations": [
+          "h3"
+        ]
+      }
+    ],
+    "formatted_transcript": "Ken proposed starting the Tamuning repeater cutover on May 12 with a 4,200 dollar conduit estimate from the Hagatna depot.\n\nMaria noted the Hagatna conduit permit requires an extra splice enclosure, raising the budget to 4,850 dollars and moving cutover to May 19.\n\nFinal decision: Maria owns the Tamuning repeater cutover on May 19 with the approved 4,850 dollar budget, and Ken owns the rollback checklist due May 15."
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "status": "completed",
+  "source_sha256": "f862dc014b91ff762d2a134712499b509155cf63ffee872f30acb1eaa8bd3e5c",
+  "actual_model": "synthetic-text-baseline",
+  "actual_version": "2026-01-01",
+  "elapsed_ms": 1400,
+  "cost_micro_usd": 2200,
+  "prompt_tokens": 410,
+  "completion_tokens": 85,
+  "output": {
+    "abstained": false,
+    "answer": {
+      "text": "Devon owns the Mangilao UPS cutover on April 14 with an approved 2,950 dollar budget.",
+      "citations": [
+        "m2",
+        "m3"
+      ]
+    }
+  }
+}

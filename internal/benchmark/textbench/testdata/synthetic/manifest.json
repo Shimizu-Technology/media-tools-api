@@ -1,0 +1,267 @@
+{
+  "approval_ref": "synthetic text fixture; no live provider approval",
+  "candidates": [
+    {
+      "adapter": "fixture",
+      "id": "baseline-current",
+      "model": "synthetic-text-baseline",
+      "outputs": "outputs/baseline-current",
+      "provider": "synthetic",
+      "retention_check": {
+        "direct_fallback_policy": "not_applicable",
+        "policy_ref": "synthetic-zdr-placeholder",
+        "zero_data_retention_required": true,
+        "zero_data_retention_verified": true
+      },
+      "reviews": "reviews/baseline-current",
+      "role": "baseline",
+      "route": "openrouter",
+      "version": "2026-01-01"
+    },
+    {
+      "adapter": "fixture",
+      "id": "cand-luna",
+      "model": "synthetic-luna-text",
+      "outputs": "outputs/cand-luna",
+      "provider": "synthetic",
+      "retention_check": {
+        "direct_fallback_policy": "not_applicable",
+        "policy_ref": "synthetic-zdr-placeholder",
+        "zero_data_retention_required": true,
+        "zero_data_retention_verified": true
+      },
+      "reviews": "reviews/cand-luna",
+      "role": "candidate",
+      "route": "openrouter",
+      "version": "2026-12-01"
+    },
+    {
+      "adapter": "fixture",
+      "id": "cand-stronger",
+      "model": "synthetic-stronger-text",
+      "outputs": "outputs/cand-stronger",
+      "provider": "synthetic",
+      "retention_check": {
+        "direct_fallback_policy": "not_applicable",
+        "policy_ref": "synthetic-zdr-placeholder",
+        "zero_data_retention_required": true,
+        "zero_data_retention_verified": true
+      },
+      "reviews": "reviews/cand-stronger",
+      "role": "candidate",
+      "route": "openrouter",
+      "version": "2026-12-01"
+    },
+    {
+      "adapter": "unavailable",
+      "id": "cand-direct-unavailable",
+      "model": "",
+      "outputs": "",
+      "provider": "openai-direct",
+      "retention_check": {
+        "direct_fallback_policy": "pending_review",
+        "notes": "direct text fallback retention policy must be verified before any live run",
+        "policy_ref": "pending-lead-review",
+        "zero_data_retention_required": true,
+        "zero_data_retention_verified": false
+      },
+      "role": "unavailable",
+      "route": "openai-direct",
+      "unavailable_reason": "direct route policy check owned by lead; no live calls in offline build",
+      "version": ""
+    }
+  ],
+  "cases": [
+    {
+      "approved": true,
+      "code": "J1-SUM",
+      "destinations": [
+        "baseline-current",
+        "cand-luna",
+        "cand-stronger",
+        "cand-direct-unavailable"
+      ],
+      "group": "J1",
+      "reference_path": "references/j1-sum.json",
+      "reference_sha256": "b7fdb1b61593572ea44cecbb5951a437cad990466fb5f17bd2a468ba0705b9f9",
+      "source_path": "sources/j1-sum.json",
+      "source_sha256": "14b35f8433f43962546e6b14e58a1dca3d0441d2e2e3b5754be48810257499db",
+      "split": "dev",
+      "task": "summary"
+    },
+    {
+      "approved": true,
+      "code": "J1-TTL",
+      "destinations": [
+        "baseline-current",
+        "cand-luna",
+        "cand-stronger",
+        "cand-direct-unavailable"
+      ],
+      "group": "J1",
+      "reference_path": "references/j1-ttl.json",
+      "reference_sha256": "146a82454302bfebc11c2e2f01934e21f95b0fd93f787fd481cb683c0677bd36",
+      "source_path": "sources/j1-ttl.json",
+      "source_sha256": "97164601b6c60b7664d34ae5f1de55c33b8f4aa7e585ea44870b751a40cc26f7",
+      "split": "dev",
+      "task": "title"
+    },
+    {
+      "approved": true,
+      "code": "J1-MISS",
+      "destinations": [
+        "baseline-current",
+        "cand-luna",
+        "cand-stronger",
+        "cand-direct-unavailable"
+      ],
+      "group": "J1",
+      "reference_path": "references/j1-miss.json",
+      "reference_sha256": "4cb00bcb8b3dd87df3ee02ff7016cf6aa752b4505474df0d86f060a5ea2bdf47",
+      "source_path": "sources/j1-miss.json",
+      "source_sha256": "abc55704a526f5bf725f0cf53ee5814b7505feaa9d8c637c68f336018d7cfde8",
+      "split": "dev",
+      "task": "item_qa"
+    },
+    {
+      "approved": true,
+      "code": "J1-HO",
+      "destinations": [
+        "baseline-current",
+        "cand-luna",
+        "cand-stronger",
+        "cand-direct-unavailable"
+      ],
+      "group": "J1",
+      "reference_path": "references/j1-ho.json",
+      "reference_sha256": "f4e1f5a08c2f9633b2fe60dea211df8eaab1077b6d5005495f545f6b277392db",
+      "source_path": "sources/j1-ho.json",
+      "source_sha256": "95c54f8db27ce946dff16edc94c2fe86d5277666db0e0c8a75b10d92615a1f1e",
+      "split": "heldout",
+      "task": "summary"
+    },
+    {
+      "approved": true,
+      "code": "J1-TTL-HO",
+      "destinations": [
+        "baseline-current",
+        "cand-luna",
+        "cand-stronger",
+        "cand-direct-unavailable"
+      ],
+      "group": "J1",
+      "reference_path": "references/j1-ttl-ho.json",
+      "reference_sha256": "482263cda9eadc51638c1cabf8ae1dfbe5f752abc70d14cc06e844f36e48fe34",
+      "source_path": "sources/j1-ttl-ho.json",
+      "source_sha256": "a3546340ded937b2680c53133ee0300be240de3f6fa44d76ea8e8338447ed253",
+      "split": "heldout",
+      "task": "title"
+    },
+    {
+      "approved": true,
+      "code": "J1-GAP-HO",
+      "destinations": [
+        "baseline-current",
+        "cand-luna",
+        "cand-stronger",
+        "cand-direct-unavailable"
+      ],
+      "group": "J1",
+      "reference_path": "references/j1-gap-ho.json",
+      "reference_sha256": "21d7b89f38258ccbe59204d3973126b47980c0294950093b0247bfd5a5b0c565",
+      "source_path": "sources/j1-gap-ho.json",
+      "source_sha256": "d5b336fcff87a1b70ed07bc988ad5e9fa91df5cf8844288d91fac3b45414c0cd",
+      "split": "heldout",
+      "task": "item_qa"
+    },
+    {
+      "approved": true,
+      "code": "ITEM-QA",
+      "destinations": [
+        "baseline-current",
+        "cand-luna",
+        "cand-stronger",
+        "cand-direct-unavailable"
+      ],
+      "group": "ITEM",
+      "reference_path": "references/item-qa.json",
+      "reference_sha256": "bd93b90d494178af43bf6dce0d675809e83de9bf73dd7642bb9a016006976f80",
+      "source_path": "sources/item-qa.json",
+      "source_sha256": "f862dc014b91ff762d2a134712499b509155cf63ffee872f30acb1eaa8bd3e5c",
+      "split": "dev",
+      "task": "item_qa"
+    },
+    {
+      "approved": true,
+      "code": "ITEM-HO",
+      "destinations": [
+        "baseline-current",
+        "cand-luna",
+        "cand-stronger",
+        "cand-direct-unavailable"
+      ],
+      "group": "ITEM",
+      "reference_path": "references/item-ho.json",
+      "reference_sha256": "74373ae5382dc65d068b29821489c0c3e0c6ca67d17b4a9115fc3ae541ab76e4",
+      "source_path": "sources/item-ho.json",
+      "source_sha256": "4a6709d847cb5e9df003822faa608bdd306ae3b515b116b46f0f09c97d3d4de6",
+      "split": "heldout",
+      "task": "item_qa"
+    },
+    {
+      "approved": true,
+      "code": "COLL-QA",
+      "destinations": [
+        "baseline-current",
+        "cand-luna",
+        "cand-stronger",
+        "cand-direct-unavailable"
+      ],
+      "group": "COLL",
+      "reference_path": "references/coll-qa.json",
+      "reference_sha256": "40e52bf73813072b801b524debbe30c1caee353c1c695fe32a3153af48d9d73f",
+      "source_path": "sources/coll-qa.json",
+      "source_sha256": "74bf7193836929010a2e713b5f58749f490276cd593193ee599aaba786232624",
+      "split": "dev",
+      "task": "collection_qa"
+    },
+    {
+      "approved": true,
+      "code": "COLL-HO",
+      "destinations": [
+        "baseline-current",
+        "cand-luna",
+        "cand-stronger",
+        "cand-direct-unavailable"
+      ],
+      "group": "COLL",
+      "reference_path": "references/coll-ho.json",
+      "reference_sha256": "b78a668d6eb58db5c8cddbac3a56eddcd9bb61d69550830a329a92bcde857f36",
+      "source_path": "sources/coll-ho.json",
+      "source_sha256": "bc413ebcdcb1240f62e030bfe1b0c161aa7691286bc5cbc9769405cd2b93d5de",
+      "split": "heldout",
+      "task": "collection_qa"
+    }
+  ],
+  "evidence": "synthetic",
+  "expires_at": "2099-01-01T00:00:00Z",
+  "max_attempts": 2,
+  "mode": "offline",
+  "repeats": 1,
+  "revision": 1,
+  "schema": 1,
+  "scoring": {
+    "latency_target_ms": 2000,
+    "tie_margin": 2,
+    "weights": {
+      "abstention": 20,
+      "citations": 30,
+      "cost": 5,
+      "facts": 25,
+      "latency": 10,
+      "reliability": 10
+    }
+  },
+  "seed": 20261231,
+  "trial_id": "synthetic-text-route-demo"
+}

@@ -1,0 +1,20 @@
+{
+  "status": "completed",
+  "source_sha256": "bc413ebcdcb1240f62e030bfe1b0c161aa7691286bc5cbc9769405cd2b93d5de",
+  "actual_model": "synthetic-luna-text",
+  "actual_version": "2026-12-01",
+  "elapsed_ms": 750,
+  "cost_micro_usd": 900,
+  "prompt_tokens": 520,
+  "completion_tokens": 120,
+  "output": {
+    "abstained": false,
+    "answer": {
+      "text": "Elena owns the Dededo and Yigo failover at an approved 3,650 dollars, and Priya owns the Barrigada core switch refresh at an approved 5,100 dollars.",
+      "citations": [
+        "d3",
+        "b1"
+      ]
+    }
+  }
+}

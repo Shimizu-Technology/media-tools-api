@@ -1,0 +1,14 @@
+{
+  "status": "completed",
+  "source_sha256": "a3546340ded937b2680c53133ee0300be240de3f6fa44d76ea8e8338447ed253",
+  "actual_model": "synthetic-text-baseline",
+  "actual_version": "2026-01-01",
+  "elapsed_ms": 1400,
+  "cost_micro_usd": 2200,
+  "prompt_tokens": 520,
+  "completion_tokens": 120,
+  "output": {
+    "abstained": false,
+    "title": "Dededo and Yigo failover planning"
+  }
+}
