@@ -14,9 +14,14 @@ import (
 
 const backgroundJobColumns = `
 	id, job_type, resource_id, payload, status, attempts, max_attempts, priority,
-	run_at, locked_by, locked_at, lease_expires_at, started_at,
+	run_at, locked_by, locked_at, lease_expires_at, lease_token, started_at,
 	completed_at, last_error, created_at, updated_at
 `
+
+// InvalidAudioSourcePublicMessage is persisted with processing_stage='invalid_source'
+// atomically inside the leased failure transaction so clients never see a stale
+// unguarded follow-up update.
+const InvalidAudioSourcePublicMessage = "This recording file was not finalized correctly and cannot be transcribed. Retry will not repair it; replace the file with the original recording if available."
 
 var ErrAudioSummaryNotQueueable = errors.New("audio summary is already active or audio is not completed")
 var ErrAudioFormattingNotQueueable = errors.New("transcript formatting is already active or audio is not completed")
@@ -295,7 +300,10 @@ func (db *DB) ClaimBackgroundJob(ctx context.Context, workerID string, lease tim
 	}
 
 	var exhausted []models.BackgroundJob
-	if err := tx.SelectContext(ctx, &exhausted, `UPDATE background_jobs SET status='failed', completed_at=NOW(), last_error='Worker lease expired too many times', locked_by=NULL, locked_at=NULL, lease_expires_at=NULL WHERE status='running' AND lease_expires_at < NOW() AND attempts >= max_attempts AND job_type <> 'account_deletion' RETURNING `+backgroundJobColumns); err != nil {
+	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.job_control', 'expire_exhausted', true)`); err != nil {
+		return nil, err
+	}
+	if err := tx.SelectContext(ctx, &exhausted, `UPDATE background_jobs SET status='failed', completed_at=NOW(), last_error='Worker lease expired too many times', locked_by=NULL, locked_at=NULL, lease_expires_at=NULL, lease_token=NULL WHERE status='running' AND lease_expires_at <= clock_timestamp() AND attempts >= max_attempts AND job_type <> 'account_deletion' RETURNING `+backgroundJobColumns); err != nil {
 		return nil, err
 	}
 	for _, job := range exhausted {
@@ -306,18 +314,21 @@ func (db *DB) ClaimBackgroundJob(ctx context.Context, workerID string, lease tim
 			return nil, err
 		}
 	}
+	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.job_control', '', true)`); err != nil {
+		return nil, err
+	}
 
 	var job models.BackgroundJob
 	err = tx.GetContext(ctx, &job, `
 		SELECT `+backgroundJobColumns+`
 		FROM background_jobs
-		WHERE (priority = 0 OR NOT EXISTS (SELECT 1 FROM background_jobs busy WHERE busy.priority > 0 AND busy.status='running' AND busy.lease_expires_at >= NOW())) AND ((
+		WHERE (priority = 0 OR NOT EXISTS (SELECT 1 FROM background_jobs busy WHERE busy.priority > 0 AND busy.status='running' AND busy.lease_expires_at > clock_timestamp())) AND ((
 			status = 'queued'
 			AND run_at <= NOW()
 			AND attempts < max_attempts
 		) OR (
 			status = 'running'
-			AND lease_expires_at < NOW()
+			AND lease_expires_at <= clock_timestamp()
  AND (attempts < max_attempts OR job_type = 'account_deletion')
 		))
 		ORDER BY CASE WHEN priority=0 THEN 0 ELSE 1 END,
@@ -341,7 +352,8 @@ func (db *DB) ClaimBackgroundJob(ctx context.Context, workerID string, lease tim
 			attempts = attempts + 1,
 			locked_by = $2,
 			locked_at = NOW(),
-			lease_expires_at = NOW() + ($3 * INTERVAL '1 millisecond'),
+			lease_expires_at = clock_timestamp() + ($3 * INTERVAL '1 millisecond'),
+			lease_token = gen_random_uuid(),
 			started_at = COALESCE(started_at, NOW()),
 			last_error = ''
 		WHERE id = $1
@@ -384,24 +396,41 @@ func (db *DB) NextBackgroundJobWake(ctx context.Context) (*time.Time, error) {
 	return &next.Time, nil
 }
 
-// Expired summaries may already be eligible for a new claim. Do not revive
-// or close an expired attempt even if its replacement has not started yet.
-const activeSummaryClaim = ` AND (job_type NOT IN ('audio_summary','summary_generation')
- OR lease_expires_at > clock_timestamp())`
+// Every job type enforces database-clock lease expiry so a stalled worker
+// cannot revive, complete, fail, or requeue a claim after its lease expires.
+const activeJobClaim = ` AND lease_expires_at > clock_timestamp()`
 
 func (db *DB) HeartbeatBackgroundJob(ctx context.Context, jobID, workerID string, lease time.Duration) error {
-	result, err := db.ExecContext(ctx, `
-		UPDATE background_jobs
-		SET lease_expires_at = NOW() + ($3 * INTERVAL '1 millisecond')
-		WHERE id = $1 AND status = 'running' AND locked_by = $2`+activeSummaryClaim,
-		jobID, workerID, lease.Milliseconds(),
-	)
+	return db.HeartbeatBackgroundJobWithLease(ctx, JobLease{JobID: jobID, Owner: workerID}, lease)
+}
+
+func (db *DB) HeartbeatBackgroundJobWithLease(ctx context.Context, lease JobLease, duration time.Duration) error {
+	if lease.JobID == "" || lease.Owner == "" {
+		return ErrJobLeaseLost
+	}
+	var result sql.Result
+	var err error
+	if lease.Token != "" {
+		result, err = db.ExecContext(ctx, `
+			UPDATE background_jobs
+			SET lease_expires_at = clock_timestamp() + ($3 * INTERVAL '1 millisecond')
+			WHERE id = $1 AND status = 'running' AND locked_by = $2 AND lease_token = $4::uuid`+activeJobClaim,
+			lease.JobID, lease.Owner, duration.Milliseconds(), lease.Token,
+		)
+	} else {
+		result, err = db.ExecContext(ctx, `
+			UPDATE background_jobs
+			SET lease_expires_at = clock_timestamp() + ($3 * INTERVAL '1 millisecond')
+			WHERE id = $1 AND status = 'running' AND locked_by = $2`+activeJobClaim,
+			lease.JobID, lease.Owner, duration.Milliseconds(),
+		)
+	}
 	if err != nil {
 		return fmt.Errorf("heartbeat background job: %w", err)
 	}
 	rows, _ := result.RowsAffected()
 	if rows == 0 {
-		return fmt.Errorf("background job lease is no longer owned")
+		return ErrJobLeaseLost
 	}
 	return nil
 }
@@ -411,41 +440,85 @@ func (db *DB) HeartbeatBackgroundJob(ctx context.Context, jobID, workerID string
 // The row stays running so attempts/max-attempts bookkeeping still describes
 // what happened and the normal expired-lease claim path remains authoritative.
 func (db *DB) ExpireBackgroundJobLease(ctx context.Context, jobID, workerID string) error {
-	result, err := db.ExecContext(ctx, `
-		UPDATE background_jobs
-		SET lease_expires_at = NOW() - INTERVAL '1 second',
-			updated_at = NOW()
-		WHERE id = $1 AND status = 'running' AND locked_by = $2`+activeSummaryClaim,
-		jobID, workerID,
-	)
+	return db.ExpireBackgroundJobLeaseWithLease(ctx, JobLease{JobID: jobID, Owner: workerID})
+}
+
+func (db *DB) ExpireBackgroundJobLeaseWithLease(ctx context.Context, lease JobLease) error {
+	if lease.JobID == "" || lease.Owner == "" {
+		return ErrJobLeaseLost
+	}
+	var result sql.Result
+	var err error
+	if lease.Token != "" {
+		result, err = db.ExecContext(ctx, `
+			UPDATE background_jobs
+			SET lease_expires_at = clock_timestamp() - INTERVAL '1 second',
+				updated_at = NOW()
+			WHERE id = $1 AND status = 'running' AND locked_by = $2 AND lease_token = $3::uuid`+activeJobClaim,
+			lease.JobID, lease.Owner, lease.Token,
+		)
+	} else {
+		result, err = db.ExecContext(ctx, `
+			UPDATE background_jobs
+			SET lease_expires_at = clock_timestamp() - INTERVAL '1 second',
+				updated_at = NOW()
+			WHERE id = $1 AND status = 'running' AND locked_by = $2`+activeJobClaim,
+			lease.JobID, lease.Owner,
+		)
+	}
 	if err != nil {
 		return fmt.Errorf("expire background job lease: %w", err)
 	}
 	rows, _ := result.RowsAffected()
 	if rows == 0 {
-		return fmt.Errorf("background job lease is no longer owned")
+		return ErrJobLeaseLost
 	}
 	return nil
 }
 
 func (db *DB) CompleteBackgroundJob(ctx context.Context, jobID, workerID string) error {
-	result, err := db.ExecContext(ctx, `
-		UPDATE background_jobs
-		SET status = 'completed',
-			completed_at = NOW(),
-			locked_by = NULL,
-			locked_at = NULL,
-			lease_expires_at = NULL,
-			last_error = ''
-		WHERE id = $1 AND status = 'running' AND locked_by = $2`+activeSummaryClaim,
-		jobID, workerID,
-	)
+	return db.CompleteBackgroundJobWithLease(ctx, JobLease{JobID: jobID, Owner: workerID})
+}
+
+func (db *DB) CompleteBackgroundJobWithLease(ctx context.Context, lease JobLease) error {
+	if lease.JobID == "" || lease.Owner == "" {
+		return ErrJobLeaseLost
+	}
+	var result sql.Result
+	var err error
+	if lease.Token != "" {
+		result, err = db.ExecContext(ctx, `
+			UPDATE background_jobs
+			SET status = 'completed',
+				completed_at = NOW(),
+				locked_by = NULL,
+				locked_at = NULL,
+				lease_expires_at = NULL,
+				lease_token = NULL,
+				last_error = ''
+			WHERE id = $1 AND status = 'running' AND locked_by = $2 AND lease_token = $3::uuid`+activeJobClaim,
+			lease.JobID, lease.Owner, lease.Token,
+		)
+	} else {
+		result, err = db.ExecContext(ctx, `
+			UPDATE background_jobs
+			SET status = 'completed',
+				completed_at = NOW(),
+				locked_by = NULL,
+				locked_at = NULL,
+				lease_expires_at = NULL,
+				lease_token = NULL,
+				last_error = ''
+			WHERE id = $1 AND status = 'running' AND locked_by = $2`+activeJobClaim,
+			lease.JobID, lease.Owner,
+		)
+	}
 	if err != nil {
 		return fmt.Errorf("complete background job: %w", err)
 	}
 	rows, _ := result.RowsAffected()
 	if rows == 0 {
-		return fmt.Errorf("background job completion lost its lease")
+		return ErrJobLeaseLost
 	}
 	return nil
 }
@@ -460,19 +533,42 @@ func (db *DB) FailBackgroundJob(ctx context.Context, jobID, workerID, message st
 // FailBackgroundJobWithResult reports a committed resource transition. Only
 // that caller can emit the failure webhook, including on the last retry.
 func (db *DB) FailBackgroundJobWithResult(ctx context.Context, jobID, workerID, message string) (bool, error) {
+	return db.failBackgroundJob(ctx, JobLease{JobID: jobID, Owner: workerID}, message, true)
+}
+
+// FailBackgroundJobWithLease authenticates the per-claim lease token and
+// rejects any worker that lost ownership, including when the job already
+// failed under another control path or was superseded by a replacement.
+func (db *DB) FailBackgroundJobWithLease(ctx context.Context, lease JobLease, message string) (bool, error) {
+	return db.failBackgroundJob(ctx, lease, message, false)
+}
+
+func (db *DB) failBackgroundJob(ctx context.Context, lease JobLease, message string, allowAlreadyFailed bool) (bool, error) {
+	if lease.JobID == "" || lease.Owner == "" {
+		return false, ErrJobLeaseLost
+	}
 	tx, err := db.BeginTxx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
 	var job models.BackgroundJob
-	err = tx.GetContext(ctx, &job, `UPDATE background_jobs SET status='failed', completed_at=NOW(), locked_by=NULL, locked_at=NULL, lease_expires_at=NULL, last_error=$3 WHERE id=$1 AND status='running' AND locked_by=$2`+activeSummaryClaim+` RETURNING `+backgroundJobColumns, jobID, workerID, message)
-	if errors.Is(err, sql.ErrNoRows) {
-		var status string
-		if e := tx.GetContext(ctx, &status, `SELECT status FROM background_jobs WHERE id=$1`, jobID); e == nil && status == "failed" {
-			return false, nil
+	if lease.Token != "" {
+		if _, err := tx.ExecContext(ctx, `SELECT set_config('app.job_lease_token', $1, true)`, lease.Token); err != nil {
+			return false, err
 		}
-		return false, fmt.Errorf("background job failure lost its lease")
+		err = tx.GetContext(ctx, &job, `UPDATE background_jobs SET status='failed', completed_at=NOW(), locked_by=NULL, locked_at=NULL, lease_expires_at=NULL, lease_token=NULL, last_error=$3 WHERE id=$1 AND status='running' AND locked_by=$2 AND lease_token=$4::uuid`+activeJobClaim+` RETURNING `+backgroundJobColumns, lease.JobID, lease.Owner, message, lease.Token)
+	} else {
+		err = tx.GetContext(ctx, &job, `UPDATE background_jobs SET status='failed', completed_at=NOW(), locked_by=NULL, locked_at=NULL, lease_expires_at=NULL, lease_token=NULL, last_error=$3 WHERE id=$1 AND status='running' AND locked_by=$2`+activeJobClaim+` RETURNING `+backgroundJobColumns, lease.JobID, lease.Owner, message)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		if allowAlreadyFailed {
+			var status string
+			if e := tx.GetContext(ctx, &status, `SELECT status FROM background_jobs WHERE id=$1`, lease.JobID); e == nil && status == "failed" {
+				return false, nil
+			}
+		}
+		return false, ErrJobLeaseLost
 	}
 	if err != nil {
 		return false, err
@@ -498,21 +594,53 @@ func (db *DB) RequeueBackgroundJob(
 	delay time.Duration,
 	resetAttempts bool,
 ) error {
+	return db.RequeueBackgroundJobWithLease(ctx, JobLease{JobID: jobID, Owner: workerID}, message, delay, resetAttempts)
+}
+
+func (db *DB) RequeueBackgroundJobWithLease(
+	ctx context.Context,
+	lease JobLease,
+	message string,
+	delay time.Duration,
+	resetAttempts bool,
+) error {
+	if lease.JobID == "" || lease.Owner == "" {
+		return ErrJobLeaseLost
+	}
 	if delay < 0 {
 		delay = 0
 	}
-	result, err := db.ExecContext(ctx, `
-		UPDATE background_jobs
-		SET status = 'queued',
-			run_at = NOW() + ($3 * INTERVAL '1 millisecond'),
-			attempts = CASE WHEN $5 THEN 0 ELSE attempts END,
-			locked_by = NULL,
-			locked_at = NULL,
-			lease_expires_at = NULL,
-			completed_at = NULL,
-			last_error = $4
-		WHERE id = $1 AND status = 'running' AND locked_by = $2`+activeSummaryClaim,
-		jobID, workerID, delay.Milliseconds(), message, resetAttempts)
+	var result sql.Result
+	var err error
+	if lease.Token != "" {
+		result, err = db.ExecContext(ctx, `
+			UPDATE background_jobs
+			SET status = 'queued',
+				run_at = NOW() + ($3 * INTERVAL '1 millisecond'),
+				attempts = CASE WHEN $5 THEN 0 ELSE attempts END,
+				locked_by = NULL,
+				locked_at = NULL,
+				lease_expires_at = NULL,
+				lease_token = NULL,
+				completed_at = NULL,
+				last_error = $4
+			WHERE id = $1 AND status = 'running' AND locked_by = $2 AND lease_token = $6::uuid`+activeJobClaim,
+			lease.JobID, lease.Owner, delay.Milliseconds(), message, resetAttempts, lease.Token)
+	} else {
+		result, err = db.ExecContext(ctx, `
+			UPDATE background_jobs
+			SET status = 'queued',
+				run_at = NOW() + ($3 * INTERVAL '1 millisecond'),
+				attempts = CASE WHEN $5 THEN 0 ELSE attempts END,
+				locked_by = NULL,
+				locked_at = NULL,
+				lease_expires_at = NULL,
+				lease_token = NULL,
+				completed_at = NULL,
+				last_error = $4
+			WHERE id = $1 AND status = 'running' AND locked_by = $2`+activeJobClaim,
+			lease.JobID, lease.Owner, delay.Milliseconds(), message, resetAttempts)
+	}
 	if err != nil {
 		return fmt.Errorf("requeue background job: %w", err)
 	}
@@ -521,7 +649,7 @@ func (db *DB) RequeueBackgroundJob(
 		return fmt.Errorf("inspect background job retry: %w", err)
 	}
 	if rows == 0 {
-		return fmt.Errorf("background job retry lost its lease")
+		return ErrJobLeaseLost
 	}
 	return nil
 }
@@ -547,7 +675,16 @@ func failJobResource(ctx context.Context, tx *sqlx.Tx, kind, id, message string)
 	case "audio_waveform":
 		query = `UPDATE audio_transcriptions SET waveform_status='failed', waveform=NULL WHERE id=$1 AND $2::text IS NOT NULL`
 	case "audio_transcription":
-		query = `UPDATE audio_transcriptions SET status='failed', processing_stage='failed', processing_progress=100, error_message=$2 WHERE id=$1 AND status IN ('pending','processing','failed')`
+		stage := "failed"
+		if message == InvalidAudioSourcePublicMessage {
+			stage = "invalid_source"
+		}
+		result, err := tx.ExecContext(ctx, `UPDATE audio_transcriptions SET status='failed', processing_stage=$3, processing_progress=100, error_message=$2 WHERE id=$1 AND status IN ('pending','processing')`, id, message, stage)
+		if err != nil {
+			return false, err
+		}
+		n, err := result.RowsAffected()
+		return n > 0, err
 	case "transcript_extraction":
 		query = `UPDATE transcripts SET status='failed', error_message=$2 WHERE id=$1 AND status IN ('pending','processing')`
 	case "summary_generation":

@@ -50,29 +50,71 @@ var ErrSummaryLeaseLost = errors.New("summary dispatch lost its reservation or l
 // ConsumeSummarySlot marks dispatch durably. An interrupted worker might have
 // reached the provider, so retries must not refund or reserve a second slot.
 func (db *DB) ConsumeSummarySlot(ctx context.Context, jobID, workerID string) error {
+	return db.ConsumeSummarySlotWithLease(ctx, JobLease{JobID: jobID, Owner: workerID})
+}
+
+func (db *DB) ConsumeSummarySlotWithLease(ctx context.Context, lease JobLease) error {
 	tx, err := db.BeginTxx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	var marker string
-	err = tx.GetContext(ctx, &marker, `WITH owned AS (
-        SELECT id,payload->'pending_usage' AS slot FROM background_jobs
+	var row struct {
+		Marker string         `db:"slot"`
+		Token  sql.NullString `db:"lease_token"`
+	}
+	if lease.Token != "" {
+		if _, err := tx.ExecContext(ctx, `SELECT set_config('app.job_lease_token', $1, true)`, lease.Token); err != nil {
+			return err
+		}
+		err = tx.GetContext(ctx, &row, `WITH owned AS (
+        SELECT id, payload->'pending_usage' AS slot, lease_token FROM background_jobs
+        WHERE id=$1 AND status='running' AND locked_by=$2 AND lease_token=$3::uuid AND lease_expires_at>clock_timestamp()
+        AND job_type IN ('summary_generation','audio_summary') AND payload ? 'pending_usage' FOR UPDATE)
+        UPDATE background_jobs j SET payload=j.payload-'pending_usage' FROM owned
+        WHERE j.id=owned.id RETURNING owned.slot::text AS slot, owned.lease_token::text AS lease_token`, lease.JobID, lease.Owner, lease.Token)
+	} else {
+		err = tx.GetContext(ctx, &row, `WITH owned AS (
+        SELECT id, payload->'pending_usage' AS slot, lease_token FROM background_jobs
         WHERE id=$1 AND status='running' AND locked_by=$2 AND lease_expires_at>clock_timestamp()
         AND job_type IN ('summary_generation','audio_summary') AND payload ? 'pending_usage' FOR UPDATE)
         UPDATE background_jobs j SET payload=j.payload-'pending_usage' FROM owned
-        WHERE j.id=owned.id RETURNING owned.slot::text`, jobID, workerID)
+        WHERE j.id=owned.id RETURNING owned.slot::text AS slot, owned.lease_token::text AS lease_token`, lease.JobID, lease.Owner)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrSummaryLeaseLost
 	}
 	if err != nil {
 		return err
 	}
+	token := lease.Token
+	if token == "" && row.Token.Valid {
+		token = row.Token.String
+	}
 	// Restore the marker only for the same lease. Normal terminal failure
 	// then returns the slot exactly once, in the queue transaction.
 	modelpolicy.OnRefusal(ctx, func(cleanup context.Context) error {
-		result, err := db.ExecContext(cleanup, `UPDATE background_jobs SET payload=jsonb_set(payload,'{pending_usage}',$3::jsonb)
-            WHERE id=$1 AND status='running' AND locked_by=$2`, jobID, workerID, marker)
+		rtx, err := db.BeginTxx(cleanup, nil)
+		if err != nil {
+			return err
+		}
+		defer rtx.Rollback()
+		if _, err := rtx.ExecContext(cleanup, `SELECT set_config('app.job_control', 'usage_refund', true)`); err != nil {
+			return err
+		}
+		if token != "" {
+			if _, err := rtx.ExecContext(cleanup, `SELECT set_config('app.job_lease_token', $1, true)`, token); err != nil {
+				return err
+			}
+		}
+		var result sql.Result
+		if token != "" {
+			result, err = rtx.ExecContext(cleanup, `UPDATE background_jobs SET payload=jsonb_set(payload,'{pending_usage}',$3::jsonb)
+            WHERE id=$1 AND status='running' AND locked_by=$2 AND lease_token=$4::uuid`, lease.JobID, lease.Owner, row.Marker, token)
+		} else {
+			result, err = rtx.ExecContext(cleanup, `UPDATE background_jobs SET payload=jsonb_set(payload,'{pending_usage}',$3::jsonb)
+            WHERE id=$1 AND status='running' AND locked_by=$2`, lease.JobID, lease.Owner, row.Marker)
+		}
 		if err != nil {
 			return err
 		}
@@ -83,7 +125,7 @@ func (db *DB) ConsumeSummarySlot(ctx context.Context, jobID, workerID string) er
 		if n != 1 {
 			return ErrSummaryLeaseLost
 		}
-		return nil
+		return rtx.Commit()
 	})
 	return commitUsage(ctx, tx)
 }

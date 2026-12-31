@@ -195,7 +195,8 @@ func (db *DB) CompleteAudioTranscriptionWithSegments(ctx context.Context, audio 
 			quality_warning = $11, omitted_ranges = $12,
 			formatted_transcript_text = $13, formatting_status = $14,
 			formatting_model = $15, formatting_version = $16,
-			formatting_error_message = $17
+			formatting_error_message = $17,
+			source_revision = source_revision + 1
 		WHERE id = $1 AND status IN ('pending', 'processing')`,
 		audio.ID,
 		audio.Duration,

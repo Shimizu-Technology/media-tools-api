@@ -271,9 +271,34 @@ func (db *DB) ListTranscripts(ctx context.Context, params models.TranscriptListP
 	return transcripts, total, nil
 }
 
-// DeleteTranscript removes a transcript by ID.
+// DeleteTranscript removes a transcript by ID and revokes active jobs.
 func (db *DB) DeleteTranscript(ctx context.Context, id string) error {
-	result, err := db.ExecContext(ctx, `DELETE FROM transcripts WHERE id = $1`, id)
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin transcript delete: %w", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.job_control', 'delete', true)`); err != nil {
+		return fmt.Errorf("configure transcript delete control: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE background_jobs
+		SET status = 'failed',
+			completed_at = NOW(),
+			locked_by = NULL,
+			locked_at = NULL,
+			lease_expires_at = NULL,
+			lease_token = NULL,
+			last_error = 'Resource was deleted.'
+		WHERE status IN ('queued', 'running')
+		  AND (
+			(job_type = 'transcript_extraction' AND resource_id = $1)
+			OR (job_type = 'summary_generation' AND resource_id IN (SELECT id FROM summaries WHERE transcript_id = $1))
+		  )`, id); err != nil {
+		return fmt.Errorf("revoke transcript jobs on delete: %w", err)
+	}
+	result, err := tx.ExecContext(ctx, `DELETE FROM transcripts WHERE id = $1`, id)
 	if err != nil {
 		return fmt.Errorf("failed to delete transcript: %w", err)
 	}
@@ -281,7 +306,10 @@ func (db *DB) DeleteTranscript(ctx context.Context, id string) error {
 	if rows == 0 {
 		return fmt.Errorf("transcript not found")
 	}
-	return nil
+	if _, err := tx.ExecContext(ctx, `DELETE FROM media_segments WHERE item_type = 'transcript' AND item_id = $1`, id); err != nil {
+		return fmt.Errorf("delete transcript segments: %w", err)
+	}
+	return tx.Commit()
 }
 
 // --- Summary Operations ---
@@ -941,55 +969,9 @@ func (db *DB) FailAudioTranscriptionAfterProcessingError(
 	ctx context.Context,
 	id, backgroundJobID, workerID, message string,
 ) (bool, error) {
-	tx, err := db.BeginTxx(ctx, nil)
-	if err != nil {
-		return false, fmt.Errorf("begin audio transcription persistence failure: %w", err)
-	}
-	defer tx.Rollback()
-
-	jobResult, err := tx.ExecContext(ctx, `
-		UPDATE background_jobs
-		SET status = 'failed',
-			completed_at = NOW(),
-			locked_by = NULL,
-			locked_at = NULL,
-			lease_expires_at = NULL,
-			last_error = $4
-		WHERE id = $2
-		  AND resource_id = $1
-		  AND status = 'running'
-		  AND locked_by = $3`, id, backgroundJobID, workerID, message)
-	if err != nil {
-		return false, fmt.Errorf("fail audio transcription background job: %w", err)
-	}
-	jobRows, err := jobResult.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("inspect audio transcription background job failure: %w", err)
-	}
-	if jobRows == 0 {
-		return false, nil
-	}
-
-	audioResult, err := tx.ExecContext(ctx, `
-		UPDATE audio_transcriptions AS audio
-		SET status = 'failed', error_message = $2,
-			processing_stage = 'failed', processing_progress = 100
-		WHERE audio.id = $1
-		  AND audio.status IN ('pending', 'processing')`, id, message)
-	if err != nil {
-		return false, fmt.Errorf("mark audio transcription persistence failure: %w", err)
-	}
-	audioRows, err := audioResult.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("inspect audio transcription persistence failure: %w", err)
-	}
-	if audioRows == 0 {
-		return false, nil
-	}
-	if err := tx.Commit(); err != nil {
-		return false, fmt.Errorf("commit audio transcription persistence failure: %w", err)
-	}
-	return true, nil
+	return db.FailAudioTranscriptionAfterProcessingErrorWithLease(
+		ctx, JobLease{JobID: backgroundJobID, Owner: workerID}, id, message,
+	)
 }
 
 // UpdateAudioProcessing updates processing stage/progress without changing transcript payload.
@@ -1213,9 +1195,33 @@ func (db *DB) SearchAudioTranscriptions(ctx context.Context, params models.Audio
 	return results, total, nil
 }
 
-// DeleteAudioTranscription removes an audio transcription by ID.
+// DeleteAudioTranscription removes an audio transcription by ID and revokes
+// any active background jobs so late workers cannot publish or notify.
 func (db *DB) DeleteAudioTranscription(ctx context.Context, id string) error {
-	result, err := db.ExecContext(ctx, `DELETE FROM audio_transcriptions WHERE id = $1`, id)
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin audio transcription delete: %w", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.job_control', 'delete', true)`); err != nil {
+		return fmt.Errorf("configure audio delete control: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE background_jobs
+		SET status = 'failed',
+			completed_at = NOW(),
+			locked_by = NULL,
+			locked_at = NULL,
+			lease_expires_at = NULL,
+			lease_token = NULL,
+			last_error = 'Resource was deleted.'
+		WHERE resource_id = $1
+		  AND job_type IN ('audio_transcription', 'audio_summary', 'audio_transcript_formatting', 'audio_waveform')
+		  AND status IN ('queued', 'running')`, id); err != nil {
+		return fmt.Errorf("revoke audio jobs on delete: %w", err)
+	}
+	result, err := tx.ExecContext(ctx, `DELETE FROM audio_transcriptions WHERE id = $1`, id)
 	if err != nil {
 		return fmt.Errorf("failed to delete audio transcription: %w", err)
 	}
@@ -1223,7 +1229,10 @@ func (db *DB) DeleteAudioTranscription(ctx context.Context, id string) error {
 	if rows == 0 {
 		return fmt.Errorf("audio transcription not found")
 	}
-	return nil
+	if _, err := tx.ExecContext(ctx, `DELETE FROM media_segments WHERE item_type = 'audio' AND item_id = $1`, id); err != nil {
+		return fmt.Errorf("delete audio media segments: %w", err)
+	}
+	return tx.Commit()
 }
 
 // --- PDF Extraction Operations (MTA-17) ---

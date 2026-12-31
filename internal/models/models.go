@@ -348,6 +348,7 @@ type BackgroundJob struct {
 	LockedBy       *string         `json:"locked_by,omitempty" db:"locked_by"`
 	LockedAt       *time.Time      `json:"locked_at,omitempty" db:"locked_at"`
 	LeaseExpiresAt *time.Time      `json:"lease_expires_at,omitempty" db:"lease_expires_at"`
+	LeaseToken     *string         `json:"-" db:"lease_token"`
 	StartedAt      *time.Time      `json:"started_at,omitempty" db:"started_at"`
 	CompletedAt    *time.Time      `json:"completed_at,omitempty" db:"completed_at"`
 	LastError      string          `json:"last_error" db:"last_error"`

@@ -53,7 +53,7 @@ func classifyAudioTimingError(err error, stage string) (diagnostics.Outcome, dia
 	if errors.Is(err, context.Canceled) || errors.Is(err, errAudioStopped) {
 		return diagnostics.OutcomeCancelled, diagnostics.ErrorCancelled
 	}
-	if errors.Is(err, database.ErrUsageClaimLost) || errors.Is(err, database.ErrSummaryLeaseLost) {
+	if errors.Is(err, database.ErrJobLeaseLost) || errors.Is(err, database.ErrUsageClaimLost) || errors.Is(err, database.ErrSummaryLeaseLost) {
 		return diagnostics.OutcomeFailed, diagnostics.ErrorLeaseLost
 	}
 	if modelpolicy.Refused(err) {
@@ -121,7 +121,7 @@ func classifySummaryTimingError(err error) (diagnostics.Outcome, diagnostics.Err
 	if errors.Is(err, context.Canceled) {
 		return diagnostics.OutcomeCancelled, diagnostics.ErrorCancelled
 	}
-	if errors.Is(err, database.ErrSummaryLeaseLost) || errors.Is(err, database.ErrUsageClaimLost) {
+	if errors.Is(err, database.ErrJobLeaseLost) || errors.Is(err, database.ErrSummaryLeaseLost) || errors.Is(err, database.ErrUsageClaimLost) {
 		return diagnostics.OutcomeFailed, diagnostics.ErrorLeaseLost
 	}
 	if modelpolicy.Refused(err) {
