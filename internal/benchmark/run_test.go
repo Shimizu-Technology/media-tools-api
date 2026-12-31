@@ -495,3 +495,25 @@ func TestReportIncludesDuplicateCountsInSummaryAndText(t *testing.T) {
 		t.Fatalf("text report missing duplicate count:\n%s", text.String())
 	}
 }
+
+func TestHeldOutLeaderAlwaysMatchesRanking(t *testing.T) {
+	// Exercise the reporting branch with fabricated scores, without a provider.
+	m := loadFixture(t)
+	m.Evidence = EvidenceLive
+	sample := m.Samples[0].Code
+	refs := map[string]Reference{sample: {Checked: true}}
+	m.Candidates = []Candidate{{ID: "slow", Adapter: AdapterFixture}, {ID: "fast", Adapter: AdapterFixture}}
+	cost := int64(1)
+	slow, fast := 9000.0, 1.0
+	result := func(id string, elapsed *float64) RunResult {
+		return RunResult{Candidate: id, Sample: sample, Status: RunCompleted, Attempts: 1, FirstPass: true,
+			AudioHours: 1, ElapsedSec: elapsed, CostMicro: &cost, Score: &SampleScore{Categories: map[string]float64{CatWords: 100, CatReliable: 100, CatEntities: 100}}}
+	}
+	for range 2 {
+		sr := buildSplit(m, SplitHeldOut, []string{sample}, refs, []RunResult{result("slow", &slow), result("fast", &fast)})
+		if len(sr.Ranking) != 2 || sr.Ranking[0] != "fast" || !strings.HasSuffix(sr.Recommendation, "candidate: fast") {
+			t.Fatalf("ranking %v but report says %q", sr.Ranking, sr.Recommendation)
+		}
+		m.Candidates[0], m.Candidates[1] = m.Candidates[1], m.Candidates[0]
+	}
+}

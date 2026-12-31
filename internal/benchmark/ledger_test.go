@@ -722,3 +722,35 @@ func TestLedgerRecoverDoesNotTruncateOnlyTornFirstLine(t *testing.T) {
 		t.Fatalf("torn first line was truncated before validation: got %q, want %q", string(after), torn)
 	}
 }
+
+func TestApprovalCannotRestartWithMissingJournal(t *testing.T) {
+	m := ledgerManifest(1, 100)
+	l := openTestLedger(t, t.TempDir(), newFakeClock(), m)
+	if _, err := l.Reserve(reserveReq(m, "charged", 1, 100)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(l.journalPath()); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.RegisterManifest(m); !errors.Is(err, ErrLedgerCorrupt) {
+		t.Fatalf("lost journal reopened with fresh cap: %v", err)
+	}
+}
+
+func TestLedgerRejectsDamagedApprovalIndex(t *testing.T) {
+	m := ledgerManifest(1, 100)
+	l := openTestLedger(t, t.TempDir(), newFakeClock(), m)
+	path := l.approvalClaimPath(m.ApprovalRef)
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{string(original) + "{}", strings.Replace(string(original), "test", "wrong", 1)} {
+		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := l.RegisterManifest(m); !errors.Is(err, ErrLedgerCorrupt) {
+			t.Errorf("damaged approval record accepted: %v", err)
+		}
+	}
+}

@@ -215,11 +215,8 @@ func buildSplit(m *Manifest, split string, codes []string, refs map[string]Refer
 		sr.Recommendation = "none: reference excerpts are not all human-checked"
 	default:
 		sr.Recommendation = "none: no candidate is eligible and complete; keep sources recoverable and escalate"
-		for _, cs := range ranked {
-			if cs.Complete {
-				sr.Recommendation = "manual review required before any route decision; leading complete candidate: " + cs.ID
-				break
-			}
+		if len(sr.Ranking) > 0 {
+			sr.Recommendation = "manual review required before any route decision; leading complete candidate: " + sr.Ranking[0]
 		}
 	}
 	return sr

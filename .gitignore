@@ -62,3 +62,4 @@ frontend/.env.local
 benchmark-private/
 *.ledger.jsonl
 *.ledger.lock
+approval-*.claim.json

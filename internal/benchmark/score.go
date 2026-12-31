@@ -2,6 +2,7 @@ package benchmark
 
 import (
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -279,10 +280,16 @@ func hasCompleteWords(seg Segment, segToks []string) bool {
 		if len(toks) == 0 {
 			continue
 		}
-		if w.Start < seg.Start-1e-6 || w.Start > seg.End+1e-6 {
+		if w.Start < seg.Start-1e-6 || w.Start > seg.End+1e-6 || w.End != 0 && (w.End < w.Start || w.End > seg.End+1e-6) {
 			return false
 		}
-		count += len(toks)
+		// An alignment can locate the transcript, never rewrite its words.
+		for _, token := range toks {
+			if count >= len(segToks) || segToks[count] != token {
+				return false
+			}
+			count++
+		}
 	}
 	return count == len(segToks)
 }
@@ -364,29 +371,8 @@ func allocateCoverage(excerpts []Excerpt, h Hypothesis) (wordsByEx []int, spansB
 		need[i] = max(0, int(math.Round(refWords*(duration-gapSeconds)/duration)))
 	}
 
-	type match struct {
-		ex int
-		ov float64
-	}
-	matches := make([][]match, nU)
-	for uIdx, u := range units {
-		for eIdx, ex := range excerpts {
-			if ex.Inaudible {
-				continue
-			}
-			if ok, ov := unitMatchesExcerpt(u, ex); ok {
-				matches[uIdx] = append(matches[uIdx], match{ex: eIdx, ov: ov})
-			}
-		}
-		sort.SliceStable(matches[uIdx], func(i, j int) bool {
-			if matches[uIdx][i].ov != matches[uIdx][j].ov {
-				return matches[uIdx][i].ov > matches[uIdx][j].ov
-			}
-			return matches[uIdx][i].ex < matches[uIdx][j].ex
-		})
-	}
-
-	// Build flow network: 0 = source, 1..nU = units, nU+1..nU+nEx = excerpts, last = sink.
+	// A source edge gives each speech unit its word count. A sink edge
+	// caps the words assigned to an excerpt at its expected count.
 	type edge struct{ to, rev, cap int }
 	sink := 1 + nU + nEx
 	adj := make([][]edge, sink+1)
@@ -396,75 +382,66 @@ func allocateCoverage(excerpts []Excerpt, h Hypothesis) (wordsByEx []int, spansB
 		adj[v] = append(adj[v], edge{to: u, rev: idx, cap: 0})
 		return idx
 	}
+	push := func(from, index, amount int) {
+		e := &adj[from][index]
+		e.cap -= amount
+		adj[e.to][e.rev].cap += amount
+	}
 
-	uSrcEdge := make([]int, nU)
-	for i, u := range units {
-		uSrcEdge[i] = addEdge(0, 1+i, u.words)
+	// Segments arrive in start-time order. Only the furthest end of
+	// previously assigned speech can overlap the next segment. Prefer
+	// turns gaining the most checked time, then the closest timing match.
+	type match struct {
+		excerpt, edge int
+		gain, overlap float64
 	}
-	type ueRef struct{ uIdx, eIdx, edgeIdx int }
-	var ueRefs []ueRef
-	for i := range units {
-		for _, m := range matches[i] {
-			idx := addEdge(1+i, 1+nU+m.ex, units[i].words)
-			ueRefs = append(ueRefs, ueRef{uIdx: i, eIdx: m.ex, edgeIdx: idx})
-		}
-	}
-	eSinkEdge := make([]int, nEx)
+	lastEnd := make([]float64, nEx)
+	toSink := make([]int, nEx)
 	for i := range excerpts {
-		eSinkEdge[i] = addEdge(1+nU+i, sink, need[i])
+		toSink[i] = addEdge(1+nU+i, sink, need[i])
+		lastEnd[i] = excerpts[i].Start
 	}
-
-	// Phase 1: greedy initial flow preferring excerpts not yet covering the unit's span.
-	coveredSoFar := make([][]Span, nEx)
+	fromSource := make([]int, nU)
+	matches := make([][]match, nU)
 	for i, u := range units {
-		srcIdx := uSrcEdge[i]
-		if adj[0][srcIdx].cap == 0 || len(matches[i]) == 0 {
-			continue
-		}
-		// Order matching excerpts by how much new span time this unit adds.
-		order := make([]int, len(matches[i]))
-		for k := range order {
-			order[k] = k
-		}
-		sort.SliceStable(order, func(a, b int) bool {
-			ea, eb := matches[i][order[a]].ex, matches[i][order[b]].ex
-			baseA := unionDuration(excerpts[ea], append([]Span(nil), coveredSoFar[ea]...))
-			addA := unionDuration(excerpts[ea], append(append([]Span(nil), coveredSoFar[ea]...), u.span)) - baseA
-			baseB := unionDuration(excerpts[eb], append([]Span(nil), coveredSoFar[eb]...))
-			addB := unionDuration(excerpts[eb], append(append([]Span(nil), coveredSoFar[eb]...), u.span)) - baseB
-			if math.Abs(addA-addB) > 1e-6 {
-				return addA > addB
-			}
-			return matches[i][order[a]].ov > matches[i][order[b]].ov
-		})
-		for _, k := range order {
-			remU := adj[0][srcIdx].cap
-			if remU == 0 {
-				break
-			}
-			eIdx := matches[i][k].ex
-			sEdge := &adj[1+nU+eIdx][eSinkEdge[eIdx]]
-			if sEdge.cap == 0 {
+		for j, ex := range excerpts {
+			if ex.Inaudible {
 				continue
 			}
-			push := min(remU, sEdge.cap)
-			// Find the unit->excerpt edge.
-			for j := range adj[1+i] {
-				if adj[1+i][j].to == 1+nU+eIdx {
-					adj[0][srcIdx].cap -= push
-					adj[1+i][adj[0][srcIdx].rev].cap += push
-					adj[1+i][j].cap -= push
-					adj[1+nU+eIdx][adj[1+i][j].rev].cap += push
-					sEdge.cap -= push
-					adj[sink][sEdge.rev].cap += push
-					coveredSoFar[eIdx] = append(coveredSoFar[eIdx], u.span)
-					break
-				}
+			if ok, ov := unitMatchesExcerpt(u, ex); ok {
+				gain := overlaps(u.span.Start, u.span.End, lastEnd[j], ex.End)
+				matches[i] = append(matches[i], match{excerpt: j, gain: gain, overlap: ov})
 			}
+		}
+		if len(matches[i]) == 0 {
+			continue
+		}
+		sort.SliceStable(matches[i], func(a, b int) bool {
+			x, y := matches[i][a], matches[i][b]
+			if x.gain != y.gain {
+				return x.gain > y.gain
+			}
+			return x.overlap > y.overlap
+		})
+		fromSource[i] = addEdge(0, 1+i, u.words)
+		for k := range matches[i] {
+			m := &matches[i][k]
+			j := m.excerpt
+			node := 1 + nU + j
+			m.edge = addEdge(1+i, node, u.words)
+			n := min(adj[0][fromSource[i]].cap, adj[node][toSink[j]].cap)
+			if n == 0 {
+				continue
+			}
+			push(0, fromSource[i], n)
+			push(1+i, m.edge, n)
+			push(node, toSink[j], n)
+			lastEnd[j] = max(lastEnd[j], u.span.End)
 		}
 	}
 
-	// Phase 2: DFS augmenting paths to guarantee maximum total word allocation.
+	// Move flexible assignments when an excerpt still needs words that
+	// would otherwise be stranded in a neighbouring turn.
 	var dfs func(v, pushed int, seen []bool) int
 	dfs = func(v, pushed int, seen []bool) int {
 		if v == sink || pushed == 0 {
@@ -477,8 +454,7 @@ func allocateCoverage(excerpts []Excerpt, h Hypothesis) (wordsByEx []int, spansB
 				continue
 			}
 			if tr := dfs(e.to, min(pushed, e.cap), seen); tr > 0 {
-				e.cap -= tr
-				adj[e.to][e.rev].cap += tr
+				push(v, i, tr)
 				return tr
 			}
 		}
@@ -491,33 +467,21 @@ func allocateCoverage(excerpts []Excerpt, h Hypothesis) (wordsByEx []int, spansB
 		}
 	}
 
-	for _, r := range ueRefs {
-		used := units[r.uIdx].words - adj[1+r.uIdx][r.edgeIdx].cap
-		if used > 0 {
-			wordsByEx[r.eIdx] += used
-			spansByEx[r.eIdx] = append(spansByEx[r.eIdx], units[r.uIdx].span)
-		}
-	}
-
-	// Phase 3: assign any surplus words from units whose matching excerpts are
-	// already at expected capacity so extra segments still contribute their span.
 	for i, u := range units {
-		rem := adj[0][uSrcEdge[i]].cap
-		if rem == 0 || len(matches[i]) == 0 {
+		if len(matches[i]) == 0 {
 			continue
 		}
-		bestEx := matches[i][0].ex
-		bestGain := -1.0
-		for _, m := range matches[i] {
-			base := unionDuration(excerpts[m.ex], append([]Span(nil), spansByEx[m.ex]...))
-			gain := unionDuration(excerpts[m.ex], append(append([]Span(nil), spansByEx[m.ex]...), u.span)) - base
-			if gain > bestGain+1e-6 {
-				bestGain = gain
-				bestEx = m.ex
+		for k, m := range matches[i] {
+			used := u.words - adj[1+i][m.edge].cap
+			// Extra words still count for timing, but only on one turn.
+			if k == 0 {
+				used += adj[0][fromSource[i]].cap
+			}
+			if used > 0 {
+				wordsByEx[m.excerpt] += used
+				spansByEx[m.excerpt] = append(spansByEx[m.excerpt], u.span)
 			}
 		}
-		wordsByEx[bestEx] += rem
-		spansByEx[bestEx] = append(spansByEx[bestEx], u.span)
 	}
 	return wordsByEx, spansByEx
 }
@@ -566,6 +530,48 @@ func inaudibleOnlySpeech(ref Reference, h Hypothesis) bool {
 	return false
 }
 
+// Use a shorter reviewer-approved form only when it is present in this
+// excerpt. For example, the single word "2027" can represent the entire
+// checked phrase "twenty twenty seven". Keep the verbatim reference for
+// display and entity checks.
+func scoringExcerpts(ref Reference, h Hypothesis) []Excerpt {
+	exs := slices.Clone(ref.Excerpts)
+	for _, entity := range ref.Entities {
+		if len(entity.Aliases) == 0 {
+			continue
+		}
+		phrase := normalize(entity.Text)
+		if len(phrase) < 2 {
+			continue
+		}
+		for i, ex := range exs {
+			words := normalize(ex.Text)
+			if ex.Inaudible || !contains(words, phrase) {
+				continue
+			}
+			heard := normalize(excerptHypothesisText(h, ex))
+			if contains(heard, phrase) {
+				continue
+			}
+			for _, alias := range entity.Aliases {
+				alt := normalize(alias)
+				if len(alt) >= len(phrase) || !contains(heard, alt) {
+					continue
+				}
+				for j := 0; j+len(phrase) <= len(words); j++ {
+					if slices.Equal(words[j:j+len(phrase)], phrase) {
+						words = slices.Replace(words, j, j+len(phrase), alt...)
+						break
+					}
+				}
+				exs[i].Text = strings.Join(words, " ")
+				break
+			}
+		}
+	}
+	return exs
+}
+
 // ScoreSample scores one completed attempt against its reference. Speed and
 // cost are scored by the runner because they depend on timing and the whole
 // candidate.
@@ -576,9 +582,10 @@ func ScoreSample(ref Reference, h Hypothesis, caps Capabilities, sc Scoring) Sam
 	// Words and coverage over checked excerpts only.
 	var refToks []string
 	hypToks := checkedWords(ref, h)
-	wordsByEx, spansByEx := allocateCoverage(ref.Excerpts, h)
+	excerpts := scoringExcerpts(ref, h)
+	wordsByEx, spansByEx := allocateCoverage(excerpts, h)
 	var represented, speechSeconds float64
-	for i, ex := range ref.Excerpts {
+	for i, ex := range excerpts {
 		if ex.Inaudible {
 			if unionDuration(ex, append([]Span(nil), h.Gaps...)) > 0 {
 				out.DeclaredGaps++

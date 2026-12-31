@@ -416,3 +416,44 @@ func TestWordsInInaudibleOnlySpanDisqualified(t *testing.T) {
 		t.Fatalf("audible excerpt overlapping inaudible span should not be flagged as inaudible-only: %+v", s)
 	}
 }
+
+func TestAlignmentCannotReplaceReturnedWords(t *testing.T) {
+	h := perfectHyp()
+	h.Segments[0].Words = []Word{{W: "we approve the 300 dollar budget", Start: 1, End: 9}}
+	h.Segments[0].Text = "we approve the 900 dollar budget"
+	s := ScoreSample(twoSpeakerRef(), h, Capabilities{}, testScoring)
+	if s.WER == 0 || !strings.Contains(strings.Join(s.Disqualify, " "), "fabricated figure") {
+		t.Fatalf("alignment masked an invented amount: %+v", s)
+	}
+}
+
+// Two timed speakers in the same checked window used to repeatedly copy
+// and sort the entire span history for each successive word.
+func BenchmarkOverlappingCoverage(b *testing.B) {
+	const n = 500
+	text := strings.Repeat("word ", n)
+	ref := []Excerpt{{Start: 0, End: n, Text: text, Speaker: "a"}, {Start: 0, End: n, Text: text, Speaker: "b"}}
+	h := Hypothesis{}
+	for i := range n {
+		for _, speaker := range []string{"x", "y"} {
+			start := float64(i)
+			h.Segments = append(h.Segments, Segment{Text: "word", Start: start, End: start + 1, Speaker: speaker, Words: []Word{{W: "word", Start: start, End: start + 1}}})
+		}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		counts, _ := allocateCoverage(ref, h)
+		if counts[0] != n || counts[1] != n {
+			b.Fatal(counts)
+		}
+	}
+}
+
+func TestSingleSpokenFigureIsNotAnOmission(t *testing.T) {
+	const spoken = "twenty twenty seven"
+	ref := Reference{DurationSec: 3, Excerpts: []Excerpt{{Start: 0, End: 3, Text: spoken}}, Entities: []Entity{{Text: spoken, Aliases: []string{"2027"}}}}
+	s := ScoreSample(ref, Hypothesis{Segments: []Segment{{Start: 0, End: 3, Text: "2027"}}}, Capabilities{}, testScoring)
+	if len(s.Disqualify) != 0 || s.WER != 0 || ref.Excerpts[0].Text != spoken {
+		t.Fatal(s, ref)
+	}
+}

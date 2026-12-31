@@ -77,6 +77,11 @@ report.
 
 ## Checked speech and omissions
 
+A reviewer can list a shorter equivalent on a reference entity. If the
+transcript uses that form in the checked excerpt, the word and coverage
+scores accept it while inspection keeps the verbatim reference. A standalone
+`figure_aliases` entry only exempts that figure from the invented-number check.
+
 Each output word contributes once to WER/entity scoring when it falls inside
 any audible checked excerpt, and each word can support at most one audible
 reference excerpt for coverage. Across exact or partial overlapping speaker
@@ -150,6 +155,10 @@ it returns. Nothing is cached between calls.
   the trial opens. A new manifest revision with a different cap or a different
   `approval_ref` is refused, and a second `trial_id` in the same ledger
   directory cannot reuse the same `approval_ref` to reset the shared cap.
+  Keep each approval claim and its journal together in that private directory.
+  If the claim is damaged or its journal disappears, registration stops.
+  Reconcile recorded spend before restoring the pair from a trusted backup.
+  Moving trials to a fresh directory loses this protection.
 - **Manifest revisions.** Revisions only move forward. A process still
   holding an older revision can't reserve, and reusing a revision number with
   different contents is refused. Spend counts across all revisions of the

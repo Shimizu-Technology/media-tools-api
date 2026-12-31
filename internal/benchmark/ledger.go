@@ -407,47 +407,35 @@ func readApprovalClaim(path string) (*approvalClaim, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var c approvalClaim
-	if err := dec.Decode(&c); err != nil || strings.TrimSpace(c.ApprovalRef) == "" || !idPattern.MatchString(c.Trial) {
+	if err := dec.Decode(&c); err != nil || !json.Valid(raw) || strings.TrimSpace(c.ApprovalRef) == "" || !idPattern.MatchString(c.Trial) {
 		return nil, fmt.Errorf("%w: unreadable approval claim", ErrLedgerCorrupt)
 	}
 	return &c, nil
 }
 
-func writeApprovalClaim(dir, path string, claim approvalClaim) error {
-	raw, err := json.Marshal(claim)
-	if err != nil {
-		return err
-	}
-	raw = append(raw, '\n')
-	tmp, err := os.CreateTemp(dir, ".approval-claim-*")
+// A claim is immutable. If opening the trial is interrupted, keep the
+// partial claim for inspection instead of silently starting a new budget.
+func writeApprovalClaim(dir, path string, claim approvalClaim) (err error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrLedgerUnavailable, err)
 	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if _, err := tmp.Write(raw); err != nil {
-		_ = tmp.Close()
+	defer func() { err = errors.Join(err, f.Close()) }()
+	if err := json.NewEncoder(f).Encode(claim); err != nil {
 		return fmt.Errorf("%w: %v", ErrLedgerUnavailable, err)
 	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
+	if err := f.Sync(); err != nil {
 		return fmt.Errorf("%w: %v", ErrLedgerUnavailable, err)
 	}
-	if err := tmp.Close(); err != nil {
+	// Persist both directory entries (journal and claim) before accepting spend.
+	d, err := os.Open(dir)
+	if err != nil {
 		return fmt.Errorf("%w: %v", ErrLedgerUnavailable, err)
 	}
-	if err := os.Chmod(tmpName, 0o600); err != nil {
+	defer func() { err = errors.Join(err, d.Close()) }()
+	if err := d.Sync(); err != nil {
 		return fmt.Errorf("%w: %v", ErrLedgerUnavailable, err)
 	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return fmt.Errorf("%w: %v", ErrLedgerUnavailable, err)
-	}
-	cleanup = false
 	return nil
 }
 
@@ -464,16 +452,29 @@ func (l *Ledger) findApprovalInJournals(approval string) (string, error) {
 		}
 		f, err := os.Open(filepath.Join(l.dir, name))
 		if err != nil {
-			continue
+			return "", fmt.Errorf("%w: %v", ErrLedgerUnavailable, err)
 		}
 		sc := bufio.NewScanner(f)
 		sc.Buffer(make([]byte, 16*1024), 1024*1024)
 		var r record
-		if sc.Scan() {
-			_ = json.Unmarshal(sc.Bytes(), &r)
+		present := sc.Scan()
+		if err := errors.Join(sc.Err(), f.Close()); err != nil {
+			return "", fmt.Errorf("%w: %v", ErrLedgerUnavailable, err)
 		}
-		_ = f.Close()
-		if r.Type == recOpen && strings.TrimSpace(r.ApprovalRef) == approval && r.Trial != "" && r.Trial != l.trial {
+		if !present {
+			continue
+		} // A status query can create an empty file.
+		if err := json.Unmarshal(sc.Bytes(), &r); err != nil {
+			return "", fmt.Errorf("%w: invalid journal header", ErrLedgerCorrupt)
+		}
+		digest, err := r.computeHash()
+		if err != nil {
+			return "", err
+		}
+		if r.Type != recOpen || r.Seq != 1 || r.Trial+".ledger.jsonl" != name || r.Hash != digest {
+			return "", fmt.Errorf("%w: inconsistent journal header", ErrLedgerCorrupt)
+		}
+		if strings.TrimSpace(r.ApprovalRef) == approval {
 			return r.Trial, nil
 		}
 	}
@@ -513,6 +514,9 @@ func (l *Ledger) RegisterManifest(m *Manifest) (err error) {
 			return err
 		}
 		if claim != nil {
+			if claim.ApprovalRef != approval {
+				return fmt.Errorf("%w: inconsistent approval claim", ErrLedgerCorrupt)
+			}
 			if claim.Trial != l.trial {
 				return fmt.Errorf("%w: approval %q is already bound to trial %q", ErrApprovalConflict, approval, claim.Trial)
 			}
@@ -520,35 +524,29 @@ func (l *Ledger) RegisterManifest(m *Manifest) (err error) {
 				return fmt.Errorf("%w: approval cap %d, manifest %d", ErrCapMismatch, claim.CapMicroUSD, m.Budget.CapMicroUSD)
 			}
 		}
-		if !st.opened {
-			if claim == nil {
-				if owner, err := l.findApprovalInJournals(approval); err != nil {
-					return err
-				} else if owner != "" {
-					return fmt.Errorf("%w: approval %q is already bound to trial %q", ErrApprovalConflict, approval, owner)
-				}
-				if err := writeApprovalClaim(l.dir, claimPath, approvalClaim{
-					ApprovalRef: approval, Trial: l.trial, CapMicroUSD: m.Budget.CapMicroUSD,
-				}); err != nil {
-					return err
-				}
-			}
-			if err := t.append(record{Type: recOpen, CapMicroUSD: m.Budget.CapMicroUSD, ApprovalRef: approval}); err != nil {
-				return err
-			}
-		} else {
+		if st.opened {
 			if strings.TrimSpace(st.approval) != approval {
-				return fmt.Errorf("%w: trial %q is bound to approval %q, manifest has %q", ErrApprovalConflict, l.trial, st.approval, approval)
+				return fmt.Errorf("%w: trial already bound to another approval", ErrApprovalConflict)
 			}
 			if st.capMicro != m.Budget.CapMicroUSD {
 				return fmt.Errorf("%w: ledger %d, manifest %d", ErrCapMismatch, st.capMicro, m.Budget.CapMicroUSD)
 			}
-			if claim == nil {
-				if err := writeApprovalClaim(l.dir, claimPath, approvalClaim{
-					ApprovalRef: approval, Trial: l.trial, CapMicroUSD: st.capMicro,
-				}); err != nil {
-					return err
-				}
+		} else if claim != nil {
+			return fmt.Errorf("%w: approval exists without its trial journal", ErrLedgerCorrupt)
+		}
+		if claim == nil {
+			if owner, err := l.findApprovalInJournals(approval); err != nil {
+				return err
+			} else if owner != "" {
+				return fmt.Errorf("%w: approval already bound to trial %q", ErrApprovalConflict, owner)
+			}
+			if err := writeApprovalClaim(l.dir, claimPath, approvalClaim{ApprovalRef: approval, Trial: l.trial, CapMicroUSD: m.Budget.CapMicroUSD}); err != nil {
+				return err
+			}
+		}
+		if !st.opened {
+			if err := t.append(record{Type: recOpen, CapMicroUSD: m.Budget.CapMicroUSD, ApprovalRef: approval}); err != nil {
+				return err
 			}
 		}
 		switch {
