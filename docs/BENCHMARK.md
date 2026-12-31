@@ -92,17 +92,19 @@ word. If none match, the closest start and end times can locate a misheard
 interjection. Its word errors still count. If the same words could fill a
 trimmed edge of another speaker's turn, the report marks the result incomplete
 and excludes it from ranking. The same applies when tied timestamps could
-explain a gap. When an output segment extends into the next excerpt, a tie
-between simultaneous speakers does not shift unmatched words into that
-excerpt unless its timing is closer. If the segment contains an entire
-tied turn, a longer adjacent excerpt cannot win on timing alone. A direct
-word match still counts. If the next excerpt is at least as close or some
-of its words match that segment, unassigned words may explain a shortfall. They trigger manual
-review only when they could account for the gap. They never earn coverage.
-If a gap would remain even with every plausible word assigned to that turn,
-the omission still disqualifies the candidate. Inspect overlapping
-turns manually, especially with identical timing, repeated phrases or missing
-speaker labels.
+explain a gap.
+
+The scorer compares the sum of the start and end time differences for each
+turn. It allows the same drift per boundary as the coverage check below.
+If the resulting ranges overlap for simultaneous speakers, timing alone
+cannot assign the word. A direct word match still counts. Otherwise, all
+tied turns keep that word for manual review only. An adjacent turn can also
+qualify for review if its timing is at least as close within that allowance
+or other words in the segment match it. Unassigned words earn no coverage.
+The scorer tests each turn independently. If even all its plausible words
+cannot explain a gap, the omission still disqualifies the candidate.
+Inspect overlapping turns manually, especially with identical timing,
+repeated phrases or missing speaker labels.
 
 When complete word-level timestamps are present on a segment, words are
 assigned to the checked windows they fall in. When word-level timestamps are

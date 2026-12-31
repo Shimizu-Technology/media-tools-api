@@ -443,7 +443,7 @@ func BenchmarkOverlappingCoverage(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		counts, _, _ := allocateCoverage(ref, extractSpeechUnits(h), h.Gaps)
+		counts, _, _ := allocateCoverage(ref, extractSpeechUnits(h), h.Gaps, testScoring.TimingToleranceSec)
 		if counts[0] != n || counts[1] != n {
 			b.Fatal(counts)
 		}
@@ -667,7 +667,7 @@ func TestTiedTurnsDoNotDonateWordsAcrossABoundary(t *testing.T) {
 				h.Segments = append(h.Segments, Segment{Start: tc.end, End: 12, Speaker: "x", Text: tc.last})
 			}
 			s := ScoreSample(ref, h, Capabilities{Speakers: true}, testScoring)
-			counts, _, _ := allocateCoverage(turns, extractSpeechUnits(h), nil)
+			counts, _, _ := allocateCoverage(turns, extractSpeechUnits(h), nil, testScoring.TimingToleranceSec)
 			if tc.hidden == 1 && counts[slices.IndexFunc(turns, func(e Excerpt) bool { return e.Start == 10 })] != 0 {
 				t.Error("unmatched overlapping words filled the missing next turn")
 			}
@@ -684,7 +684,7 @@ func TestTiedTimingKeepsDirectMatchesAndUnrelatedOmissions(t *testing.T) {
 	next := Excerpt{Start: 10, End: 12, Speaker: "A", Text: "five six"}
 	ref := Reference{DurationSec: 12, Speakers: 2, Excerpts: []Excerpt{a, b, next}}
 	h := Hypothesis{Segments: []Segment{{End: 10, Text: a.Text}, {End: 12, Text: "hoffa a day five six"}}}
-	counts, _, _ := allocateCoverage(ref.Excerpts, extractSpeechUnits(h), nil)
+	counts, _, _ := allocateCoverage(ref.Excerpts, extractSpeechUnits(h), nil, testScoring.TimingToleranceSec)
 	if counts[2] != 2 {
 		t.Fatalf("adjacent turn should get only its two matching words, got %v", counts)
 	}
@@ -727,7 +727,7 @@ func TestPartlyRecognizedAdjacentTurnWithTiedSpeakers(t *testing.T) {
 				if s.HiddenOmission != 0 || len(s.Disqualify) != 0 || s.WER == 0 || s.OverlapUnclear != (!timed || !separate) {
 					t.Errorf("separate=%v timed=%v hidden=%d unclear=%v WER=%v disqualified=%v", separate, timed, s.HiddenOmission, s.OverlapUnclear, s.WER, s.Disqualify)
 				}
-				counts, _, _ := allocateCoverage(turns, extractSpeechUnits(h), nil)
+				counts, _, _ := allocateCoverage(turns, extractSpeechUnits(h), nil, testScoring.TimingToleranceSec)
 				want := 2
 				if timed {
 					want = 4
@@ -768,6 +768,56 @@ func TestLongAdjacentTurnCannotWinByDurationAlone(t *testing.T) {
 		s = ScoreSample(ref, h, Capabilities{}, testScoring)
 		if !s.OverlapUnclear || s.Categories[CatReliable] >= 100 {
 			t.Errorf("unmatched words cannot prove the longer turn: %+v", s)
+		}
+	}
+}
+
+func TestTieDoesNotGiveCoverageForTrimmedMergedSpeech(t *testing.T) {
+	a := Excerpt{End: 4, Speaker: "A", Text: "one two three four"}
+	b := Excerpt{End: 4, Speaker: "B", Text: "hafa adai"}
+	next := Excerpt{Start: 4, End: 12, Speaker: "A", Text: "five six seven eight"}
+	for _, turns := range [][]Excerpt{{a, b, next}, {next, b, a}} {
+		ref := Reference{DurationSec: 12, Speakers: 2, Excerpts: turns}
+		for _, trim := range []float64{0, 0.001, 0.1, 0.39, 0.4} {
+			for _, separate := range []bool{false, true} {
+				h := Hypothesis{Segments: []Segment{{End: 4, Text: a.Text}}}
+				text := "hoffa a day five six seven eight"
+				if separate {
+					h.Segments = append(h.Segments, Segment{End: 4, Text: b.Text})
+					text = "hoffa a day"
+				}
+				h.Segments = append(h.Segments, Segment{Start: trim, End: 12, Text: text})
+				s := ScoreSample(ref, h, Capabilities{}, testScoring)
+				want := 75.0
+				if separate {
+					want = 50
+				}
+				if s.HiddenOmission != 0 || len(s.Disqualify) != 0 || !s.OverlapUnclear || s.Categories[CatReliable] != want {
+					t.Errorf("trim %.3f separate=%v hidden=%d unclear=%v coverage=%.2f want %.2f", trim, separate, s.HiddenOmission, s.OverlapUnclear, s.Categories[CatReliable], want)
+				}
+			}
+		}
+	}
+}
+
+func TestAmbiguitySurvivesTrailingTrimAndConsecutiveTies(t *testing.T) {
+	for _, split := range []float64{4, 10, 16} {
+		for _, trim := range []float64{0, 0.001, 0.1} {
+			turns := []Excerpt{
+				{End: split, Speaker: "A", Text: "one two"},
+				{Start: split, End: 20, Speaker: "B", Text: "three four"},
+				{Start: split, End: 20, Speaker: "C", Text: "five six"},
+			}
+			// Equal-length passages with drift, or two consecutive tied pairs.
+			if split != 10 {
+				turns = append(turns, Excerpt{End: split, Speaker: "D", Text: "seven eight"})
+			}
+			ref := Reference{DurationSec: 20, Speakers: len(turns), Excerpts: turns}
+			h := Hypothesis{Segments: []Segment{{End: 20 - trim, Text: "wun too tree for fife sicks sevan ate"}}}
+			s := ScoreSample(ref, h, Capabilities{}, testScoring)
+			if !s.OverlapUnclear || s.HiddenOmission != 0 || len(s.Disqualify) != 0 || s.Categories[CatReliable] != 0 {
+				t.Errorf("split %.1f trim %.3f hidden=%d unclear=%v coverage=%.2f", split, trim, s.HiddenOmission, s.OverlapUnclear, s.Categories[CatReliable])
+			}
 		}
 	}
 }

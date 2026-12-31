@@ -518,11 +518,21 @@ func TestHeldOutLeaderAlwaysMatchesRanking(t *testing.T) {
 	}
 }
 
+func TestTrimmedOverlapCannotLeadRanking(t *testing.T) {
+	ref := Reference{DurationSec: 12, Checked: true, Speakers: 2, Excerpts: []Excerpt{
+		{End: 4, Speaker: "A", Text: "one two three four"},
+		{End: 4, Speaker: "B", Text: "hafa adai"},
+		{Start: 4, End: 12, Speaker: "A", Text: "five six seven eight"},
+	}}
+	h := Hypothesis{Segments: []Segment{
+		{End: 4, Speaker: "x", Text: ref.Excerpts[0].Text},
+		{End: 4, Speaker: "y", Text: ref.Excerpts[1].Text},
+		{Start: 0.1, End: 12, Speaker: "x", Text: "hoffa a day"},
+	}}
+	assertUnrankedOverlap(t, ref, ScoreSample(ref, h, Capabilities{Speakers: true}, testScoring))
+}
+
 func TestUnclearOverlapCannotLeadRanking(t *testing.T) {
-	m := loadFixture(t)
-	m.Evidence = EvidenceLive
-	code := m.Samples[0].Code
-	m.Candidates = []Candidate{{ID: "unclear", Adapter: AdapterFixture}}
 	ref := Reference{DurationSec: 10, Checked: true, Speakers: 2, Excerpts: []Excerpt{
 		{Start: 0, End: 10, Speaker: "A", Text: "one two three four"},
 		{Start: 0, End: 10, Speaker: "B", Text: "hafa adai"},
@@ -531,6 +541,15 @@ func TestUnclearOverlapCannotLeadRanking(t *testing.T) {
 		{End: 10, Speaker: "x", Text: "one two three four"},
 		{End: 10, Speaker: "y", Text: "hoffa a day"},
 	}}, Capabilities{Speakers: true}, testScoring)
+	assertUnrankedOverlap(t, ref, score)
+}
+
+func assertUnrankedOverlap(t *testing.T, ref Reference, score SampleScore) {
+	t.Helper()
+	m := loadFixture(t)
+	m.Evidence = EvidenceLive
+	code := m.Samples[0].Code
+	m.Candidates = []Candidate{{ID: "unclear", Adapter: AdapterFixture}}
 	if !score.OverlapUnclear || score.HiddenOmission != 0 || len(score.Disqualify) != 0 {
 		t.Fatalf("expected uncertain overlap, got %+v", score)
 	}

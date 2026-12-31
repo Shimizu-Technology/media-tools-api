@@ -211,6 +211,12 @@ func unionDuration(ex Excerpt, spans []Span) float64 {
 	return covered
 }
 
+const boundaryEpsilon = 1e-6 // floating-point rounding in seconds
+
+func edgeAllowance(ex Excerpt, tolerance float64) float64 {
+	return min(tolerance, (ex.End-ex.Start)/10)
+}
+
 // excerptCoverage distinguishes a missing interval from ordinary recognition
 // errors. Boundary drift affects measured coverage, but a small trim alone
 // does not disqualify a run. Never forgive a missing interior interval.
@@ -242,19 +248,19 @@ func excerptCoverage(ex Excerpt, segSpans []Span, words int, gaps []Span, tolera
 		covered = min(covered, gapSeconds+duration*float64(words)/refWords)
 		return covered, gapSeconds > 0, true
 	}
-	if covered+1e-6 >= duration || words == 0 {
-		return covered, gapSeconds > 0, covered+1e-6 < duration
+	if covered+boundaryEpsilon >= duration || words == 0 {
+		return covered, gapSeconds > 0, covered+boundaryEpsilon < duration
 	}
 	// Allow at most the manifest tolerance and 10% of the excerpt per edge.
 	// Expand only the outer speech boundaries, keeping real gaps in the middle.
-	limit := min(tolerance, duration/10)
-	if first > ex.Start && first-ex.Start <= limit {
+	limit := edgeAllowance(ex, tolerance)
+	if first > ex.Start && first-ex.Start <= limit+boundaryEpsilon {
 		spans = append(spans, Span{Start: ex.Start, End: first})
 	}
-	if last < ex.End && ex.End-last <= limit {
+	if last < ex.End && ex.End-last <= limit+boundaryEpsilon {
 		spans = append(spans, Span{Start: last, End: ex.End})
 	}
-	return covered, gapSeconds > 0, unionDuration(ex, spans)+1e-6 < duration
+	return covered, gapSeconds > 0, unionDuration(ex, spans)+boundaryEpsilon < duration
 }
 
 type speechUnit struct {
@@ -349,45 +355,29 @@ type overlapEvidence struct {
 }
 
 type coverageMatch struct {
-	excerpt, edge, affinity int
-	gain, overlap, distance float64
+	excerpt, edge, affinity        int
+	gain, overlap, distance, drift float64
 }
 
-const boundaryEpsilon = 1e-6
+// A merged segment can straddle a speaker tie and an adjacent turn.
+// Only a word match resolves that ambiguity. Raw distance would favour
+// longer turns and let tiny trims change measured coverage.
+func resolveCoverageTie(eligible, tied []coverageMatch, segmentHits []int, evidence []overlapEvidence, span Span) []coverageMatch {
+	if slices.ContainsFunc(eligible, func(m coverageMatch) bool { return m.affinity > 0 }) {
+		return slices.DeleteFunc(eligible, func(m coverageMatch) bool { return m.affinity == 0 })
+	}
 
-// A segment can drift over a boundary. Only a matching word or closer
-// timing lets another turn take a word from tied simultaneous speakers.
-func resolveCoverageTie(eligible, tied []coverageMatch, segmentHits []int, evidence []overlapEvidence, span Span, excerpts []Excerpt) []coverageMatch {
-	nearest := math.Inf(1)
-	containsTurn := false
+	// Every tied group is plausible independently. The two boundary
+	// distances can each drift by the same allowance as excerptCoverage.
+	// Timing can justify review of an adjacent turn, never award it words.
+	reviewLimit := 0.0
 	for _, m := range tied {
-		nearest = min(nearest, m.distance)
-		// When a segment spans an entire tied turn, distance alone
-		// favours whichever excerpt happens to be longer.
-		ex := excerpts[m.excerpt]
-		if span.Start <= ex.Start+boundaryEpsilon && span.End >= ex.End-boundaryEpsilon {
-			containsTurn = true
-		}
+		evidence[m.excerpt].tied = append(evidence[m.excerpt].tied, span)
+		reviewLimit = max(reviewLimit, m.distance+m.drift)
 	}
-	// Decide whether the word can be assigned before recording uncertainty.
-	// An assigned word must never also explain another turn's shortfall.
-	assigned := eligible[:0]
 	for _, m := range eligible {
-		if m.affinity > 0 || (!containsTurn && m.distance < nearest-boundaryEpsilon) {
-			assigned = append(assigned, m)
-		}
-	}
-	if len(assigned) > 0 {
-		return assigned
-	}
-	// Unassigned words are only evidence for manual review. A partly
-	// recognized adjacent turn could contain substitutions, while a
-	// farther turn without any matching text still has no evidence.
-	for _, group := range [][]coverageMatch{tied, eligible} {
-		for _, m := range group {
-			if m.distance <= nearest+boundaryEpsilon || segmentHits[m.excerpt] > 0 {
-				evidence[m.excerpt].tied = append(evidence[m.excerpt].tied, span)
-			}
+		if segmentHits[m.excerpt] > 0 || m.distance-m.drift <= reviewLimit+boundaryEpsilon {
+			evidence[m.excerpt].tied = append(evidence[m.excerpt].tied, span)
 		}
 	}
 	return nil
@@ -397,7 +387,7 @@ func resolveCoverageTie(eligible, tied []coverageMatch, segmentHits []int, evide
 // reference excerpt using maximum flow, so overlapping speakers cannot share
 // the same tokens and a single segment straddling consecutive checked windows
 // can support both windows proportionally to their expected words.
-func allocateCoverage(excerpts []Excerpt, units []speechUnit, gaps []Span) (wordsByEx []int, spansByEx [][]Span, overlapHints []overlapEvidence) {
+func allocateCoverage(excerpts []Excerpt, units []speechUnit, gaps []Span, tolerance float64) (wordsByEx []int, spansByEx [][]Span, overlapHints []overlapEvidence) {
 	nEx := len(excerpts)
 	wordsByEx = make([]int, nEx)
 	spansByEx = make([][]Span, nEx)
@@ -492,6 +482,7 @@ func allocateCoverage(excerpts []Excerpt, units []speechUnit, gaps []Span) (word
 				matches[i] = append(matches[i], coverageMatch{
 					excerpt: j, gain: gain, overlap: ov, affinity: affinity,
 					distance: math.Abs(u.span.Start-ex.Start) + math.Abs(u.span.End-ex.End),
+					drift:    2 * edgeAllowance(ex, tolerance),
 				})
 			}
 		}
@@ -521,12 +512,13 @@ func allocateCoverage(excerpts []Excerpt, units []speechUnit, gaps []Span) (word
 				}
 				if segmentHits[m.excerpt] == 0 {
 					delta := m.distance - other.distance
-					if delta > boundaryEpsilon {
+					margin := m.drift + other.drift + boundaryEpsilon
+					if delta > margin {
 						weaker = true
 						break
 					}
 					// Keep looking. A third turn might be a closer match.
-					equal = equal || math.Abs(delta) <= boundaryEpsilon
+					equal = equal || math.Abs(delta) <= margin
 				}
 			}
 			if weaker {
@@ -539,7 +531,7 @@ func allocateCoverage(excerpts []Excerpt, units []speechUnit, gaps []Span) (word
 			}
 		}
 		if len(tied) > 0 {
-			eligible = resolveCoverageTie(eligible, tied, segmentHits, overlapHints, u.span, excerpts)
+			eligible = resolveCoverageTie(eligible, tied, segmentHits, overlapHints, u.span)
 		}
 		if len(eligible) == 0 {
 			matches[i] = nil
@@ -739,7 +731,7 @@ func ScoreSample(ref Reference, h Hypothesis, caps Capabilities, sc Scoring) Sam
 	hypToks := checkedWords(ref, h)
 	excerpts := scoringExcerpts(ref, h)
 	units := extractSpeechUnits(h)
-	wordsByEx, spansByEx, overlapHints := allocateCoverage(excerpts, units, h.Gaps)
+	wordsByEx, spansByEx, overlapHints := allocateCoverage(excerpts, units, h.Gaps, sc.TimingToleranceSec)
 	var represented, speechSeconds float64
 	for i, ex := range excerpts {
 		if ex.Inaudible {
@@ -765,11 +757,11 @@ func ScoreSample(ref Reference, h Hypothesis, caps Capabilities, sc Scoring) Sam
 		}
 		if hidden {
 			out.HiddenOmission++
-		} else if alt := overlapHints[i].alternative; len(alt) > 0 && covered+1e-6 < ex.End-ex.Start {
+		} else if alt := overlapHints[i].alternative; len(alt) > 0 && covered+boundaryEpsilon < ex.End-ex.Start {
 			// A timing-only assignment must not borrow the edge tolerance
 			// of another speaker to turn an omission into a ranked result.
 			spans := append(slices.Clone(spansByEx[i]), h.Gaps...)
-			if unionDuration(ex, append(spans, alt...)) > covered+1e-6 {
+			if unionDuration(ex, append(spans, alt...)) > covered+boundaryEpsilon {
 				out.OverlapUnclear = true
 			}
 		}
