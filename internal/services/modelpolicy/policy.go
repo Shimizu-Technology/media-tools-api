@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -114,8 +115,11 @@ type reserveKey struct{}
 
 type dispatchCheckKey struct{}
 
+type dispatchGuardKey struct{}
+
 type reservation struct {
 	once    sync.Once
+	done    atomic.Bool
 	reserve func(context.Context) error
 	err     error
 	undo    func(context.Context) error
@@ -125,6 +129,26 @@ type reservation struct {
 // The callback receives a context with the policy for that specific route.
 func WithReservation(ctx context.Context, reserve func(context.Context) error) context.Context {
 	return context.WithValue(ctx, reserveKey{}, &reservation{reserve: reserve})
+}
+
+// WithDispatchGuard attaches a check that runs before every actual provider
+// dispatch, including retries, fallback routes, and parallel or later chunks.
+// Wrapping a context that already carries a guard runs both in outer-to-inner
+// order. Guards must not hold database locks across provider I/O.
+func WithDispatchGuard(ctx context.Context, guard func(context.Context) error) context.Context {
+	if guard == nil {
+		return ctx
+	}
+	prev, _ := ctx.Value(dispatchGuardKey{}).(func(context.Context) error)
+	if prev == nil {
+		return context.WithValue(ctx, dispatchGuardKey{}, guard)
+	}
+	return context.WithValue(ctx, dispatchGuardKey{}, func(c context.Context) error {
+		if err := prev(c); err != nil {
+			return err
+		}
+		return guard(c)
+	})
 }
 
 // CheckDispatch lets a quota transaction recheck after waiting on row locks.
@@ -148,8 +172,8 @@ func OnRefusal(ctx context.Context, undo func(context.Context) error) {
 	}
 }
 
-// ReserveForDispatch checks each actual route, even a fallback or later chunk.
-// Recheck after waiting for another caller or the database before doing I/O.
+// ReserveForDispatch checks each actual route, even a fallback, retry, or later
+// chunk. Recheck after waiting for another caller or the database before doing I/O.
 func ReserveForDispatch(ctx context.Context, check func() error) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -157,10 +181,18 @@ func ReserveForDispatch(ctx context.Context, check func() error) error {
 	if err := check(); err != nil {
 		return err
 	}
+	guard, _ := ctx.Value(dispatchGuardKey{}).(func(context.Context) error)
+	if guard != nil {
+		if err := guard(ctx); err != nil {
+			return err
+		}
+	}
 	if slot, ok := ctx.Value(reserveKey{}).(*reservation); ok {
+		alreadyReserved := slot.done.Load()
 		first := false
 		slot.once.Do(func() {
 			first = true
+			defer slot.done.Store(true)
 			slot.err = slot.reserve(context.WithValue(ctx, dispatchCheckKey{}, check))
 			if slot.err != nil {
 				return
@@ -172,10 +204,22 @@ func ReserveForDispatch(ctx context.Context, check func() error) error {
 				slot.err = errors.Join(slot.err, slot.undo(cleanup))
 			}
 		})
-		if first || slot.err != nil {
+		if slot.err != nil {
 			return slot.err
 		}
-		return check()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !first {
+			if err := check(); err != nil {
+				return err
+			}
+		}
+		if !alreadyReserved && guard != nil {
+			if err := guard(ctx); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

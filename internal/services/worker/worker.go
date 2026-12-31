@@ -1172,7 +1172,7 @@ func (p *Pool) processTranscript(job Job) error {
 	t.Status = models.StatusProcessing
 
 	durationReserved := false
-	ctx = transcript.WithDurationGuard(job.usageContext(ctx), func(ctx context.Context, seconds float64, preview bool) error {
+	ctx = transcript.WithDurationGuard(p.dispatchContext(ctx, job), func(ctx context.Context, seconds float64, preview bool) error {
 		if preview {
 			return p.db.CheckTranscriptionDuration(ctx, t.UserID, t.APIKeyID, t.ID, seconds, p.usageDefaults)
 		}
@@ -1331,9 +1331,11 @@ func (p *Pool) processSummary(job Job) error {
 	if err != nil {
 		return fmt.Errorf("load transcript evidence: %w", err)
 	}
-	dispatchCtx := ctx
+	var dispatchCtx context.Context
 	if len(payload.PendingUsage) > 0 || len(payload.UsageDispatch) > 0 {
 		dispatchCtx = p.withSummarySlot(ctx, job)
+	} else {
+		dispatchCtx = p.dispatchContext(ctx, job)
 	}
 	result, err := p.summarizer.SummarizeEvidence(
 		dispatchCtx,
@@ -1489,11 +1491,13 @@ func (p *Pool) processAudioSummary(job Job) (retErr error) {
 		Style:       "bullet",
 	}
 	evidence := evidenceservice.ToSummarySegments(segments, at.OriginalName)
-	dispatchCtx := ctx
+	var dispatchCtx context.Context
 	if len(payload.PendingUsage) > 0 || len(payload.UsageDispatch) > 0 {
 		dispatchCtx = p.withSummarySlot(ctx, job)
 	} else if payload.Automatic {
 		dispatchCtx = p.withJobUsage(ctx, job, at.UserID, at.APIKeyID, "summary")
+	} else {
+		dispatchCtx = p.dispatchContext(ctx, job)
 	}
 	result, err := p.summarizer.SummarizeAudioEvidence(dispatchCtx, evidence, options)
 	// On long recordings a model sometimes leaves out the citations a summary must
@@ -1737,7 +1741,7 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 		log.Printf("⏱️  Audio job %s source duration: %.1fs", at.ID, sourceDuration)
 	}
 
-	dispatchCtx := modelpolicy.WithReservation(job.usageContext(ctx), func(ctx context.Context) error {
+	dispatchCtx := modelpolicy.WithReservation(p.dispatchContext(ctx, job), func(ctx context.Context) error {
 		err := p.db.ReserveTranscriptionDuration(ctx, at.UserID, at.APIKeyID, at.ID, sourceDuration, p.usageDefaults)
 		if database.IsUsageCap(err) {
 			if sourceDuration <= 0 {
