@@ -213,11 +213,15 @@ type Pool struct {
 	workers                int
 	instanceID             string
 	leaseDuration          time.Duration
-	db                     *database.DB
-	enqueueBackgroundJob   func(context.Context, string, string, []byte) (bool, error)
-	ensureBackgroundJob    func(context.Context, string, string, []byte) (bool, error)
-	claimBackgroundJob     func(context.Context, string, time.Duration) (*models.BackgroundJob, error)
-	nextBackgroundJobWake  func(context.Context) (*time.Time, error)
+	db                      *database.DB
+	enqueueBackgroundJob    func(context.Context, string, string, []byte) (bool, error)
+	ensureBackgroundJob     func(context.Context, string, string, []byte) (bool, error)
+	claimBackgroundJob      func(context.Context, string, time.Duration) (*models.BackgroundJob, error)
+	nextBackgroundJobWake   func(context.Context) (*time.Time, error)
+	failBackgroundJob       func(context.Context, database.JobLease, string) (database.FailedJobResult, error)
+	failAudioAfterSaveError func(context.Context, database.JobLease, string, string) (*models.AudioTranscription, error)
+	dispatchOverride        func(Job) error
+	notifyWebhook           func(event string, userID, apiKeyID *string, data interface{})
 	claimRetryInitialDelay time.Duration
 	claimRetryMaxDelay     time.Duration
 	leaseRecoveryGrace     time.Duration
@@ -294,6 +298,10 @@ func (p *Pool) NotifyWebhook(event string, userID, apiKeyID *string, data interf
 	if apiKeyID != nil {
 		userID = nil
 	}
+	if p.notifyWebhook != nil {
+		p.notifyWebhook(event, userID, apiKeyID, data)
+		return
+	}
 	if p.webhooks != nil {
 		p.webhookMu.Lock()
 		if p.webhooksClosed {
@@ -355,6 +363,8 @@ func NewPool(workers, queueSize int, db *database.DB, ext transcript.Extractor, 
 		pool.ensureBackgroundJob = db.EnsureBackgroundJob
 		pool.claimBackgroundJob = db.ClaimBackgroundJob
 		pool.nextBackgroundJobWake = db.NextBackgroundJobWake
+		pool.failBackgroundJob = db.FailBackgroundJobWithLeaseSnapshot
+		pool.failAudioAfterSaveError = db.FailAudioTranscriptionAfterProcessingErrorWithLeaseSnapshot
 	}
 	return pool
 }
@@ -1047,7 +1057,7 @@ func (p *Pool) runClaimedJob(workerNumber int, claimed *models.BackgroundJob) {
 				log.Printf("⚠️  Failed to mark account deletion %s failed: %v", job.ID, updateErr)
 			}
 		}
-		if changed, markErr := p.db.FailBackgroundJobWithLease(markCtx, job.lease(), failureMessage); markErr != nil {
+		if result, markErr := p.failDurableJob(markCtx, job.lease(), failureMessage); markErr != nil {
 			if isLeaseLostError(markErr) {
 				timing.Refine(diagnostics.OutcomeFailed, diagnostics.ErrorLeaseLost, false)
 				leaseRecovery.stopSignaling()
@@ -1058,18 +1068,18 @@ func (p *Pool) runClaimedJob(workerNumber int, claimed *models.BackgroundJob) {
 			// Refine preserves a completed, skipped or cancelled outcome.
 			timing.Refine(diagnostics.OutcomeFailed, diagnostics.ErrorNone, false)
 			leaseRecovery.stopSignaling()
-			if changed {
+			if result.Changed {
 				switch job.Type {
 				case JobAudioTranscription:
 					// A provider or save failure must leave the only copy available for retry.
 					if failureMessage == InvalidAudioSourceMessage() && hasLocalAudioSourcePayload(job.Payload) {
 						p.cleanupTerminalLocalAudioSource(markCtx, job.ID, job.QueueID)
 					}
-					p.finishAudioFailure(markCtx, job.ID)
+					p.finishAudioFailure(result.Audio)
 				case JobSummaryGeneration:
-					p.notifySummaryFailure(markCtx, job.ID, failureMessage)
+					p.notifySummaryFailure(result.SummaryFailure)
 				case JobTranscriptExtraction:
-					p.notifyTranscriptFailure(markCtx, job.ID)
+					p.notifyTranscriptFailure(markCtx, result.Transcript)
 				}
 			}
 		}
@@ -1124,6 +1134,9 @@ func (p *Pool) dispatchJob(job Job) (err error) {
 			err = fmt.Errorf("worker panic: %v", recovered)
 		}
 	}()
+	if p.dispatchOverride != nil {
+		return p.dispatchOverride(job)
+	}
 	switch job.Type {
 	case JobTranscriptExtraction:
 		return p.processTranscript(job)
@@ -1235,7 +1248,7 @@ func (p *Pool) processTranscript(job Job) error {
 // Success and failure can both be the last member of a mixed batch. Claim
 // once, independently of any heartbeat that noticed the committed member.
 func (p *Pool) finishBatch(ctx context.Context, batchID *string) {
-	if batchID == nil {
+	if batchID == nil || p.db == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -1250,14 +1263,12 @@ func (p *Pool) finishBatch(ctx context.Context, batchID *string) {
 	}
 }
 
-func (p *Pool) notifyTranscriptFailure(ctx context.Context, id string) {
-	t, err := p.db.GetTranscript(ctx, id)
-	if err != nil {
-		log.Printf("⚠️  Failed to load failed transcript %s for webhook: %v", id, err)
+func (p *Pool) notifyTranscriptFailure(ctx context.Context, snapshot *models.Transcript) {
+	if snapshot == nil {
 		return
 	}
-	p.NotifyWebhook("transcript.failed", t.UserID, t.APIKeyID, t)
-	p.finishBatch(ctx, t.BatchID)
+	p.NotifyWebhook("transcript.failed", snapshot.UserID, snapshot.APIKeyID, snapshot)
+	p.finishBatch(ctx, snapshot.BatchID)
 }
 
 // A worker may have saved a terminal result but exited before closing the
@@ -1275,22 +1286,14 @@ func (j Job) summaryLease() database.SummaryLease {
 	return database.SummaryLease{JobID: j.QueueID, Owner: j.leaseOwner, Token: j.leaseToken}
 }
 
-func (p *Pool) notifySummaryFailure(ctx context.Context, id, message string) {
-	if p.webhooks == nil {
+func (p *Pool) notifySummaryFailure(snapshot *database.SummaryFailureSnapshot) {
+	if snapshot == nil {
 		return
 	}
-	s, err := p.db.GetSummary(ctx, id)
-	if err != nil {
-		log.Printf("Cannot load failed summary %s: %v", id, err)
-		return
-	}
-	t, err := p.db.GetTranscript(ctx, s.TranscriptID)
-	if err != nil {
-		log.Printf("Cannot load transcript for failed summary %s: %v", id, err)
-		return
-	}
-	p.NotifyWebhook("summary.failed", t.UserID, t.APIKeyID, map[string]interface{}{
-		"transcript_id": t.ID, "summary_id": id, "error": message,
+	p.NotifyWebhook("summary.failed", snapshot.UserID, snapshot.APIKeyID, map[string]interface{}{
+		"transcript_id": snapshot.TranscriptID,
+		"summary_id":    snapshot.SummaryID,
+		"error":         snapshot.Error,
 	})
 }
 
@@ -2025,28 +2028,7 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 	updated, err := p.db.CompleteAudioTranscriptionWithSegmentsWithLease(ctx, lease, at, segments)
 	stages.Save = diagnostics.ObservedDuration(time.Since(saveStart))
 	if err != nil {
-		if isLeaseLostError(err) {
-			return err
-		}
-		log.Printf("⚠️  Failed to save audio transcription result and evidence: %v", err)
-		message := "Transcription finished, but Media Tools could not save the result. The original recording is safe. Please retry transcription."
-		if workspace.hasSharedLocalSource() {
-			message = "Transcription finished, but Media Tools could not save the result. Keep your original recording. Retry while the temporary copy is still available."
-		}
-		failed, failErr := p.db.FailAudioTranscriptionAfterProcessingErrorWithLease(
-			ctx, lease, at.ID, message,
-		)
-		if failErr != nil {
-			log.Printf("⚠️  Failed to expose terminal status for audio transcription %s: %v", at.ID, failErr)
-		} else if failed {
-			job.markClosed()
-			log.Printf("Audio %s failed while saving its transcript", at.ID)
-			postCommit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-			defer cancel()
-			p.finishAudioFailure(postCommit, at.ID)
-			return &jobAlreadyFailedError{err: fmt.Errorf("failed to save transcription and evidence: %w", err)}
-		}
-		return fmt.Errorf("failed to save transcription and evidence: %w", err)
+		return p.handleAudioSaveError(ctx, job, at.ID, workspace.hasSharedLocalSource(), err)
 	}
 	if !updated {
 		return errAudioStopped
@@ -3107,19 +3089,62 @@ func publicAudioFailureMessage(err error) string {
 	return genericAudioFailureMessage
 }
 
-// finishAudioFailure runs only after this lease atomically transitioned the
-// job and audio row to failed. The invalid_source stage is persisted inside
-// that same failure transaction, so no unguarded post-commit write is needed.
-func (p *Pool) finishAudioFailure(ctx context.Context, audioID string) {
-	if p.webhooks == nil {
+const durableAudioSaveFailureMessage = "Transcription finished, but Media Tools could not save the result. The original recording is safe. Please retry transcription."
+const localAudioSaveFailureMessage = "Transcription finished, but Media Tools could not save the result. Keep your original recording; without durable storage, retry is only available via the API on the same host while the temporary copy remains, or re-upload the recording."
+
+func (p *Pool) failDurableJob(ctx context.Context, lease database.JobLease, message string) (database.FailedJobResult, error) {
+	if p.failBackgroundJob != nil {
+		return p.failBackgroundJob(ctx, lease, message)
+	}
+	if p.db == nil {
+		return database.FailedJobResult{}, errors.New("background job persistence is not configured")
+	}
+	return p.db.FailBackgroundJobWithLeaseSnapshot(ctx, lease, message)
+}
+
+func (p *Pool) failAudioAfterProcessingError(ctx context.Context, lease database.JobLease, id, message string) (*models.AudioTranscription, error) {
+	if p.failAudioAfterSaveError != nil {
+		return p.failAudioAfterSaveError(ctx, lease, id, message)
+	}
+	if p.db == nil {
+		return nil, errors.New("background job persistence is not configured")
+	}
+	return p.db.FailAudioTranscriptionAfterProcessingErrorWithLeaseSnapshot(ctx, lease, id, message)
+}
+
+func (p *Pool) handleAudioSaveError(ctx context.Context, job Job, audioID string, hasSharedLocalSource bool, saveErr error) error {
+	if isLeaseLostError(saveErr) {
+		return saveErr
+	}
+	log.Printf("⚠️  Failed to save audio transcription result and evidence: %v", saveErr)
+	message := durableAudioSaveFailureMessage
+	if hasSharedLocalSource {
+		message = localAudioSaveFailureMessage
+	}
+	snapshot, failErr := p.failAudioAfterProcessingError(ctx, job.lease(), audioID, message)
+	if failErr != nil {
+		if isLeaseLostError(failErr) {
+			return failErr
+		}
+		log.Printf("⚠️  Failed to expose terminal status for audio transcription %s: %v", audioID, failErr)
+	} else if snapshot != nil {
+		job.markClosed()
+		log.Printf("Audio %s failed while saving its transcript", audioID)
+		p.finishAudioFailure(snapshot)
+		return &jobAlreadyFailedError{err: fmt.Errorf("failed to save transcription and evidence: %w", saveErr)}
+	}
+	return fmt.Errorf("failed to save transcription and evidence: %w", saveErr)
+}
+
+// finishAudioFailure emits the audio.failed webhook using the exact row
+// snapshot committed by this attempt's failure transaction. Never reload the
+// row post-commit: a concurrent retry could have already moved it to another
+// status or failed it with a different error.
+func (p *Pool) finishAudioFailure(snapshot *models.AudioTranscription) {
+	if snapshot == nil {
 		return
 	}
-	at, err := p.db.GetAudioTranscription(ctx, audioID)
-	if err != nil {
-		log.Printf("⚠️  Failed to load failed audio %s for webhook: %v", audioID, err)
-		return
-	}
-	p.NotifyWebhook("audio.failed", at.UserID, at.APIKeyID, at)
+	p.NotifyWebhook("audio.failed", snapshot.UserID, snapshot.APIKeyID, snapshot)
 }
 
 // Only real media suffixes may be removed. filepath.Ext alone would erase a

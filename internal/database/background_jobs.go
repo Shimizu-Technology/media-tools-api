@@ -576,6 +576,27 @@ func completeClaim(ctx context.Context, exec sqlx.ExecerContext, lease JobLease)
 	return nil
 }
 
+// SummaryFailureSnapshot captures the committed summary failure metadata and
+// owning transcript scope inside the failure transaction so post-commit
+// webhook delivery never reloads a mutated or deleted row.
+type SummaryFailureSnapshot struct {
+	SummaryID    string
+	TranscriptID string
+	UserID       *string
+	APIKeyID     *string
+	Error        string
+}
+
+// FailedJobResult reports whether a durable failure transaction transitioned
+// the resource row and carries the exact committed snapshot for post-commit
+// notifications without re-querying the database.
+type FailedJobResult struct {
+	Changed        bool
+	Audio          *models.AudioTranscription
+	Transcript     *models.Transcript
+	SummaryFailure *SummaryFailureSnapshot
+}
+
 // FailBackgroundJob changes both durable work and its visible resource in one
 // transaction. This is also the catch-all for panics and early read failures.
 func (db *DB) FailBackgroundJob(ctx context.Context, jobID, workerID, message string) error {
@@ -586,23 +607,33 @@ func (db *DB) FailBackgroundJob(ctx context.Context, jobID, workerID, message st
 // FailBackgroundJobWithResult reports a committed resource transition. Only
 // that caller can emit the failure webhook, including on the last retry.
 func (db *DB) FailBackgroundJobWithResult(ctx context.Context, jobID, workerID, message string) (bool, error) {
-	return db.failBackgroundJob(ctx, JobLease{JobID: jobID, Owner: workerID}, message, true)
+	result, err := db.failBackgroundJob(ctx, JobLease{JobID: jobID, Owner: workerID}, message, true)
+	return result.Changed, err
 }
 
 // FailBackgroundJobWithLease authenticates the per-claim lease token and
 // rejects any worker that lost ownership, including when the job already
 // failed under another control path or was superseded by a replacement.
 func (db *DB) FailBackgroundJobWithLease(ctx context.Context, lease JobLease, message string) (bool, error) {
+	result, err := db.failBackgroundJob(ctx, lease, message, false)
+	return result.Changed, err
+}
+
+// FailBackgroundJobWithLeaseSnapshot atomically fails the leased job and its
+// resource row and returns the committed snapshot for post-commit failure
+// notifications. It never returns a snapshot if the lease was lost, no
+// resource transitioned, or the transaction rolled back.
+func (db *DB) FailBackgroundJobWithLeaseSnapshot(ctx context.Context, lease JobLease, message string) (FailedJobResult, error) {
 	return db.failBackgroundJob(ctx, lease, message, false)
 }
 
-func (db *DB) failBackgroundJob(ctx context.Context, lease JobLease, message string, allowAlreadyFailed bool) (bool, error) {
+func (db *DB) failBackgroundJob(ctx context.Context, lease JobLease, message string, allowAlreadyFailed bool) (FailedJobResult, error) {
 	if lease.JobID == "" || lease.Owner == "" {
-		return false, ErrJobLeaseLost
+		return FailedJobResult{}, ErrJobLeaseLost
 	}
 	tx, err := db.BeginTxx(ctx, nil)
 	if err != nil {
-		return false, err
+		return FailedJobResult{}, err
 	}
 	defer tx.Rollback()
 	var job models.BackgroundJob
@@ -616,35 +647,35 @@ func (db *DB) failBackgroundJob(ctx context.Context, lease JobLease, message str
 		if allowAlreadyFailed {
 			var status string
 			if e := tx.GetContext(ctx, &status, `SELECT status FROM background_jobs WHERE id=$1`, lease.JobID); e == nil && status == "failed" {
-				return false, nil
+				return FailedJobResult{}, nil
 			}
 		}
-		return false, ErrJobLeaseLost
+		return FailedJobResult{}, ErrJobLeaseLost
 	}
 	if err != nil {
-		return false, err
+		return FailedJobResult{}, err
 	}
 	if job.LeaseToken == nil {
-		return false, ErrJobLeaseLost
+		return FailedJobResult{}, ErrJobLeaseLost
 	}
 	lease.Token = *job.LeaseToken
 	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.job_lease_token', $1, true)`, lease.Token); err != nil {
-		return false, err
+		return FailedJobResult{}, err
 	}
 	if err := releaseSummarySlot(ctx, tx, job); err != nil {
-		return false, err
+		return FailedJobResult{}, err
 	}
-	changed, err := failJobResource(ctx, tx, job.JobType, job.ResourceID, message)
+	result, err := failJobResource(ctx, tx, job.JobType, job.ResourceID, message)
 	if err != nil {
-		return false, failureWriteError(err)
+		return FailedJobResult{}, failureWriteError(err)
 	}
 	if err := closeFailedClaim(ctx, tx, lease, message); err != nil {
-		return false, err
+		return FailedJobResult{}, err
 	}
 	if err := tx.Commit(); err != nil {
-		return false, err
+		return FailedJobResult{}, err
 	}
-	return changed, nil
+	return result, nil
 }
 
 // Fencing triggers also check the database clock after a row-lock wait.
@@ -738,7 +769,7 @@ func (db *DB) CountQueuedBackgroundJobs(ctx context.Context) (int, error) {
 	return count, nil
 }
 
-func failJobResource(ctx context.Context, tx *sqlx.Tx, kind, id, message string) (bool, error) {
+func failJobResource(ctx context.Context, tx *sqlx.Tx, kind, id, message string) (FailedJobResult, error) {
 	var query string
 	switch kind {
 	case "admin_backfill":
@@ -750,27 +781,78 @@ func failJobResource(ctx context.Context, tx *sqlx.Tx, kind, id, message string)
 		if message == InvalidAudioSourcePublicMessage {
 			stage = "invalid_source"
 		}
-		result, err := tx.ExecContext(ctx, `UPDATE audio_transcriptions SET status='failed', processing_stage=$3, processing_progress=100, error_message=$2 WHERE id=$1 AND status IN ('pending','processing')`, id, message, stage)
-		if err != nil {
-			return false, err
+		var at models.AudioTranscription
+		err := tx.GetContext(ctx, &at, `
+			UPDATE audio_transcriptions
+			SET status='failed', processing_stage=$3, processing_progress=100, error_message=$2
+			WHERE id=$1 AND status IN ('pending','processing')
+			RETURNING `+audioTranscriptionSelectColumns, id, message, stage)
+		if errors.Is(err, sql.ErrNoRows) {
+			return FailedJobResult{}, nil
 		}
-		n, err := result.RowsAffected()
-		return n > 0, err
+		if err != nil {
+			return FailedJobResult{}, err
+		}
+		return FailedJobResult{Changed: true, Audio: &at}, nil
 	case "transcript_extraction":
-		query = `UPDATE transcripts SET status='failed', error_message=$2 WHERE id=$1 AND status IN ('pending','processing')`
+		var t models.Transcript
+		err := tx.GetContext(ctx, &t, `
+			UPDATE transcripts
+			SET status='failed', error_message=$2
+			WHERE id=$1 AND status IN ('pending','processing')
+			RETURNING *`, id, message)
+		if errors.Is(err, sql.ErrNoRows) {
+			return FailedJobResult{}, nil
+		}
+		if err != nil {
+			return FailedJobResult{}, err
+		}
+		return FailedJobResult{Changed: true, Transcript: &t}, nil
 	case "summary_generation":
-		query = `UPDATE summaries SET status='failed', error_message=$2 WHERE id=$1 AND status IN ('pending','processing')`
+		var transcriptID string
+		err := tx.GetContext(ctx, &transcriptID, `
+			UPDATE summaries
+			SET status='failed', error_message=$2
+			WHERE id=$1 AND status IN ('pending','processing')
+			RETURNING transcript_id`, id, message)
+		if errors.Is(err, sql.ErrNoRows) {
+			return FailedJobResult{}, nil
+		}
+		if err != nil {
+			return FailedJobResult{}, err
+		}
+		var scope struct {
+			UserID   *string `db:"user_id"`
+			APIKeyID *string `db:"api_key_id"`
+		}
+		err = tx.GetContext(ctx, &scope, `SELECT user_id, api_key_id FROM transcripts WHERE id=$1`, transcriptID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return FailedJobResult{Changed: true}, nil
+		}
+		if err != nil {
+			return FailedJobResult{}, err
+		}
+		return FailedJobResult{
+			Changed: true,
+			SummaryFailure: &SummaryFailureSnapshot{
+				SummaryID:    id,
+				TranscriptID: transcriptID,
+				UserID:       scope.UserID,
+				APIKeyID:     scope.APIKeyID,
+				Error:        message,
+			},
+		}, nil
 	case "audio_summary":
 		query = `UPDATE audio_transcriptions SET summary_status='failed', summary_error_message=$2 WHERE id=$1 AND summary_status IN ('pending','processing')`
 	case "audio_transcript_formatting":
 		query = `UPDATE audio_transcriptions SET formatting_status=CASE WHEN formatted_transcript_text <> '' THEN 'completed' ELSE 'failed' END, formatting_error_message=$2 WHERE id=$1 AND formatting_status IN ('pending','processing')`
 	default:
-		return false, nil
+		return FailedJobResult{}, nil
 	}
 	result, err := tx.ExecContext(ctx, query, id, message)
 	if err != nil {
-		return false, err
+		return FailedJobResult{}, err
 	}
 	n, err := result.RowsAffected()
-	return n > 0, err
+	return FailedJobResult{Changed: n > 0}, err
 }

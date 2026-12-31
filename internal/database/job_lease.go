@@ -358,43 +358,55 @@ func (db *DB) FailAudioTranscriptionAfterProcessingErrorWithLease(
 	lease JobLease,
 	id, message string,
 ) (bool, error) {
+	snapshot, err := db.FailAudioTranscriptionAfterProcessingErrorWithLeaseSnapshot(ctx, lease, id, message)
+	return snapshot != nil, err
+}
+
+// FailAudioTranscriptionAfterProcessingErrorWithLeaseSnapshot atomically fails
+// both the leased job and the audio row and returns the committed audio row
+// snapshot for post-commit webhook delivery. It returns (nil, nil) when the
+// lease is no longer owned or the audio row is no longer active, and never
+// returns a snapshot if the transaction fails or rolls back.
+func (db *DB) FailAudioTranscriptionAfterProcessingErrorWithLeaseSnapshot(
+	ctx context.Context,
+	lease JobLease,
+	id, message string,
+) (*models.AudioTranscription, error) {
 	tx, err := db.BeginTxx(ctx, nil)
 	if err != nil {
-		return false, fmt.Errorf("begin audio transcription persistence failure: %w", err)
+		return nil, fmt.Errorf("begin audio transcription persistence failure: %w", err)
 	}
 	defer tx.Rollback()
 
 	lease.Token, err = lockJobLeaseTx(ctx, tx, lease, "audio_transcription", id)
 	if errors.Is(err, ErrJobLeaseLost) {
-		return false, nil
+		return nil, nil
 	}
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 
-	audioResult, err := tx.ExecContext(ctx, `
-		UPDATE audio_transcriptions AS audio
+	var snapshot models.AudioTranscription
+	err = tx.GetContext(ctx, &snapshot, `
+		UPDATE audio_transcriptions
 		SET status = 'failed', error_message = $2,
 			processing_stage = 'failed', processing_progress = 100
-		WHERE audio.id = $1
-		  AND audio.status IN ('pending', 'processing')`, id, message)
-	if err != nil {
-		return false, fmt.Errorf("mark audio transcription persistence failure: %w", failureWriteError(err))
+		WHERE id = $1
+		  AND status IN ('pending', 'processing')
+		RETURNING `+audioTranscriptionSelectColumns, id, message)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
 	}
-	audioRows, err := audioResult.RowsAffected()
 	if err != nil {
-		return false, fmt.Errorf("inspect audio transcription persistence failure: %w", err)
-	}
-	if audioRows == 0 {
-		return false, nil
+		return nil, fmt.Errorf("mark audio transcription persistence failure: %w", failureWriteError(err))
 	}
 	if err := closeFailedClaim(ctx, tx, lease, message); err != nil {
-		return false, err
+		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
-		return false, fmt.Errorf("commit audio transcription persistence failure: %w", err)
+		return nil, fmt.Errorf("commit audio transcription persistence failure: %w", err)
 	}
-	return true, nil
+	return &snapshot, nil
 }
 
 func (db *DB) StartAudioTranscriptFormattingWithLease(ctx context.Context, lease JobLease, audioID string) (bool, error) {
