@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/jmoiron/sqlx"
 
@@ -304,12 +305,12 @@ func (db *DB) CompleteAudioTranscriptionWithSegmentsWithLease(
 			return false, err
 		}
 		_, err = tx.ExecContext(ctx, `
-			INSERT INTO background_jobs (job_type, resource_id, payload)
-			VALUES ('audio_transcript_formatting', $1, $2::jsonb)
+			INSERT INTO background_jobs (job_type, resource_id, payload, priority)
+			VALUES ('audio_transcript_formatting', $1, $2::jsonb, $3)
 			ON CONFLICT (job_type, resource_id)
 				WHERE status IN ('queued', 'running')
-			DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()
-			WHERE background_jobs.status = 'queued'`, audio.ID, payload)
+			DO UPDATE SET payload = EXCLUDED.payload, priority = EXCLUDED.priority, updated_at = NOW()
+			WHERE background_jobs.status = 'queued'`, audio.ID, payload, PriorityAudioTranscriptFormatting)
 		if err != nil {
 			return false, fmt.Errorf("queue transcript formatting: %w", err)
 		}
@@ -440,6 +441,9 @@ func (db *DB) StartAudioTranscriptFormattingWithLease(ctx context.Context, lease
 }
 
 func (db *DB) CompleteAudioTranscriptFormattingWithLease(ctx context.Context, lease JobLease, audioID, text, model, version string) error {
+	if strings.TrimSpace(text) == "" {
+		return fmt.Errorf("formatted transcript output is empty")
+	}
 	tx, err := db.BeginTxx(ctx, nil)
 	if err != nil {
 		return err

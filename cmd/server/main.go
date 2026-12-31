@@ -124,12 +124,8 @@ func main() {
 	} else {
 		log.Println("⚠️  Audio transcription disabled (set OPENAI_API_KEY to enable)")
 	}
-	transcriptFormatter := transcriptformat.New(cfg.OpenAIAPIKey, cfg.OpenAITranscriptFormatModel)
-	if transcriptFormatter.IsConfigured() {
-		log.Printf("✅ Transcript readability formatting enabled (model=%s)", cfg.OpenAITranscriptFormatModel)
-	} else {
-		log.Println("⚠️  Transcript readability formatting disabled (set OPENAI_API_KEY to enable)")
-	}
+	transcriptFormatter := transcriptformat.New()
+	log.Printf("✅ Transcript readability formatting enabled (local deterministic, version=%s)", transcriptformat.Version)
 
 	// Webhook notification service (MTA-18)
 	webhookService := webhook.New(db)

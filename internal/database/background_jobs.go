@@ -24,6 +24,31 @@ const backgroundJobColumns = `
 // unguarded follow-up update.
 const InvalidAudioSourcePublicMessage = "This recording file was not finalized correctly and cannot be transcribed. Retry will not repair it; replace the file with the original recording if available."
 
+const (
+	// PriorityForeground is used by transcription, summaries, auth emails, and deletions.
+	PriorityForeground = 0
+	// PriorityAudioTranscriptFormatting keeps local paragraph layout behind foreground
+	// transcription and summaries, and ahead of waveforms and backfills.
+	PriorityAudioTranscriptFormatting = 3
+	// PriorityAudioWaveform keeps waveform generation behind foreground work and layout.
+	PriorityAudioWaveform = 5
+	// PriorityAdminBackfill keeps admin backfills behind all user-triggered work.
+	PriorityAdminBackfill = 10
+)
+
+func defaultBackgroundJobPriority(jobType string) int {
+	switch jobType {
+	case "audio_transcript_formatting":
+		return PriorityAudioTranscriptFormatting
+	case "audio_waveform":
+		return PriorityAudioWaveform
+	case "admin_backfill":
+		return PriorityAdminBackfill
+	default:
+		return PriorityForeground
+	}
+}
+
 var ErrAudioSummaryNotQueueable = errors.New("audio summary is already active or audio is not completed")
 var ErrAudioFormattingNotQueueable = errors.New("transcript formatting is already active or audio is not completed")
 
@@ -135,9 +160,10 @@ func (db *DB) EnqueueBackgroundJob(ctx context.Context, jobType, resourceID stri
 	}
 
 	var id string
+	priority := defaultBackgroundJobPriority(jobType)
 	err = tx.QueryRowContext(ctx, `
-		INSERT INTO background_jobs (job_type, resource_id, payload)
-		VALUES ($1::text, $2::uuid, $3::jsonb)
+		INSERT INTO background_jobs (job_type, resource_id, payload, priority)
+		VALUES ($1::text, $2::uuid, $3::jsonb, $4)
 		ON CONFLICT (job_type, resource_id)
 			WHERE status IN ('queued', 'running')
 		DO UPDATE SET
@@ -149,12 +175,13 @@ func (db *DB) EnqueueBackgroundJob(ctx context.Context, jobType, resourceID stri
 				THEN EXCLUDED.payload || jsonb_build_object('temp_file_path', background_jobs.payload->'temp_file_path')
 				ELSE EXCLUDED.payload
 			END,
+			priority = EXCLUDED.priority,
 			updated_at = NOW()
 		WHERE background_jobs.status = 'queued'
 		RETURNING id`,
 		// JSON must cross database/sql as text. A []byte is encoded as bytea by
 		// pgx's simple protocol, and its hex representation is not valid JSON.
-		jobType, resourceID, string(payload),
+		jobType, resourceID, string(payload), priority,
 	).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -200,13 +227,14 @@ func (db *DB) EnsureBackgroundJob(ctx context.Context, kind, id string, payload 
 		return false, err
 	}
 
+	priority := defaultBackgroundJobPriority(kind)
 	result, err := tx.ExecContext(ctx, `
-		INSERT INTO background_jobs (job_type, resource_id, payload)
-		VALUES ($1::text, $2::uuid, $3::jsonb)
+		INSERT INTO background_jobs (job_type, resource_id, payload, priority)
+		VALUES ($1::text, $2::uuid, $3::jsonb, $4)
 		ON CONFLICT (job_type, resource_id)
 			WHERE status IN ('queued', 'running')
 		DO NOTHING`,
-		kind, id, string(payload),
+		kind, id, string(payload), priority,
 	)
 	if err != nil {
 		return false, err
@@ -302,8 +330,9 @@ func (db *DB) QueueAudioSummary(
 }
 
 // QueueAudioTranscriptFormatting atomically exposes the pending UI state and
-// persists its durable job. Completed formatting can be requested again after
-// a formatter upgrade; simultaneous requests remain idempotent.
+// persists its durable job. Local deterministic paragraph layout makes no AI
+// reservation and remains available at the monthly AI limit, including explicit
+// retries of historically cap-skipped items.
 func (db *DB) QueueAudioTranscriptFormatting(ctx context.Context, audioID string) error {
 	payload, err := marshalAudioTranscriptFormattingPayload(audioID)
 	if err != nil {
@@ -315,14 +344,6 @@ func (db *DB) QueueAudioTranscriptFormatting(ctx context.Context, audioID string
 		return fmt.Errorf("begin transcript formatting queue transaction: %w", err)
 	}
 	defer tx.Rollback()
-
-	var capped bool
-	if err = tx.GetContext(ctx, &capped, `SELECT EXISTS(SELECT 1 FROM audio_transcriptions a LEFT JOIN api_keys k ON k.id=a.api_key_id JOIN account_usage_policies p ON p.user_id=COALESCE(a.user_id,k.user_id) LEFT JOIN account_monthly_usage u ON u.user_id=p.user_id AND u.month=date_trunc('month',NOW() AT TIME ZONE 'UTC')::date WHERE a.id=$1 AND NOT p.exempt AND COALESCE(u.ai_requests,0)>=p.ai_request_limit)`, audioID); err != nil {
-		return err
-	}
-	if capped {
-		return ErrMonthlyUsageCap
-	}
 
 	result, err := tx.ExecContext(ctx, `
 		UPDATE audio_transcriptions
@@ -344,12 +365,12 @@ func (db *DB) QueueAudioTranscriptFormatting(ctx context.Context, audioID string
 	}
 
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO background_jobs (job_type, resource_id, payload)
-		VALUES ('audio_transcript_formatting', $1, $2::jsonb)
+		INSERT INTO background_jobs (job_type, resource_id, payload, priority)
+		VALUES ('audio_transcript_formatting', $1, $2::jsonb, $3)
 		ON CONFLICT (job_type, resource_id)
 			WHERE status IN ('queued', 'running')
-		DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()
-		WHERE background_jobs.status = 'queued'`, audioID, payload)
+		DO UPDATE SET payload = EXCLUDED.payload, priority = EXCLUDED.priority, updated_at = NOW()
+		WHERE background_jobs.status = 'queued'`, audioID, payload, PriorityAudioTranscriptFormatting)
 	if err != nil {
 		return fmt.Errorf("store transcript formatting job: %w", err)
 	}

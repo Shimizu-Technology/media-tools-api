@@ -42,13 +42,6 @@ func (p *Pool) withJobUsage(ctx context.Context, job Job, userID, apiKeyID *stri
 
 const aiCapSkipMessage = "Skipped: monthly AI limit reached; try again next month. The original transcript is available."
 
-func (p *Pool) skipCappedFormatting(ctx context.Context, job Job, itemID string, err error) error {
-	if !database.IsUsageCap(err) {
-		return err
-	}
-	return p.db.SkipAudioTranscriptFormattingWithLease(ctx, job.lease(), itemID, aiCapSkipMessage)
-}
-
 // ConfigureUsage must be called before Start, just like other pool configuration.
 func (p *Pool) ConfigureUsage(defaults database.UsageDefaults) { p.usageDefaults = defaults }
 

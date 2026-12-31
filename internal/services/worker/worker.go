@@ -365,6 +365,7 @@ func NewPool(workers, queueSize int, db *database.DB, ext transcript.Extractor, 
 		leaseRecoveryGrace:     defaultLeaseRecoveryGrace,
 		extractor:              ext,
 		summarizer:             sum,
+		transcriptFormatter:    transcriptformat.New(),
 		timings:                diagnostics.NewAudioTimingTracker(diagnostics.AudioTimingOptions{}),
 		webhookSem:             make(chan struct{}, 20), // Cap concurrent webhook goroutines
 		chunkConcurrency:       3,
@@ -2100,20 +2101,21 @@ func (p *Pool) processAudioTranscriptFormatting(job Job) error {
 	if !started {
 		return nil
 	}
-	dispatchCtx := p.withJobUsage(ctx, job, at.UserID, at.APIKeyID, "format")
-	result, err := p.transcriptFormatter.Format(dispatchCtx, at.TranscriptText)
-	if isLeaseLostError(err) {
+
+	formatter := p.transcriptFormatter
+	if formatter == nil {
+		formatter = transcriptformat.New()
+	}
+	// Deterministic local paragraph layout makes zero remote calls and zero AI
+	// reservations, while still respecting lease cancellation on ctx.
+	result, err := formatter.Format(ctx, at.TranscriptText)
+	if isLeaseLostError(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
 	if err != nil {
-		message := "Readable formatting is temporarily unavailable. The original transcript is still available."
-		if database.IsUsageCap(err) {
-			return p.skipCappedFormatting(ctx, job, at.ID, err)
-		}
-		if modelpolicy.Refused(err) {
-			message = err.Error()
-		} else if errors.Is(err, transcriptformat.ErrUnsafeRewrite) {
-			message = "Readable formatting was skipped because the result did not exactly preserve the original words."
+		message := "Paragraph layout could not finish. The original transcript is still available."
+		if errors.Is(err, transcriptformat.ErrUnsafeRewrite) {
+			message = "Paragraph layout was skipped because the result did not exactly preserve the original words. The original transcript is still available."
 		}
 		if saveErr := p.db.FailAudioTranscriptFormattingWithLease(ctx, lease, at.ID, message); saveErr != nil {
 			if isLeaseLostError(saveErr) {
@@ -2122,6 +2124,16 @@ func (p *Pool) processAudioTranscriptFormatting(job Job) error {
 			return fmt.Errorf("format transcript: %v; save failure: %w", err, saveErr)
 		}
 		return fmt.Errorf("format transcript: %w", err)
+	}
+	if strings.TrimSpace(result.Text) == "" {
+		message := "Paragraph layout could not produce saved output. The original transcript is still available."
+		if saveErr := p.db.FailAudioTranscriptFormattingWithLease(ctx, lease, at.ID, message); saveErr != nil {
+			if isLeaseLostError(saveErr) {
+				return saveErr
+			}
+			return fmt.Errorf("format transcript: empty output; save failure: %w", saveErr)
+		}
+		return fmt.Errorf("format transcript: %w", transcriptformat.ErrInvalidResponse)
 	}
 	if err := p.db.CompleteAudioTranscriptFormattingWithLease(ctx, lease, at.ID, result.Text, result.Model, result.Version); err != nil {
 		return err

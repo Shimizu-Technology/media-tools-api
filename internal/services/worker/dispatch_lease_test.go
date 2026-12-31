@@ -2,7 +2,6 @@ package worker
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -377,75 +376,23 @@ func TestSummaryFallbackAndRetryBlockedOnLeaseLoss(t *testing.T) {
 	})
 }
 
-func TestFormatterMultiChunkBlockedOnLeaseLoss(t *testing.T) {
+func TestFormatterLocalCancelsOnLeaseLossWithoutRemoteCalls(t *testing.T) {
 	var calls atomic.Int32
-	var leaseActive atomic.Bool
-	leaseActive.Store(true)
-	var reserveCalls atomic.Int32
-	var refundCalls atomic.Int32
-
-	// Build a synthetic transcript long enough to split into 2 formatting chunks.
-	longText := strings.Repeat("word ", 5000)
-
 	original := http.DefaultTransport
 	http.DefaultTransport = formatterEchoTransport(func(req *http.Request) (*http.Response, error) {
-		bodyBytes, _ := io.ReadAll(req.Body)
-		_ = req.Body.Close()
-		var payload struct {
-			Messages []struct {
-				Role    string `json:"role"`
-				Content string `json:"content"`
-			} `json:"messages"`
-		}
-		_ = json.Unmarshal(bodyBytes, &payload)
-		chunkText := ""
-		for _, m := range payload.Messages {
-			if m.Role == "user" {
-				chunkText = m.Content
-			}
-		}
-		n := calls.Add(1)
-		if n == 1 {
-			leaseActive.Store(false)
-		}
-		inner, _ := json.Marshal(map[string]string{"text": chunkText})
-		outer, _ := json.Marshal(map[string]any{
-			"model": "fixture/formatter",
-			"choices": []map[string]any{
-				{"message": map[string]string{"content": string(inner)}},
-			},
-		})
-		return &http.Response{
-			StatusCode: http.StatusOK,
-			Header:     make(http.Header),
-			Body:       io.NopCloser(strings.NewReader(string(outer))),
-		}, nil
+		calls.Add(1)
+		return nil, errors.New("unexpected remote formatting call")
 	})
 	t.Cleanup(func() { http.DefaultTransport = original })
 
-	formatter := transcriptformat.New("synthetic-key", "fixture/formatter")
-	formatter.Policy.Now = func() time.Time { return time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC) }
+	formatter := transcriptformat.New()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
 
-	ctx := modelpolicy.WithDispatchGuard(context.Background(), func(context.Context) error {
-		if !leaseActive.Load() {
-			return database.ErrJobLeaseLost
-		}
-		return nil
-	})
-	ctx = modelpolicy.WithReservation(ctx, func(c context.Context) error {
-		reserveCalls.Add(1)
-		modelpolicy.OnRefusal(c, func(context.Context) error {
-			refundCalls.Add(1)
-			return nil
-		})
-		return nil
-	})
-
-	_, err := formatter.Format(ctx, longText)
-	if !errors.Is(err, database.ErrJobLeaseLost) {
-		t.Fatalf("Format err = %v, want ErrJobLeaseLost", err)
+	if _, err := formatter.Format(ctx, strings.Repeat("word ", 200)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Format err = %v, want context.Canceled", err)
 	}
-	if calls.Load() != 1 || reserveCalls.Load() != 1 || refundCalls.Load() != 0 {
-		t.Fatalf("calls=%d reserve=%d refund=%d, want 1, 1, 0", calls.Load(), reserveCalls.Load(), refundCalls.Load())
+	if calls.Load() != 0 {
+		t.Fatalf("calls=%d, want 0 remote calls", calls.Load())
 	}
 }

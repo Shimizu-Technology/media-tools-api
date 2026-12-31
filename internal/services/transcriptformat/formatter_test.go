@@ -1,43 +1,37 @@
 package transcriptformat
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
-	"io"
 	"net/http"
 	"strings"
 	"testing"
-	"time"
 )
 
-type roundTripFunc func(*http.Request) (*http.Response, error)
+type panicTransport struct{}
 
-func (fn roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
-	return fn(request)
+func (panicTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	panic("unexpected remote network call from deterministic local formatter")
 }
 
-func formatterResponse(content string) *http.Response {
-	body := `{"model":"gpt-test","choices":[{"message":{"content":` + string(mustJSON(content)) + `}}]}`
-	return &http.Response{
-		StatusCode: http.StatusOK,
-		Body:       io.NopCloser(strings.NewReader(body)),
-		Header:     make(http.Header),
+func TestExactTokensEqualAndLexicallyEquivalent(t *testing.T) {
+	source := "Testing this, and I’m still testing. One, two, three—let’s see!"
+	formatted := "Testing this, and I’m still testing.\n\nOne, two, three—let’s see!"
+	if !ExactTokensEqual(source, formatted) {
+		t.Fatal("paragraph break only should preserve exact token identity")
 	}
-}
-
-func mustJSON(value string) []byte {
-	encoded, _ := json.Marshal(value)
-	return encoded
-}
-
-func TestLexicallyEquivalentAllowsReadabilityChanges(t *testing.T) {
-	source := "testing this and i'm still testing one two three let's see"
-	formatted := "Testing this, and I’m still testing.\n\nOne, two, three—let’s see."
 	if !LexicallyEquivalent(source, formatted) {
-		t.Fatal("capitalization, punctuation, and paragraphs should be accepted")
+		t.Fatal("paragraph break only should remain lexically equivalent")
+	}
+	for _, bad := range []string{
+		"Testing this and I’m still testing.\n\nOne, two, three—let’s see!", // dropped comma
+		"testing this, and I’m still testing.\n\nOne, two, three—let’s see!", // changed case
+		"Testing this, and I'm still testing.\n\nOne, two, three—let’s see!", // changed apostrophe
+		"Testing this, and I’m still testing. One, three, two—let’s see!",    // reordered
+	} {
+		if ExactTokensEqual(source, bad) {
+			t.Fatalf("ExactTokensEqual accepted modified text: %q", bad)
+		}
 	}
 }
 
@@ -60,90 +54,110 @@ func TestLexicallyEquivalentRejectsChangedWords(t *testing.T) {
 	}
 }
 
-func TestLexicallyEquivalentPreservesNumbersContractionsAndNames(t *testing.T) {
-	source := "i'm meeting stassi at 7 with 1,250 dollars"
-	formatted := "I’m meeting Stassi at 7—with 1,250 dollars."
-	if !LexicallyEquivalent(source, formatted) {
-		t.Fatal("safe typography around contractions, names, and numbers should be accepted")
-	}
-}
+func TestFormatDeterministicParagraphsZeroRemoteCalls(t *testing.T) {
+	origTransport := http.DefaultTransport
+	http.DefaultTransport = panicTransport{}
+	t.Cleanup(func() { http.DefaultTransport = origTransport })
 
-func TestSplitIntoWordBoundedChunksPreservesEveryWord(t *testing.T) {
-	chunks := splitIntoWordBoundedChunks("one two three four five six seven", 3)
-	if len(chunks) != 3 {
-		t.Fatalf("got %d chunks, want 3", len(chunks))
-	}
-	if got := stringsJoin(chunks); got != "one two three four five six seven" {
-		t.Fatalf("joined chunks = %q", got)
-	}
-}
+	source := strings.Join([]string{
+		"Dr. Maria Santos opened the Hagåtña harbor review at 9:30 a.m. with 1,250 dollars remaining in the Q4 contingency.",
+		"Ken asked whether the Tamuning repeater cutover on May 12 still needs an extra splice enclosure, and Maria confirmed it does.",
+		"That raises the conduit budget to $4,850.00 and moves the cutover to May 19, 2027—pending final sign-off from St. Jude’s logistics.",
+		"Meanwhile, the team reviewed Håfa Adai onboarding notes, café wifi stability, and Japanese notes like 東京タワーの確認が必要です。",
+		"Finally, Elena volunteered to verify fiber patches before June 6; Alex will publish the rollback checklist by Friday!",
+		"Everyone agreed to reconvene Monday morning with updated measurements.",
+	}, " ")
 
-func stringsJoin(chunks []string) string {
-	result := ""
-	for _, chunk := range chunks {
-		if result != "" {
-			result += " "
-		}
-		result += chunk
+	formatter := New()
+	if !formatter.IsConfigured() {
+		t.Fatal("local formatter must always be configured")
 	}
-	return result
-}
-
-func TestNormalizeLayoutCollapsesExcessBlankLines(t *testing.T) {
-	got := normalizeLayout(" First line. \r\n\r\n\r\n Second line. \n")
-	if got != "First line.\n\nSecond line." {
-		t.Fatalf("normalizeLayout() = %q", got)
+	if err := formatter.CheckAvailability(); err != nil {
+		t.Fatalf("CheckAvailability() = %v, want nil", err)
 	}
-}
 
-func TestFormatAcceptsSafeProviderOutput(t *testing.T) {
-	formatter := New("test-key", "gpt-test")
-	formatter.Policy.Now = func() time.Time { return time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC) }
-	formatter.httpClient = &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
-		if request.Header.Get("Authorization") != "Bearer test-key" {
-			t.Fatal("missing API authorization header")
-		}
-		return formatterResponse(`{"text":"Testing this.\n\nI’m still testing."}`), nil
-	})}
-
-	result, err := formatter.Format(context.Background(), "testing this i'm still testing")
+	first, err := formatter.Format(context.Background(), source)
 	if err != nil {
 		t.Fatalf("Format() error = %v", err)
 	}
-	if result.Text != "Testing this.\n\nI’m still testing." || result.Model != "gpt-test" || result.Version != Version {
-		t.Fatalf("Format() result = %#v", result)
+	second, err := formatter.Format(context.Background(), source)
+	if err != nil {
+		t.Fatalf("second Format() error = %v", err)
+	}
+
+	if first.Text != second.Text {
+		t.Fatalf("formatter is not deterministic:\nfirst=%q\nsecond=%q", first.Text, second.Text)
+	}
+	if first.Model != Model || first.Version != Version {
+		t.Fatalf("unexpected metadata: model=%q version=%q", first.Model, first.Version)
+	}
+	if !strings.Contains(first.Text, "\n\n") {
+		t.Fatalf("expected multi-paragraph layout, got %q", first.Text)
+	}
+	if !ExactTokensEqual(source, first.Text) {
+		t.Fatalf("Format() altered spoken tokens or punctuation:\nsource=%q\ngot=%q", source, first.Text)
+	}
+	if !strings.Contains(first.Text, "Dr. Maria Santos") {
+		t.Fatalf("abbreviation Dr. was split unexpectedly: %q", first.Text)
+	}
+	if !strings.Contains(first.Text, "9:30 a.m. with") {
+		t.Fatalf("abbreviation a.m. was split unexpectedly: %q", first.Text)
 	}
 }
 
-func TestFormatRejectsPlausibleWordCorrection(t *testing.T) {
-	formatter := New("test-key", "gpt-test")
-	formatter.Policy.Now = func() time.Time { return time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC) }
-	formatter.httpClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-		return formatterResponse(`{"text":"I am going to test this."}`), nil
-	})}
-
-	_, err := formatter.Format(context.Background(), "i'm gonna test this")
-	if !errors.Is(err, ErrUnsafeRewrite) {
-		t.Fatalf("Format() error = %v, want ErrUnsafeRewrite", err)
+func TestFormatPreservesExistingParagraphsAndUnicode(t *testing.T) {
+	source := "Håfa Adai, mañana at 7:00 p.m. — don't forget 100% of the notes!\r\n\r\nSecond paragraph with emoji 🎯 and café résumé."
+	result, err := New().Format(context.Background(), source)
+	if err != nil {
+		t.Fatalf("Format() error = %v", err)
+	}
+	if !ExactTokensEqual(source, result.Text) {
+		t.Fatalf("tokens changed: got %q", result.Text)
+	}
+	parts := strings.Split(result.Text, "\n\n")
+	if len(parts) != 2 {
+		t.Fatalf("got %d paragraphs, want 2: %q", len(parts), result.Text)
 	}
 }
 
-func TestModelRetirementStopsRemainingFormattingChunks(t *testing.T) {
-	cutoff := time.Date(2027, 1, 13, 0, 0, 0, 0, time.UTC)
-	now := cutoff.Add(-time.Second)
-	formatter := New("synthetic-key", "fixture-formatter")
-	formatter.Policy.Now = func() time.Time { return now }
-	calls := 0
-	formatter.httpClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-		calls++
-		now = cutoff
-		spoken := strings.TrimSpace(strings.Repeat("word ", maxChunkWords))
-		content, _ := json.Marshal(map[string]string{"text": spoken})
-		body, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"message": map[string]string{"content": string(content)}}}})
-		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(body))}, nil
-	})}
-	result, err := formatter.Format(context.Background(), strings.Repeat("word ", maxChunkWords+1))
-	if result != nil || !modelpolicy.Refused(err) || calls != 1 {
-		t.Fatalf("partial formatting was not refused: calls=%d, result=%v, error=%v", calls, result != nil, err)
+func TestFormatBreaksLongUnpunctuatedSpeechWithoutRewriting(t *testing.T) {
+	words := make([]string, 220)
+	for i := range words {
+		if i == 82 {
+			words[i] = "uh,"
+		} else {
+			words[i] = "word"
+		}
+	}
+	source := strings.Join(words, " ")
+	result, err := New().Format(context.Background(), source)
+	if err != nil {
+		t.Fatalf("Format() error = %v", err)
+	}
+	if !ExactTokensEqual(source, result.Text) {
+		t.Fatal("unpunctuated layout changed tokens")
+	}
+	if !strings.Contains(result.Text, "\n\n") {
+		t.Fatal("expected long unpunctuated transcript to break into paragraphs")
+	}
+	// Should prefer breaking right after the clause comma at index 82.
+	firstPara := strings.Split(result.Text, "\n\n")[0]
+	if !strings.HasSuffix(firstPara, "uh,") {
+		t.Fatalf("expected clause-aligned break after 'uh,', got first paragraph ending %q", firstPara[max(0, len(firstPara)-20):])
+	}
+}
+
+func TestFormatRespectsCanceledContextAndEmptyInput(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := New().Format(ctx, "hello world"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled context error = %v, want context.Canceled", err)
+	}
+	if _, err := New().Format(context.Background(), "   \n\t  "); !errors.Is(err, ErrInvalidResponse) {
+		t.Fatalf("empty input error = %v, want ErrInvalidResponse", err)
+	}
+	var nilFormatter *Formatter
+	if _, err := nilFormatter.Format(context.Background(), "hello"); !errors.Is(err, ErrNotConfigured) {
+		t.Fatalf("nil formatter error = %v, want ErrNotConfigured", err)
 	}
 }
