@@ -348,11 +348,7 @@ func (h *Handler) DeleteTranscript(c *gin.Context) {
 	id := c.Param("id")
 	actor := getActorOwnership(c)
 	if err := h.DB.DeleteTranscriptForActor(c.Request.Context(), id, actor.UserID, actor.APIKeyID); err != nil {
-		c.JSON(http.StatusNotFound, models.ErrorResponse{
-			Error:   "not_found",
-			Message: "Transcript not found",
-			Code:    http.StatusNotFound,
-		})
+		processingControlError(c, err, "Transcript not found")
 		return
 	}
 

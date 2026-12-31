@@ -79,9 +79,12 @@ func (db *DB) DeleteTranscriptForActor(ctx context.Context, id string, userID, a
 	if err != nil {
 		return fmt.Errorf("failed to delete transcript: %w", err)
 	}
-	rows, _ := result.RowsAffected()
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("inspect transcript deletion: %w", err)
+	}
 	if rows == 0 {
-		return fmt.Errorf("transcript not found")
+		return fmt.Errorf("transcript not found: %w", sql.ErrNoRows)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM media_segments WHERE item_type = 'transcript' AND item_id = $1`, id); err != nil {
 		return fmt.Errorf("delete transcript segments: %w", err)
@@ -138,7 +141,7 @@ func (db *DB) DeleteAudioTranscriptionForActor(ctx context.Context, id string, u
 		id, userID, apiKeyID,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("audio transcription not found")
+		return fmt.Errorf("audio transcription not found: %w", err)
 	}
 	if err != nil {
 		return fmt.Errorf("failed to delete audio transcription: %w", err)

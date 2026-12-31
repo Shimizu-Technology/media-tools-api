@@ -803,11 +803,7 @@ func (h *Handler) CancelAudioTranscription(c *gin.Context) {
 		"Processing was stopped by the user.",
 	)
 	if err != nil {
-		c.JSON(http.StatusNotFound, models.ErrorResponse{
-			Error:   "not_found",
-			Message: "Audio transcription not found",
-			Code:    http.StatusNotFound,
-		})
+		processingControlError(c, err, "Audio transcription not found")
 		return
 	}
 
@@ -1246,20 +1242,12 @@ func (h *Handler) DeleteAudioTranscription(c *gin.Context) {
 
 	at, err := h.DB.GetAudioTranscriptionForActor(c.Request.Context(), id, actor.UserID, actor.APIKeyID)
 	if err != nil {
-		c.JSON(http.StatusNotFound, models.ErrorResponse{
-			Error:   "not_found",
-			Message: "Audio transcription not found",
-			Code:    http.StatusNotFound,
-		})
+		processingControlError(c, err, "Audio transcription not found")
 		return
 	}
 
 	if err := h.DB.DeleteAudioTranscriptionForActor(c.Request.Context(), id, actor.UserID, actor.APIKeyID); err != nil {
-		c.JSON(http.StatusNotFound, models.ErrorResponse{
-			Error:   "not_found",
-			Message: "Audio transcription not found",
-			Code:    http.StatusNotFound,
-		})
+		processingControlError(c, err, "Audio transcription not found")
 		return
 	}
 

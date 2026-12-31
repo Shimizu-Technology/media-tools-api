@@ -66,6 +66,9 @@ func revokeSourceJobs(ctx context.Context, tx *sqlx.Tx, source, predicate, messa
 	if _, err := tx.ExecContext(ctx, "SAVEPOINT revoke_jobs"); err != nil {
 		return err
 	}
+	// Allow about two seconds for a checkpoint or usage reservation to
+	// finish, with short waits for the common uncontended retry.
+	const maxRetries = 11
 	for attempt := 0; ; attempt++ {
 		if _, err := tx.ExecContext(ctx, "SELECT id FROM "+source+" WHERE id=$1 FOR UPDATE", args[0]); err != nil {
 			return err
@@ -85,7 +88,7 @@ func revokeSourceJobs(ctx context.Context, tx *sqlx.Tx, source, predicate, messa
 			break
 		}
 		var pgErr *pgconn.PgError
-		if !errors.As(err, &pgErr) || pgErr.Code != "55P03" || attempt >= 7 {
+		if !errors.As(err, &pgErr) || pgErr.Code != "55P03" || attempt >= maxRetries {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT revoke_jobs"); err != nil {
@@ -95,7 +98,7 @@ func revokeSourceJobs(ctx context.Context, tx *sqlx.Tx, source, predicate, messa
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After((5 * time.Millisecond) << attempt):
+		case <-time.After((5 * time.Millisecond) << min(attempt, 6)):
 		}
 	}
 	for _, job := range jobs {
