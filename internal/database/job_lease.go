@@ -95,53 +95,7 @@ func completeJobLeaseTx(ctx context.Context, tx *sqlx.Tx, lease JobLease) error 
 	if err := verifyJobLeaseActiveTx(ctx, tx, lease); err != nil {
 		return err
 	}
-	var result sql.Result
-	var err error
-	if lease.Token != "" {
-		result, err = tx.ExecContext(ctx, `
-			UPDATE background_jobs
-			SET status = 'completed',
-				completed_at = NOW(),
-				locked_by = NULL,
-				locked_at = NULL,
-				lease_expires_at = NULL,
-				lease_token = NULL,
-				last_error = ''
-			WHERE id = $1
-			  AND status = 'running'
-			  AND locked_by = $2
-			  AND lease_token = $3::uuid
-			  AND lease_expires_at > clock_timestamp()`,
-			lease.JobID, lease.Owner, lease.Token,
-		)
-	} else {
-		result, err = tx.ExecContext(ctx, `
-			UPDATE background_jobs
-			SET status = 'completed',
-				completed_at = NOW(),
-				locked_by = NULL,
-				locked_at = NULL,
-				lease_expires_at = NULL,
-				lease_token = NULL,
-				last_error = ''
-			WHERE id = $1
-			  AND status = 'running'
-			  AND locked_by = $2
-			  AND lease_expires_at > clock_timestamp()`,
-			lease.JobID, lease.Owner,
-		)
-	}
-	if err != nil {
-		return err
-	}
-	rows, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if rows != 1 {
-		return ErrJobLeaseLost
-	}
-	return nil
+	return completeClaim(ctx, tx, lease)
 }
 
 // StartAudioTranscription atomically verifies lease ownership, increments
@@ -334,7 +288,10 @@ func (db *DB) CompleteAudioTranscriptionWithSegmentsWithLease(
 	if err != nil {
 		return false, fmt.Errorf("complete audio transcription: %w", err)
 	}
-	rows, _ := result.RowsAffected()
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("inspect audio completion: %w", err)
+	}
 	if rows == 0 {
 		return false, nil
 	}
@@ -407,57 +364,12 @@ func (db *DB) FailAudioTranscriptionAfterProcessingErrorWithLease(
 	}
 	defer tx.Rollback()
 
-	if _, err := lockJobLeaseTx(ctx, tx, lease, "audio_transcription", id); err != nil {
-		if errors.Is(err, ErrJobLeaseLost) {
-			return false, nil
-		}
-		return false, err
-	}
-
-	var jobResult sql.Result
-	if lease.Token != "" {
-		jobResult, err = tx.ExecContext(ctx, `
-			UPDATE background_jobs
-			SET status = 'failed',
-				completed_at = NOW(),
-				locked_by = NULL,
-				locked_at = NULL,
-				lease_expires_at = NULL,
-				lease_token = NULL,
-				last_error = $4
-			WHERE id = $2
-			  AND resource_id = $1
-			  AND status = 'running'
-			  AND locked_by = $3
-			  AND lease_token = $5::uuid
-			  AND lease_expires_at > clock_timestamp()`,
-			id, lease.JobID, lease.Owner, message, lease.Token)
-	} else {
-		jobResult, err = tx.ExecContext(ctx, `
-			UPDATE background_jobs
-			SET status = 'failed',
-				completed_at = NOW(),
-				locked_by = NULL,
-				locked_at = NULL,
-				lease_expires_at = NULL,
-				lease_token = NULL,
-				last_error = $4
-			WHERE id = $2
-			  AND resource_id = $1
-			  AND status = 'running'
-			  AND locked_by = $3
-			  AND lease_expires_at > clock_timestamp()`,
-			id, lease.JobID, lease.Owner, message)
-	}
-	if err != nil {
-		return false, fmt.Errorf("fail audio transcription background job: %w", err)
-	}
-	jobRows, err := jobResult.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("inspect audio transcription background job failure: %w", err)
-	}
-	if jobRows == 0 {
+	lease.Token, err = lockJobLeaseTx(ctx, tx, lease, "audio_transcription", id)
+	if errors.Is(err, ErrJobLeaseLost) {
 		return false, nil
+	}
+	if err != nil {
+		return false, err
 	}
 
 	audioResult, err := tx.ExecContext(ctx, `
@@ -467,7 +379,7 @@ func (db *DB) FailAudioTranscriptionAfterProcessingErrorWithLease(
 		WHERE audio.id = $1
 		  AND audio.status IN ('pending', 'processing')`, id, message)
 	if err != nil {
-		return false, fmt.Errorf("mark audio transcription persistence failure: %w", err)
+		return false, fmt.Errorf("mark audio transcription persistence failure: %w", failureWriteError(err))
 	}
 	audioRows, err := audioResult.RowsAffected()
 	if err != nil {
@@ -475,6 +387,9 @@ func (db *DB) FailAudioTranscriptionAfterProcessingErrorWithLease(
 	}
 	if audioRows == 0 {
 		return false, nil
+	}
+	if err := closeFailedClaim(ctx, tx, lease, message); err != nil {
+		return false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("commit audio transcription persistence failure: %w", err)

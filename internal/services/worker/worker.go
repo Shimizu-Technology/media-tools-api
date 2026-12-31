@@ -481,14 +481,6 @@ func (p *Pool) signalWorkers() {
 	}
 }
 
-// wakeAfterAudioPublication wakes a worker to pick up derivative jobs
-// (formatting, waveform, optional summary) already persisted inside the audio
-// completion transaction, without re-inserting queue rows that a concurrent
-// delete may have revoked.
-func (p *Pool) wakeAfterAudioPublication() {
-	p.signalWorkers()
-}
-
 // QueueSize returns the current number of jobs in the queue.
 func (p *Pool) QueueSize() int {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -933,23 +925,25 @@ func (p *Pool) runClaimedJob(workerNumber int, claimed *models.BackgroundJob) {
 	if claimed.LockedBy == nil || (*claimed.LockedBy != p.instanceID && !strings.HasPrefix(*claimed.LockedBy, p.instanceID+"/")) {
 		return
 	}
+	// Production claims must always carry the token assigned by PostgreSQL.
+	// Never fall back to owner-only compatibility methods on a malformed job.
+	if claimed.LeaseToken == nil || *claimed.LeaseToken == "" {
+		log.Printf("Skipping durable job %s without a lease token", claimed.ID)
+		return
+	}
 	leaseRecovery := p.startLeaseRecoverySignal()
 	var timing diagnostics.Attempt
 	var closed atomic.Bool
 	var heartbeatLost atomic.Bool
 	jobCtx, cancelJob := context.WithCancel(p.ctx)
 	defer cancelJob()
-	var leaseToken string
-	if claimed.LeaseToken != nil {
-		leaseToken = *claimed.LeaseToken
-	}
 	job := Job{
 		ctx:           jobCtx,
 		timing:        &timing,
 		claimedAt:     p.timings.Now(),
 		claimNumber:   claimed.Attempts,
 		leaseOwner:    *claimed.LockedBy,
-		leaseToken:    leaseToken,
+		leaseToken:    *claimed.LeaseToken,
 		alreadyClosed: &closed,
 		QueueID:       claimed.ID,
 		ID:            claimed.ResourceID,
@@ -1068,7 +1062,7 @@ func (p *Pool) runClaimedJob(workerNumber int, claimed *models.BackgroundJob) {
 				switch job.Type {
 				case JobAudioTranscription:
 					cleanupTerminalLocalAudioSource(job.Payload)
-					p.finishAudioFailure(markCtx, job.ID, failureMessage)
+					p.finishAudioFailure(markCtx, job.ID)
 				case JobSummaryGeneration:
 					p.notifySummaryFailure(markCtx, job.ID, failureMessage)
 				case JobTranscriptExtraction:
@@ -1607,6 +1601,19 @@ func (p *Pool) ensureMediaSegments(
 // distinct from a failed database write, even when both happen during save.
 var errAudioStopped = errors.New("audio transcription stopped before completion")
 
+// Progress is best effort. A transient reporting error must not repeat a paid
+// request, but a revoked claim must stop the attempt immediately.
+func (p *Pool) audioProgress(ctx context.Context, lease database.JobLease, id, stage string, progress int) error {
+	err := p.db.UpdateAudioProcessingWithLease(ctx, lease, id, stage, progress)
+	if isLeaseLostError(err) {
+		return err
+	}
+	if err != nil {
+		log.Printf("Audio progress update failed during %s: %v", stage, err)
+	}
+	return nil
+}
+
 // processAudioTranscription handles audio transcription jobs via Whisper API.
 func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 	ctx := job.context(p.ctx)
@@ -1692,10 +1699,8 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 			return fmt.Errorf("no local temp file or durable S3 key available")
 		}
 		currentStage = "storage"
-		if err := p.db.UpdateAudioProcessingWithLease(ctx, lease, at.ID, "downloading", 10); err != nil {
-			if isLeaseLostError(err) {
-				return err
-			}
+		if err := p.audioProgress(ctx, lease, at.ID, "downloading", 10); err != nil {
+			return err
 		}
 		log.Printf("⬇️  Audio job %s downloading source from storage key %s", at.ID, payload.AudioS3Key)
 		downloadedPath, err := workspace.downloadSource(ctx, at.Filename, payload.AudioS3Key, p.audioStorage.DownloadFile)
@@ -1750,10 +1755,8 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 	// can recreate the long-silence hallucination this path is meant to contain.
 	shouldChunkForRecovery := probeErr != nil || sourceDuration >= whisperDurationChunkThresholdSeconds
 	if fileInfo.Size() > whisperTargetBytes || requiresWhisperTranscode(sourcePath) || shouldChunkForRecovery {
-		if err := p.db.UpdateAudioProcessingWithLease(ctx, lease, at.ID, "transcoding", 25); err != nil {
-			if isLeaseLostError(err) {
-				return err
-			}
+		if err := p.audioProgress(ctx, lease, at.ID, "transcoding", 25); err != nil {
+			return err
 		}
 		compressedPath, err := workspace.transcodePath()
 		if err != nil {
@@ -1765,12 +1768,10 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 		defer cancelTranscode()
 		var transcodeLeaseLost atomic.Bool
 		transcodeProgress := func(progress int) {
-			if err := p.db.UpdateAudioProcessingWithLease(transcodeCtx, lease, at.ID, "transcoding", progress); err != nil {
-				if isLeaseLostError(err) {
-					transcodeLeaseLost.Store(true)
-					cancelTranscode()
-					return
-				}
+			if err := p.audioProgress(transcodeCtx, lease, at.ID, "transcoding", progress); err != nil {
+				transcodeLeaseLost.Store(true)
+				cancelTranscode()
+				return
 			}
 			if progress >= lastLoggedTranscodeProgress+3 || progress >= 34 {
 				lastLoggedTranscodeProgress = progress
@@ -1809,10 +1810,8 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 				segmentSeconds = whisperRecoverySegmentSeconds
 			}
 			for {
-				if err := p.db.UpdateAudioProcessingWithLease(ctx, lease, at.ID, "chunking", 35); err != nil {
-					if isLeaseLostError(err) {
-						return err
-					}
+				if err := p.audioProgress(ctx, lease, at.ID, "chunking", 35); err != nil {
+					return err
 				}
 				log.Printf("🧩 Audio job %s splitting compressed audio into %ds segments", at.ID, segmentSeconds)
 				segmentPaths, err := splitAudioForWhisper(ctx, compressedPath, segmentSeconds)
@@ -1873,10 +1872,8 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 	if len(transcriptionParts) == 0 {
 		currentStage = "provider"
 		stages.Checkpoint = diagnostics.OmittedStage()
-		if err := p.db.UpdateAudioProcessingWithLease(ctx, lease, at.ID, "transcribing", 70); err != nil {
-			if isLeaseLostError(err) {
-				return err
-			}
+		if err := p.audioProgress(ctx, lease, at.ID, "transcribing", 70); err != nil {
+			return err
 		}
 		log.Printf("📝 Audio job %s sending single file to Whisper: %s", at.ID, "[audio]")
 		// Single-file transcription
@@ -1954,10 +1951,8 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 	// Update the record with results
 	saveStart = time.Now()
 	currentStage = "save"
-	if err := p.db.UpdateAudioProcessingWithLease(ctx, lease, at.ID, "stitching", 95); err != nil {
-		if isLeaseLostError(err) {
-			return err
-		}
+	if err := p.audioProgress(ctx, lease, at.ID, "stitching", 95); err != nil {
+		return err
 	}
 	log.Printf("🧵 Audio job %s stitching transcription result", at.ID)
 	latest, err := p.db.GetAudioTranscription(ctx, at.ID)
@@ -2039,7 +2034,7 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 			log.Printf("Audio %s failed while saving its transcript", at.ID)
 			postCommit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			defer cancel()
-			p.finishAudioFailure(postCommit, at.ID, message)
+			p.finishAudioFailure(postCommit, at.ID)
 			return &jobAlreadyFailedError{err: fmt.Errorf("failed to save transcription and evidence: %w", err)}
 		}
 		return fmt.Errorf("failed to save transcription and evidence: %w", err)
@@ -2058,7 +2053,7 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 	// Completion already enqueued derivative jobs (formatting, waveform, and
 	// optional summary) inside the same database transaction. Wake workers
 	// without calling Submit so a concurrent delete cannot be undone.
-	p.wakeAfterAudioPublication()
+	p.Wake()
 	p.NotifyWebhook("audio.completed", at.UserID, at.APIKeyID, at)
 	log.Printf("✅ Audio transcription completed: %s (%s, %.0fs, %d words)",
 		"[recording]", language, duration, at.WordCount)
@@ -2125,27 +2120,6 @@ func (p *Pool) transcribeMeasured(ctx context.Context, path, originalName string
 		return nil, ctx.Err()
 	}
 	return p.transcribeFileWithRetry(ctx, path, originalName, 4, observe)
-}
-
-func (p *Pool) transcribeChunks(
-	ctx context.Context,
-	audioID, originalName string,
-	paths []string,
-	chunkSeconds int,
-	sourceDuration float64,
-) ([]chunkTranscription, error) {
-	results, _, err := p.transcribeChunksWithLeaseAndTimings(ctx, database.JobLease{}, audioID, originalName, paths, chunkSeconds, sourceDuration)
-	return results, err
-}
-
-func (p *Pool) transcribeChunksWithTimings(
-	ctx context.Context,
-	audioID, originalName string,
-	paths []string,
-	chunkSeconds int,
-	sourceDuration float64,
-) ([]chunkTranscription, chunkTimingStats, error) {
-	return p.transcribeChunksWithLeaseAndTimings(ctx, database.JobLease{}, audioID, originalName, paths, chunkSeconds, sourceDuration)
 }
 
 func (p *Pool) transcribeChunksWithLeaseAndTimings(
@@ -2223,19 +2197,12 @@ func (p *Pool) transcribeChunksWithLeaseAndTimings(
 						encoded, encodeErr := json.Marshal(result)
 						if encodeErr != nil {
 							err = &checkpointError{encodeErr}
-						} else if lease.JobID != "" {
+						} else {
 							saveErr := p.db.SaveAudioChunkCheckpointWithLease(chunkCtx, lease, audioID, hash, encoded)
 							if saveErr == nil {
 								checkpointWrites.Add(1)
 							} else if isLeaseLostError(saveErr) {
 								err = saveErr
-							} else {
-								err = &checkpointError{saveErr}
-							}
-						} else {
-							_, saveErr := p.db.ExecContext(chunkCtx, `INSERT INTO audio_chunk_checkpoints(audio_id,content_hash,result) VALUES($1,$2,$3::jsonb) ON CONFLICT DO NOTHING`, audioID, hash, string(encoded))
-							if saveErr == nil {
-								checkpointWrites.Add(1)
 							} else {
 								err = &checkpointError{saveErr}
 							}
@@ -2278,14 +2245,10 @@ func (p *Pool) transcribeChunksWithLeaseAndTimings(
 				done := completed.Add(1)
 				progress := 40 + int(float64(done)/float64(len(paths))*50)
 				if p.db != nil {
-					if lease.JobID != "" {
-						if err := p.db.UpdateAudioProcessingWithLease(chunkCtx, lease, audioID, "transcribing", progress); err != nil && isLeaseLostError(err) {
-							results[index] = chunkTranscription{Index: index, Err: err}
-							cancel()
-							continue
-						}
-					} else {
-						_ = p.db.UpdateAudioProcessing(ctx, audioID, "transcribing", progress)
+					if err := p.audioProgress(chunkCtx, lease, audioID, "transcribing", progress); err != nil {
+						results[index] = chunkTranscription{Index: index, Err: err}
+						cancel()
+						continue
 					}
 				}
 			}
@@ -3134,7 +3097,7 @@ func publicAudioFailureMessage(err error) string {
 // finishAudioFailure runs only after this lease atomically transitioned the
 // job and audio row to failed. The invalid_source stage is persisted inside
 // that same failure transaction, so no unguarded post-commit write is needed.
-func (p *Pool) finishAudioFailure(ctx context.Context, audioID, _ string) {
+func (p *Pool) finishAudioFailure(ctx context.Context, audioID string) {
 	if p.webhooks == nil {
 		return
 	}

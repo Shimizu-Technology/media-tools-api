@@ -36,15 +36,10 @@ func lockUsageClaim(ctx context.Context, tx *sqlx.Tx) error {
 		return ErrUsageClaimLost
 	}
 	var active bool
-	var err error
-	if claim.token != "" {
-		err = tx.GetContext(ctx, &active, `SELECT COALESCE(lease_expires_at>clock_timestamp(),false)
-			FROM background_jobs WHERE id=$1 AND status='running' AND locked_by=$2
-			AND lease_token=$3::uuid FOR UPDATE`, claim.jobID, claim.owner, claim.token)
-	} else {
-		err = tx.GetContext(ctx, &active, `SELECT COALESCE(lease_expires_at>clock_timestamp(),false)
-			FROM background_jobs WHERE id=$1 AND status='running' AND locked_by=$2 FOR UPDATE`, claim.jobID, claim.owner)
-	}
+	err := tx.GetContext(ctx, &active, `SELECT COALESCE(lease_expires_at>clock_timestamp(),false)
+		FROM background_jobs WHERE id=$1 AND status='running' AND locked_by=$2
+		AND ($3::text = '' OR lease_token = NULLIF($3::text, '')::uuid)
+		FOR UPDATE`, claim.jobID, claim.owner, claim.token)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && !active) {
 		return ErrUsageClaimLost
 	}

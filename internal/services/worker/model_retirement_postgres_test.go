@@ -277,6 +277,10 @@ func TestFinalSummaryFailureIsPublicAndOwned(t *testing.T) {
  lease_expires_at=NOW()+interval '1 minute' WHERE resource_id=$1 AND job_type='summary_generation' RETURNING *`, record.ID, owner); err != nil {
 		t.Fatal(err)
 	}
+	// Even an exact owner cannot dispatch without its claim token.
+	missingToken := job
+	missingToken.LeaseToken = nil
+	p.runClaimedJob(0, &missingToken)
 	// A resumed stale claim belongs to this pool, but it no longer owns the row.
 	old := job
 	stale := p.instanceID + "/old"

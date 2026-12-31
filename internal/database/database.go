@@ -947,35 +947,6 @@ func (db *DB) UpdateAudioTranscriptionIfActive(ctx context.Context, at *models.A
 	return rows > 0, nil
 }
 
-// FailAudioTranscriptionAfterProcessingError gives clients a terminal,
-// retriable state when the worker cannot persist its final result. The durable
-// job and audio row transition together: either this worker still owns the job
-// and fails both, or a replacement has claimed it and this worker changes
-// neither. The source recording remains in durable storage for a safe retry.
-func (db *DB) FailAudioTranscriptionAfterProcessingError(
-	ctx context.Context,
-	id, backgroundJobID, workerID, message string,
-) (bool, error) {
-	return db.FailAudioTranscriptionAfterProcessingErrorWithLease(
-		ctx, JobLease{JobID: backgroundJobID, Owner: workerID}, id, message,
-	)
-}
-
-// UpdateAudioProcessing updates processing stage/progress without changing transcript payload.
-func (db *DB) UpdateAudioProcessing(ctx context.Context, id, stage string, progress int) error {
-	if progress < 0 {
-		progress = 0
-	}
-	if progress > 100 {
-		progress = 100
-	}
-	_, err := db.ExecContext(ctx,
-		`UPDATE audio_transcriptions SET processing_stage = $2, processing_progress = $3 WHERE id = $1`,
-		id, stage, progress,
-	)
-	return err
-}
-
 // IncrementAudioRetryCount increments retry_count and returns the new value.
 func (db *DB) IncrementAudioRetryCount(ctx context.Context, id string) (int, error) {
 	var retryCount int

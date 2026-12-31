@@ -238,7 +238,11 @@ func TestStoredAudioWaveformDurableJob(t *testing.T) {
 			return nil, err
 		}
 		active.Status = "completed"
-		if saved, err := db.CompleteAudioTranscriptionWithSegments(context.Background(), active, nil); err != nil || !saved {
+		lease, err := claimFixtureAudio(context.Background(), db, id)
+		if err != nil {
+			return nil, err
+		}
+		if saved, err := db.CompleteAudioTranscriptionWithSegmentsWithLease(context.Background(), lease, active, nil); err != nil || !saved {
 			return nil, fmt.Errorf("retranscription completion saved=%v: %w", saved, err)
 		}
 		file, err := os.Open(path)

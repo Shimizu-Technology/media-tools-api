@@ -92,7 +92,7 @@ BEGIN
         END IF;
 
         RAISE EXCEPTION 'background job lease expired or superseded'
-            USING ERRCODE = '40001';
+            USING ERRCODE = '40001', CONSTRAINT = 'processing_lease_fence';
     END IF;
 
     -- Live lease transferred to a new attempt/owner gets a fresh token.
@@ -109,7 +109,7 @@ BEGIN
        AND presented_token <> ''
        AND presented_token <> OLD.lease_token::text THEN
         RAISE EXCEPTION 'background job lease token mismatch'
-            USING ERRCODE = '40001';
+            USING ERRCODE = '40001', CONSTRAINT = 'processing_lease_fence';
     END IF;
 
     RETURN NEW;
@@ -131,7 +131,7 @@ DECLARE
     active_token UUID;
     active_expires_at TIMESTAMPTZ;
 BEGIN
-    IF ctrl IN ('cancel', 'delete', 'retry', 'expire_exhausted') THEN
+    IF ctrl IN ('cancel', 'delete', 'expire_exhausted') THEN
         RETURN NEW;
     END IF;
 
@@ -164,7 +164,7 @@ BEGIN
         IF active_token IS NULL OR presented_token <> active_token::text
            OR active_expires_at IS NULL OR active_expires_at <= clock_timestamp() THEN
             RAISE EXCEPTION 'audio transcription write rejected: stale or missing lease token'
-                USING ERRCODE = '40001';
+                USING ERRCODE = '40001', CONSTRAINT = 'processing_lease_fence';
         END IF;
         RETURN NEW;
     END IF;
@@ -174,11 +174,11 @@ BEGIN
     IF OLD.status IN ('completed', 'failed') THEN
         IF NEW.status = 'processing' THEN
             RAISE EXCEPTION 'audio transcription cannot transition directly from terminal status to processing'
-                USING ERRCODE = '40001';
+                USING ERRCODE = '40001', CONSTRAINT = 'processing_lease_fence';
         END IF;
         IF OLD.status = 'failed' AND NEW.status = 'completed' THEN
             RAISE EXCEPTION 'audio transcription cannot complete from failed status'
-                USING ERRCODE = '40001';
+                USING ERRCODE = '40001', CONSTRAINT = 'processing_lease_fence';
         END IF;
         IF NEW.status = OLD.status
            AND (
@@ -194,7 +194,7 @@ BEGIN
                )
            ) THEN
             RAISE EXCEPTION 'audio transcription progress write rejected on terminal status'
-                USING ERRCODE = '40001';
+                USING ERRCODE = '40001', CONSTRAINT = 'processing_lease_fence';
         END IF;
     END IF;
 
@@ -228,7 +228,7 @@ BEGIN
         IF active_token IS NULL OR presented_token <> active_token::text
            OR active_expires_at IS NULL OR active_expires_at <= clock_timestamp() THEN
             RAISE EXCEPTION 'audio checkpoint write rejected: stale or missing lease token'
-                USING ERRCODE = '40001';
+                USING ERRCODE = '40001', CONSTRAINT = 'processing_lease_fence';
         END IF;
         RETURN NEW;
     END IF;
@@ -236,7 +236,7 @@ BEGIN
     SELECT status INTO audio_status FROM audio_transcriptions WHERE id = NEW.audio_id;
     IF audio_status IS NULL OR audio_status NOT IN ('pending', 'processing') THEN
         RAISE EXCEPTION 'audio checkpoint write rejected: audio transcription is not active'
-            USING ERRCODE = '40001';
+            USING ERRCODE = '40001', CONSTRAINT = 'processing_lease_fence';
     END IF;
 
     RETURN NEW;
@@ -275,7 +275,7 @@ BEGIN
         IF active_token IS NULL OR presented_token <> active_token::text
            OR active_expires_at IS NULL OR active_expires_at <= clock_timestamp() THEN
             RAISE EXCEPTION 'media segment write rejected: stale or missing lease token'
-                USING ERRCODE = '40001';
+                USING ERRCODE = '40001', CONSTRAINT = 'processing_lease_fence';
         END IF;
     END IF;
 
@@ -288,3 +288,52 @@ CREATE TRIGGER enforce_media_segments_fence
     BEFORE INSERT OR UPDATE OR DELETE ON media_segments
     FOR EACH ROW
     EXECUTE FUNCTION enforce_media_segments_fence();
+
+-- The previous extractor writes by transcript ID even after it loses the
+-- job. Only a live claim can publish or fail an extraction once it starts.
+CREATE OR REPLACE FUNCTION enforce_transcript_processing_fence()
+RETURNS TRIGGER AS $$
+DECLARE
+    presented TEXT := COALESCE(current_setting('app.job_lease_token', true), '');
+BEGIN
+    IF current_setting('app.job_control', true) = 'expire_exhausted' THEN
+        RETURN NEW;
+    END IF;
+    IF OLD.status IN ('completed', 'failed') OR NOT EXISTS (
+        SELECT FROM background_jobs
+        WHERE job_type = 'transcript_extraction' AND resource_id = NEW.id
+          AND status = 'running' AND lease_token::text = presented
+          AND lease_expires_at > clock_timestamp()
+    ) THEN
+        RAISE EXCEPTION 'transcript write rejected: stale or missing lease token'
+            USING ERRCODE = '40001', CONSTRAINT = 'processing_lease_fence';
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS enforce_transcript_processing_fence ON transcripts;
+CREATE TRIGGER enforce_transcript_processing_fence
+    BEFORE UPDATE OF status, transcript_text, error_message ON transcripts
+    FOR EACH ROW EXECUTE FUNCTION enforce_transcript_processing_fence();
+
+-- A legacy extractor may ignore a rejected write and still try to notify.
+-- It must create a delivery record before sending. Only the upgraded path
+-- marks this insert, after winning a committed transition.
+CREATE OR REPLACE FUNCTION enforce_processing_delivery_writer()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF current_setting('app.processing_delivery', true) IS DISTINCT FROM '061' THEN
+        RAISE EXCEPTION 'delivery requires an upgraded processing worker'
+            USING ERRCODE = '40001', CONSTRAINT = 'processing_lease_fence';
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS enforce_processing_delivery_writer ON webhook_deliveries;
+CREATE TRIGGER enforce_processing_delivery_writer
+    BEFORE INSERT ON webhook_deliveries
+    FOR EACH ROW WHEN (NEW.event IN ('transcript.failed', 'transcript.completed',
+        'audio.failed', 'audio.completed', 'summary.failed', 'summary.completed', 'batch.completed'))
+    EXECUTE FUNCTION enforce_processing_delivery_writer();

@@ -159,7 +159,7 @@ func (db *DB) refuseSummarySlotAttempt(ctx context.Context, jobID string) error 
 	return tx.Commit()
 }
 
-// Run only inside the transaction that changed an active job to failed.
+// Run only in the transaction that owns the job lock and will mark it failed.
 // The state transition and the refund either both commit or both roll back.
 func releaseSummarySlot(ctx context.Context, tx *sqlx.Tx, job models.BackgroundJob) error {
 	if job.JobType != "summary_generation" && job.JobType != "audio_summary" {

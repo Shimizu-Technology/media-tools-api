@@ -248,15 +248,15 @@ func TestWakeAfterAudioPublicationSignalsWithoutReenqueue(t *testing.T) {
 		return true, nil
 	}
 
-	pool.wakeAfterAudioPublication()
+	pool.Wake()
 
 	if got := enqueueCalls.Load(); got != 0 {
-		t.Fatalf("wakeAfterAudioPublication() called enqueueBackgroundJob %d times, want 0", got)
+		t.Fatalf("Wake() called enqueueBackgroundJob %d times, want 0", got)
 	}
 	select {
 	case <-pool.wake:
 	default:
-		t.Fatal("wakeAfterAudioPublication() did not signal worker wake channel")
+		t.Fatal("Wake() did not signal worker wake channel")
 	}
 }
 
@@ -285,7 +285,7 @@ func TestWakeAfterAudioPublicationDoesNotResurrectDeletedFormattingJob(t *testin
 		t.Fatal("worker did not perform initial startup claim")
 	}
 
-	pool.wakeAfterAudioPublication()
+	pool.Wake()
 
 	select {
 	case <-claims:

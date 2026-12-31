@@ -213,12 +213,13 @@ func (db *DB) RequestAccountDeletionWithReceipt(
 		return nil, fmt.Errorf("collect account local uploads: %w", err)
 	}
 
-	purgeStatements := []string{
-		`DELETE FROM background_jobs WHERE
+	const purgeJobs = `DELETE FROM background_jobs WHERE
 			(job_type = 'transcript_extraction' AND resource_id IN (SELECT id FROM delete_transcripts))
 			OR (job_type = 'summary_generation' AND resource_id IN (SELECT id FROM delete_summaries))
 			OR (job_type IN ('audio_transcription', 'audio_summary', 'audio_transcript_formatting', 'audio_waveform')
-				AND resource_id IN (SELECT id FROM delete_audio))`,
+				AND resource_id IN (SELECT id FROM delete_audio))`
+	purgeStatements := []string{
+		purgeJobs,
 		`DELETE FROM collection_items WHERE
 			(item_type = 'transcript' AND item_id IN (SELECT id FROM delete_transcripts))
 			OR (item_type = 'audio' AND item_id IN (SELECT id FROM delete_audio))
@@ -242,6 +243,10 @@ func (db *DB) RequestAccountDeletionWithReceipt(
 		`DELETE FROM audio_upload_sessions WHERE user_id = $1 OR api_key_id IN (SELECT id FROM delete_api_keys)`,
 		`DELETE FROM transcripts WHERE id IN (SELECT id FROM delete_transcripts)`,
 		`DELETE FROM audio_transcriptions WHERE id IN (SELECT id FROM delete_audio)`,
+		// The first pass can wait for a publisher that commits new jobs
+		// outside its snapshot. With the parents gone, a fresh statement
+		// sees those jobs and no recovery transaction can add more.
+		purgeJobs,
 		`DELETE FROM pdf_extractions WHERE id IN (SELECT id FROM delete_pdfs)`,
 		`DELETE FROM batches WHERE id IN (SELECT id FROM delete_batches)`,
 		`DELETE FROM api_keys WHERE id IN (SELECT id FROM delete_api_keys)`,

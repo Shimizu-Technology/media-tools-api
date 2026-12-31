@@ -2,6 +2,12 @@
 -- Drain active workers before rolling back this migration so no in-flight
 -- worker assumes database-enforced lease token fencing.
 
+DROP TRIGGER IF EXISTS enforce_processing_delivery_writer ON webhook_deliveries;
+DROP FUNCTION IF EXISTS enforce_processing_delivery_writer();
+
+DROP TRIGGER IF EXISTS enforce_transcript_processing_fence ON transcripts;
+DROP FUNCTION IF EXISTS enforce_transcript_processing_fence();
+
 DROP TRIGGER IF EXISTS enforce_media_segments_fence ON media_segments;
 DROP FUNCTION IF EXISTS enforce_media_segments_fence();
 

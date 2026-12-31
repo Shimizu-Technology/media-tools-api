@@ -30,10 +30,15 @@ func TestCompletedChunkResumesWithoutProviderCall(t *testing.T) {
 	defer db.Close()
 	id := uuid.NewString()
 	ctx := context.Background()
-	if _, err := db.ExecContext(ctx, `INSERT INTO audio_transcriptions(id,filename,original_name,status) VALUES($1,'chunk.mp3','chunk.mp3','processing')`, id); err != nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO audio_transcriptions(id,filename,original_name,status) VALUES($1,'chunk.mp3','chunk.mp3','pending')`, id); err != nil {
 		t.Fatal(err)
 	}
 	defer db.ExecContext(ctx, `DELETE FROM audio_transcriptions WHERE id=$1`, id)
+	defer func() {
+		if _, err := db.ExecContext(ctx, `DELETE FROM background_jobs WHERE resource_id=$1`, id); err != nil {
+			t.Error(err)
+		}
+	}()
 	calls := 0
 	original := http.DefaultTransport
 	http.DefaultTransport = checkpointTransport(func(r *http.Request) (*http.Response, error) {
@@ -49,11 +54,18 @@ func TestCompletedChunkResumesWithoutProviderCall(t *testing.T) {
 	for attempt := 0; attempt < 2; attempt++ {
 		p := NewPool(1, 1, db, nil, nil)
 		p.SetAudioTranscriber(audio.NewTranscriberWithOptions("fake-key", audio.TranscriberOptions{Model: "fixture-speech"}))
-		results, stats, err := p.transcribeChunksWithTimings(ctx, id, "private.mp3", []string{path}, 60, 60)
+		lease, err := claimFixtureAudio(ctx, db, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		results, stats, err := p.transcribeChunksWithLeaseAndTimings(ctx, lease, id, "private.mp3", []string{path}, 60, 60)
 		if !stats.checkpointObserved || stats.checkpointHits != attempt || stats.checkpointWrites != 1-attempt || stats.providerCalls != 1-attempt {
 			t.Fatalf("attempt %d: unexpected checkpoint stats %+v, error %v", attempt, stats, err)
 		}
 		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.ExpireBackgroundJobLeaseWithLease(ctx, lease); err != nil {
 			t.Fatal(err)
 		}
 		if len(results) != 1 || results[0].Text == "" {
@@ -96,4 +108,36 @@ func TestPanickingJobAtomicallyFailsItsItem(t *testing.T) {
 	if itemStatus != "failed" || jobStatus != "failed" {
 		t.Fatalf("item=%s job=%s", itemStatus, jobStatus)
 	}
+}
+
+// Exercise a new database-issued token for each attempt on the fixture.
+func claimFixtureAudio(ctx context.Context, db *database.DB, id string) (database.JobLease, error) {
+	var lease database.JobLease
+	err := db.QueryRowContext(ctx, `UPDATE background_jobs SET status='running',
+ attempts=attempts+1, locked_by='fixture',lease_expires_at=clock_timestamp()+interval '1 minute'
+ WHERE resource_id=$1 AND job_type='audio_transcription' AND (status='queued' OR lease_expires_at<=clock_timestamp())
+ RETURNING id,locked_by,lease_token`, id).Scan(&lease.JobID, &lease.Owner, &lease.Token)
+	return lease, err
+}
+
+// Provider-only tests use a pool without database persistence.
+func (p *Pool) transcribeChunks(
+	ctx context.Context,
+	audioID, originalName string,
+	paths []string,
+	chunkSeconds int,
+	sourceDuration float64,
+) ([]chunkTranscription, error) {
+	results, _, err := p.transcribeChunksWithLeaseAndTimings(ctx, database.JobLease{}, audioID, originalName, paths, chunkSeconds, sourceDuration)
+	return results, err
+}
+
+func (p *Pool) transcribeChunksWithTimings(
+	ctx context.Context,
+	audioID, originalName string,
+	paths []string,
+	chunkSeconds int,
+	sourceDuration float64,
+) ([]chunkTranscription, chunkTimingStats, error) {
+	return p.transcribeChunksWithLeaseAndTimings(ctx, database.JobLease{}, audioID, originalName, paths, chunkSeconds, sourceDuration)
 }

@@ -150,9 +150,12 @@ func (db *DB) GetActiveWebhooksForEvent(ctx context.Context, event string, userI
 
 // CreateWebhookDelivery inserts a new webhook delivery record.
 func (db *DB) CreateWebhookDelivery(ctx context.Context, d *models.WebhookDelivery) error {
+	// Set the writer version within this statement only. An older extractor
+	// could ignore a failed publication and still attempt a delivery.
 	query := `
 		INSERT INTO webhook_deliveries (webhook_id, event, payload, status, attempts, last_error, response_code)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		SELECT $1, $2, $3, $4, $5, $6, $7
+		FROM set_config('app.processing_delivery', '061', true)
 		RETURNING id, created_at`
 
 	return db.QueryRowContext(ctx, query,
