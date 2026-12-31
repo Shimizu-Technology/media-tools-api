@@ -521,6 +521,16 @@ func TestSpeechRequiresNonzeroSegment(t *testing.T) {
 	}
 }
 
+func addWordTimes(segs []Segment) {
+	for i, seg := range segs {
+		tokens := strings.Fields(seg.Text)
+		for j, word := range tokens {
+			at := seg.Start + (seg.End-seg.Start)*float64(j)/float64(len(tokens))
+			segs[i].Words = append(segs[i].Words, Word{W: word, Start: at})
+		}
+	}
+}
+
 func TestAsymmetricOverlapCoverage(t *testing.T) {
 	a := Excerpt{Start: 0, End: 10, Speaker: "A", Text: "one two three four"}
 	b := Excerpt{Start: 0, End: 10, Speaker: "B", Text: "alpha beta gamma delta epsilon zeta eta theta iota kappa"}
@@ -542,18 +552,37 @@ func TestAsymmetricOverlapCoverage(t *testing.T) {
 				},
 			} {
 				if timed {
-					for i, seg := range segs {
-						tokens := strings.Fields(seg.Text)
-						for j, word := range tokens {
-							at := seg.Start + (seg.End-seg.Start)*float64(j)/float64(len(tokens))
-							segs[i].Words = append(segs[i].Words, Word{W: word, Start: at})
-						}
-					}
+					addWordTimes(segs)
 				}
 				s := ScoreSample(ref, Hypothesis{Segments: segs}, Capabilities{Speakers: true}, testScoring)
 				missing := strings.HasSuffix(name, "only")
 				if (s.HiddenOmission > 0) != missing || (len(s.Disqualify) > 0) != missing || (missing && s.Categories[CatReliable] != 50) || (!missing && s.Categories[CatReliable] != 100) {
 					t.Errorf("%s reversed=%v timed=%v hidden=%d reliability=%v reasons=%v", name, reverse, timed, s.HiddenOmission, s.Categories[CatReliable], s.Disqualify)
+				}
+			}
+		}
+	}
+}
+
+func TestRecognitionErrorsCannotFillAnAbsentOverlappingTurn(t *testing.T) {
+	b := Excerpt{Start: 0, End: 10, Speaker: "B", Text: "alpha beta gamma delta epsilon zeta eta theta iota kappa"}
+	for _, short := range []string{"yes okay", "one two three four"} {
+		a := Excerpt{Start: 0, End: 10, Speaker: "A", Text: short}
+		for _, exs := range [][]Excerpt{{a, b}, {b, a}} {
+			ref := Reference{DurationSec: 10, Speakers: 2, Excerpts: exs}
+			for _, segs := range [][]Segment{
+				{{End: 10, Speaker: "x", Text: "alpha beta gamma delta epsilon zeta eta theta iota kappas"}},
+				{{End: 3, Speaker: "x", Text: "alpha beta gammas"}, {Start: 3, End: 6, Speaker: "x", Text: "delta epsilon zetas"}, {Start: 6, End: 10, Speaker: "x", Text: "eta theta iota kappas"}},
+				{{End: 10, Speaker: "x", Text: "alfa beta gamma delta epsilon zeta eta theta iota kappa"}},
+			} {
+				for _, timed := range []bool{false, true} {
+					if timed {
+						addWordTimes(segs)
+					}
+					s := ScoreSample(ref, Hypothesis{Segments: segs}, Capabilities{Speakers: true}, testScoring)
+					if s.HiddenOmission != 1 || len(s.Disqualify) == 0 || s.Categories[CatReliable] != 50 {
+						t.Errorf("turn %q, segments %d timed=%v hidden=%d coverage=%v", short, len(segs), timed, s.HiddenOmission, s.Categories[CatReliable])
+					}
 				}
 			}
 		}

@@ -260,6 +260,7 @@ type speechUnit struct {
 	start, end    float64
 	span          Span
 	token, phrase string
+	segment       int
 	wordTimed     bool
 }
 
@@ -296,7 +297,7 @@ func wordMid(w Word) float64 {
 
 func extractSpeechUnits(h Hypothesis) []speechUnit {
 	var units []speechUnit
-	for _, seg := range h.Segments {
+	for index, seg := range h.Segments {
 		segToks := normalize(seg.Text)
 		if len(segToks) == 0 || seg.End <= seg.Start {
 			continue
@@ -310,7 +311,7 @@ func extractSpeechUnits(h Hypothesis) []speechUnit {
 				for _, token := range normalize(w.W) {
 					units = append(units, speechUnit{
 						start: w.Start, end: max(w.Start, w.End), span: segSpan,
-						token: token, phrase: phrase, wordTimed: true,
+						segment: index, token: token, phrase: phrase, wordTimed: true,
 					})
 				}
 			}
@@ -319,7 +320,7 @@ func extractSpeechUnits(h Hypothesis) []speechUnit {
 		for _, token := range segToks {
 			units = append(units, speechUnit{
 				start: seg.Start, end: seg.End, span: segSpan,
-				token: token, phrase: phrase,
+				segment: index, token: token, phrase: phrase,
 			})
 		}
 	}
@@ -402,7 +403,26 @@ func allocateCoverage(excerpts []Excerpt, units []speechUnit, gaps []Span) (word
 	}
 	fromSource := make([]int, nU)
 	matches := make([][]match, nU)
+	// A recognition error cannot by itself prove that a second speaker
+	// was present. Count matching words across the whole segment first,
+	// so an error at the start and one at the end get the same treatment.
+	segmentHits := make([]int, nEx)
+	segmentEnd := 0
 	for i, u := range units {
+		if i == segmentEnd {
+			clear(segmentHits)
+			for segmentEnd < nU && units[segmentEnd].segment == u.segment {
+				word := units[segmentEnd]
+				for j, ex := range excerpts {
+					if vocab[j][word.token] {
+						if ok, _ := unitMatchesExcerpt(word, ex); ok {
+							segmentHits[j]++
+						}
+					}
+				}
+				segmentEnd++
+			}
+		}
 		for j, ex := range excerpts {
 			if ex.Inaudible {
 				continue
@@ -427,13 +447,18 @@ func allocateCoverage(excerpts []Excerpt, units []speechUnit, gaps []Span) (word
 		// Do not let flow reassign a word to a simultaneous turn with
 		// no matching text simply to fill that turn's quota. Adjacent
 		// windows remain eligible when a segment crosses a boundary.
-		eligible := matches[i][:0]
+		eligible := make([]match, 0, len(matches[i]))
 		for _, m := range matches[i] {
 			x := excerpts[m.excerpt]
 			weaker := false
 			for _, other := range matches[i] {
 				y := excerpts[other.excerpt]
-				if m.affinity == 0 && other.affinity > 0 && overlaps(x.Start, x.End, y.Start, y.End) > 0 {
+				if m.affinity > 0 || other.excerpt == m.excerpt || overlaps(x.Start, x.End, y.Start, y.End) == 0 {
+					continue
+				}
+				// Without a token match, require supporting words in this
+				// segment. Never use a stray word to fill a missing turn.
+				if other.affinity > 0 || segmentHits[m.excerpt] == 0 || segmentHits[other.excerpt] > segmentHits[m.excerpt] {
 					weaker = true
 					break
 				}
@@ -443,6 +468,9 @@ func allocateCoverage(excerpts []Excerpt, units []speechUnit, gaps []Span) (word
 			}
 		}
 		matches[i] = eligible
+		if len(eligible) == 0 {
+			continue
+		}
 		// Prefer an exact turn, then a phrase, then a matching word.
 		// Break timing ties independently of reference input order.
 		slices.SortFunc(matches[i], func(x, y match) int {

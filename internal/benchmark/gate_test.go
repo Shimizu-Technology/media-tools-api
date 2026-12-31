@@ -572,3 +572,32 @@ func TestGatePendingReservationsCountAgainstSharedBalanceWithoutDoubleCountingSp
 		t.Fatalf("concurrent shared balance: granted=%d insuff=%d", granted, insuff)
 	}
 }
+
+// Settle on another ledger handle after the provider has taken its snapshot,
+// but before the authorization can reserve against it.
+type settlingBalance struct{ ledger *Ledger }
+
+func (b settlingBalance) Available(context.Context, string) (int64, bool, error) {
+	return 5000, true, b.ledger.Settle("first", 1, 2500)
+}
+
+func TestBalanceLookupRacingSettlement(t *testing.T) {
+	clock := newFakeClock()
+	g, l := newGate(t, clock, liveManifest(t, clock, nil))
+	first := dispatch
+	first.OpID = "first"
+	if _, err := g.Authorize(context.Background(), first); err != nil {
+		t.Fatal(err)
+	}
+	second, err := OpenLedger(l.dir, l.trial, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Balance = settlingBalance{second}
+	if _, err := g.Authorize(context.Background(), dispatch); !errors.Is(err, ErrInsufficientBalance) {
+		t.Fatalf("stale balance authorized another 3065 with only 2500 left: %v", err)
+	}
+	if s, err := l.Status(); err != nil || s.SettledMicro != 2500 || len(s.Reservations) != 1 {
+		t.Fatalf("unexpected reservations: %+v %v", s, err)
+	}
+}

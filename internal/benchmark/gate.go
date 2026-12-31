@@ -42,7 +42,8 @@ func WorstCase(step Step, s *Sample) (map[string]int64, error) {
 	return out, nil
 }
 
-// BalanceSource reports the funded balance for a provider account. known is
+// BalanceSource reports the funded balance for a provider account. It must
+// include charges settled before the lookup, or report unknown. known is
 // false when the provider exposes no trustworthy signal; that refuses dispatch.
 type BalanceSource interface {
 	Available(ctx context.Context, provider string) (micro int64, known bool, err error)
@@ -154,6 +155,19 @@ func (g *Gate) Authorize(ctx context.Context, req DispatchRequest) (*Permit, err
 	if g.Balance == nil {
 		return nil, ErrUnknownBalance
 	}
+	if g.Ledger == nil {
+		return nil, ErrLedgerUnavailable
+	}
+	// Capture the journal position before asking for the balance. No file
+	// lock is held across provider I/O. Reserve accounts for intervening
+	// settlements while it holds the same cross-process lock.
+	var seq int64
+	if err := g.Ledger.withContext(ctx, false, func(t *txn) error {
+		seq = t.st.seq
+		return nil
+	}); err != nil {
+		return nil, err
+	}
 	bal, known, err := g.Balance.Available(ctx, c.Provider)
 	if err != nil {
 		return nil, errors.Join(ErrUnknownBalance, err)
@@ -164,12 +178,9 @@ func (g *Gate) Authorize(ctx context.Context, req DispatchRequest) (*Permit, err
 	if bal < need {
 		return nil, ErrInsufficientBalance
 	}
-	if g.Ledger == nil {
-		return nil, ErrLedgerUnavailable
-	}
 	_, err = g.Ledger.reserve(ctx, ReserveRequest{
 		OpID: req.OpID, Attempt: req.Attempt, MaxAttempts: m.MaxAttempts,
-		Provider: c.Provider, AvailableBalance: &bal,
+		Provider: c.Provider, AvailableBalance: &bal, balanceSeq: &seq,
 		ManifestRev: m.Revision, ManifestDigest: m.Digest, Breakdown: breakdown,
 		Lease: time.Duration(m.Budget.LeaseSeconds) * time.Second,
 	})

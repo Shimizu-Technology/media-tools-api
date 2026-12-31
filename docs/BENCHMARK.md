@@ -86,7 +86,9 @@ Each output word contributes once to WER/entity scoring when it falls inside
 any audible checked excerpt, and each word can support at most one audible
 reference excerpt for coverage. For simultaneous turns, a word matching
 one speaker's reference cannot fill a turn that lacks that word. The scorer
-prefers a matching full turn, then a phrase, then a token. Shared words and
+prefers a matching full turn, then a phrase, then a token. Unmatched words
+can support a simultaneous turn only if the same segment has matching words
+for that turn and no competing turn has stronger evidence. Shared words and
 recognition errors can be ambiguous. Inspect overlapping turns manually,
 especially if speakers repeat each other or labels are missing.
 
@@ -213,12 +215,14 @@ operator account.
 live manifest and live evidence, the explicit network flag, approval expiry,
 a non-fixture candidate, a pinned version, an approved step host, an approved
 and fingerprinted sample, the sample's permitted destinations, a known worst
-case cost, a known balance at or above that cost, and finally the ledger
-reservation. Under the ledger lock, the reservation check also subtracts
+case cost, the current ledger position, a known balance at or above that cost,
+and finally the ledger reservation. The provider lookup runs outside the lock.
+Under the lock, the reservation check subtracts same-provider costs settled
+since the lookup began (they may be missing from the balance) and
 outstanding, expired and ambiguous reservations for that provider from the reported
-account balance while excluding already-settled spend so spent funds are not
-double counted. If any earlier check fails, it returns before touching the
-ledger.
+account balance. A fresh lookup excludes earlier settlements. A balance source
+must reflect confirmed costs at the start of each lookup or report unknown.
+Failed balance checks never create a reservation.
 
 `GuardedTransport` sends a request only with a valid, unused permit for that
 exact HTTPS host on the default port. Immediately before dispatch it checks

@@ -84,6 +84,7 @@ type ReservationView struct {
 	Breakdown      map[string]int64
 	ManifestRev    int
 	AmbiguousCause string
+	settledSeq     int64 // journal position of confirmed cost, rebuilt on replay
 }
 
 // Snapshot summarizes the trial. Committed counts settled actuals plus the
@@ -186,7 +187,7 @@ func (st *ledgerState) apply(r record) error {
 		if !ok {
 			return fmt.Errorf("%w: settle without reservation", ErrLedgerCorrupt)
 		}
-		res.State, res.ActualMicro = StateSettled, r.AmountMicroUSD
+		res.State, res.ActualMicro, res.settledSeq = StateSettled, r.AmountMicroUSD, r.Seq
 		if r.AmountMicroUSD > res.ReservedMicro {
 			st.frozen = true
 		}
@@ -568,6 +569,7 @@ type ReserveRequest struct {
 	MaxAttempts      int
 	Provider         string
 	AvailableBalance *int64
+	balanceSeq       *int64 // last record before the provider balance lookup
 	ManifestRev      int
 	ManifestDigest   string
 	Breakdown        map[string]int64
@@ -648,14 +650,17 @@ func (l *Ledger) reserve(ctx context.Context, req ReserveRequest) (*Reservation,
 		if req.AvailableBalance != nil {
 			// A timeout or lost reply can still result in a charge. Hold that
 			// amount against the provider balance as well as the trial cap.
-			// Only confirmed settlements are reflected in the reported balance.
+			// A settlement after the lookup began may be missing from the
+			// balance. Include its actual cost until a fresh lookup.
 			var pendingForProvider int64
 			for _, r := range st.reservations {
-				if r.state(now) == StateSettled {
+				if req.Provider != "" && r.Provider != "" && req.Provider != r.Provider {
 					continue
 				}
-				if req.Provider == "" || r.Provider == "" || r.Provider == req.Provider {
+				if r.State != StateSettled {
 					pendingForProvider += r.ReservedMicro
+				} else if req.balanceSeq != nil && r.settledSeq > *req.balanceSeq {
+					pendingForProvider += r.ActualMicro
 				}
 			}
 			if *req.AvailableBalance < pendingForProvider || *req.AvailableBalance-pendingForProvider < amount {
