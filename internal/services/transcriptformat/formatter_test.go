@@ -14,14 +14,11 @@ func (panicTransport) RoundTrip(*http.Request) (*http.Response, error) {
 	panic("unexpected remote network call from deterministic local formatter")
 }
 
-func TestExactTokensEqualAndLexicallyEquivalent(t *testing.T) {
+func TestExactTokensEqual(t *testing.T) {
 	source := "Testing this, and I’m still testing. One, two, three—let’s see!"
 	formatted := "Testing this, and I’m still testing.\n\nOne, two, three—let’s see!"
 	if !ExactTokensEqual(source, formatted) {
 		t.Fatal("paragraph break only should preserve exact token identity")
-	}
-	if !LexicallyEquivalent(source, formatted) {
-		t.Fatal("paragraph break only should remain lexically equivalent")
 	}
 	for _, bad := range []string{
 		"Testing this and I’m still testing.\n\nOne, two, three—let’s see!",  // dropped comma
@@ -35,22 +32,40 @@ func TestExactTokensEqualAndLexicallyEquivalent(t *testing.T) {
 	}
 }
 
-func TestLexicallyEquivalentRejectsChangedWords(t *testing.T) {
+func TestExactTokensEqualRejectsChangedWords(t *testing.T) {
 	tests := []struct {
 		name      string
 		formatted string
 	}{
-		{name: "addition", formatted: "Testing this thoroughly."},
-		{name: "deletion", formatted: "Testing."},
-		{name: "replacement", formatted: "Reviewing this."},
-		{name: "reordering", formatted: "This testing."},
+		{name: "addition", formatted: "testing this thoroughly"},
+		{name: "deletion", formatted: "testing"},
+		{name: "replacement", formatted: "reviewing this"},
+		{name: "reordering", formatted: "this testing"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if LexicallyEquivalent("testing this", tt.formatted) {
+			if ExactTokensEqual("testing this", tt.formatted) {
 				t.Fatalf("unsafe rewrite %q was accepted", tt.formatted)
 			}
 		})
+	}
+}
+
+func TestUnpunctuatedTailBoundary(t *testing.T) {
+	for _, tail := range []int{21, unpunctOrphanTail - 1, unpunctOrphanTail} {
+		source := strings.Repeat("Håfa\u00a0", defaultUnpunctChunk) + strings.Repeat("東京 ", tail-1) + "Guåhan"
+		result, err := New().Format(t.Context(), source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		separator := " "
+		if tail == unpunctOrphanTail {
+			separator = "\n\n"
+		}
+		want := strings.Repeat("Håfa ", defaultUnpunctChunk-1) + "Håfa" + separator + strings.Repeat("東京 ", tail-1) + "Guåhan"
+		if result.Text != want {
+			t.Errorf("tail of %d words: got %q, want %q", tail, result.Text, want)
+		}
 	}
 }
 

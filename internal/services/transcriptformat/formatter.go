@@ -75,9 +75,8 @@ func (f *Formatter) CheckAvailability() error {
 	return nil
 }
 
-// Format lays out source into readable paragraphs without altering any spoken
-// word, punctuation mark, or Unicode character, and without making any remote
-// provider call.
+// Format normalizes whitespace and lays out paragraphs locally. It preserves
+// each non-whitespace token exactly, including punctuation and letter case.
 func (f *Formatter) Format(ctx context.Context, source string) (*Result, error) {
 	if err := f.CheckAvailability(); err != nil {
 		return nil, err
@@ -133,43 +132,6 @@ func ExactTokensEqual(source, formatted string) bool {
 	left := strings.Fields(source)
 	right := strings.Fields(formatted)
 	return len(left) > 0 && slices.Equal(left, right)
-}
-
-// LexicallyEquivalent ignores case and punctuation while requiring the exact
-// same ordered sequence of letter/number tokens.
-func LexicallyEquivalent(source, formatted string) bool {
-	left := lexicalTokens(source)
-	right := lexicalTokens(formatted)
-	if len(left) == 0 || len(left) != len(right) {
-		return false
-	}
-	for i := range left {
-		if left[i] != right[i] {
-			return false
-		}
-	}
-	return true
-}
-
-func lexicalTokens(value string) []string {
-	var tokens []string
-	var token []rune
-	flush := func() {
-		if len(token) == 0 {
-			return
-		}
-		tokens = append(tokens, strings.ToLower(string(token)))
-		token = token[:0]
-	}
-	for _, r := range value {
-		if unicode.IsLetter(r) || unicode.IsNumber(r) {
-			token = append(token, r)
-		} else {
-			flush()
-		}
-	}
-	flush()
-	return tokens
 }
 
 func splitExistingParagraphs(value string) []string {
@@ -328,12 +290,13 @@ func splitLongUnpunctuated(tokens []string) [][]string {
 		if splitAt == -1 {
 			splitAt = start + defaultUnpunctChunk
 		}
+		// Keep a short final phrase with this paragraph.
+		if len(tokens)-splitAt < unpunctOrphanTail {
+			chunks = append(chunks, tokens[start:])
+			break
+		}
 		chunks = append(chunks, tokens[start:splitAt])
 		start = splitAt
-	}
-	if len(chunks) >= 2 && len(chunks[len(chunks)-1]) < unpunctOrphanTail {
-		chunks[len(chunks)-2] = append(chunks[len(chunks)-2], chunks[len(chunks)-1]...)
-		chunks = chunks[:len(chunks)-1]
 	}
 	return chunks
 }

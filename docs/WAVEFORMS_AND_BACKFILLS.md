@@ -220,13 +220,16 @@ summary service with a synthetic provider response and verifies its completed
 summary and real segment citation with a null timestamp; no new summarizer or
 fabricated seek time is introduced.
 
-Fresh recording/transcription, summary and other existing jobs keep priority 0.
-New waveform work uses priority 5; backfill dispatch and child jobs use priority 10.
+Foreground transcription and summary jobs keep priority 0. Paragraph formatting
+uses priority 3, including legacy formatting jobs queued at priority 0. Waveform
+work uses priority 5. Backfill dispatch and child jobs use priority 10.
 Only one job with positive priority may run across all worker processes, protected
 by a short transaction advisory lock while claiming. With production's three
 workers, two slots remain available to normal work. Fresh jobs are claimed before
 queued maintenance. Sleeping workers ignore blocked maintenance until its lease or
-completion signal, avoiding a busy polling loop. Running jobs aren't preempted. Expired maintenance leases are reclaimed before
+completion signal, avoiding a busy polling loop. Running jobs aren't preempted.
+A waveform or backfill can delay paragraph formatting, but the raw transcript
+stays readable while it waits. Expired maintenance leases are reclaimed before
 queued maintenance siblings, while priority-0 work still wins. A blocked expired
 maintenance row is excluded from wake timing until the active maintenance lease
 expires, preventing an idle-worker polling loop.
