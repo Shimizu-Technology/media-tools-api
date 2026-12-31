@@ -450,6 +450,11 @@ func TestEvaluateSpeechRetention(t *testing.T) {
 		// more than 15s away that the retry filled in: their extra words
 		// share the drop's group but must not cancel the drop itself.
 		{"repaired stretches further away do not cancel a real loss", 471, []MediaSegment{textSeg(0, 75, words(188)), textSeg(75, 85, words(10)), textSeg(85, 100, words(38)), textSeg(100, 110, words(25)), textSeg(110, 125, words(38)), textSeg(125, 135, words(10)), textSeg(135, 200, words(162))}, []MediaSegment{textSeg(0, 75, words(188)), textSeg(75, 85, words(25)), textSeg(85, 91, words(19)), textSeg(95, 100, words(19)), textSeg(110, 115, words(19)), textSeg(119, 125, words(19)), textSeg(125, 135, words(25)), textSeg(135, 200, words(162))}, 476, false, "1:40–1:50"},
+		// A 6s real loss (just under the single-span minimum) and, in a
+		// separate group, two kept pauses whose words moved out to the
+		// group's far edges: each pause looks short locally, but the group
+		// lost nothing, so its time must not push the loss over 8s.
+		{"pauses in a group that lost nothing do not add lost time", 127, []MediaSegment{textSeg(0, 16, words(16)), textSeg(16, 20, words(4)), textSeg(20, 26, words(6)), textSeg(26, 30, words(4)), textSeg(30, 34, words(4)), textSeg(34, 40, words(6)), textSeg(40, 45, words(8)), textSeg(45, 50, words(5)), textSeg(50, 54, words(4)), textSeg(54, 58, words(4)), textSeg(58, 62, words(4)), textSeg(62, 66, words(4)), textSeg(66, 85, words(19)), textSeg(85, 91, words(20)), textSeg(91, 110, words(19))}, []MediaSegment{textSeg(0, 16, words(16)), textSeg(16, 20, words(7)), textSeg(20, 26, words(6)), textSeg(26, 30, words(8)), textSeg(34, 40, words(6)), textSeg(40, 45, words(2)), textSeg(45, 50, words(5)), textSeg(54, 58, words(8)), textSeg(58, 62, words(4)), textSeg(62, 66, words(7)), textSeg(66, 85, words(19)), textSeg(91, 110, words(19))}, 107, true, ""},
 		{"unspaced script regrouped into longer segments", 100, japaneseFive, regrouped, 25, true, ""},
 		{"unspaced script collapsing to one word in a short recording", 1, []MediaSegment{textSeg(0, 20, strings.Repeat("今日は会議の議題について話します", 4))}, []MediaSegment{textSeg(0, 20, "はい")}, 1, false, "words where your earlier transcript had"},
 		{"short speech after leading silence", 60, []MediaSegment{textSeg(10, 35, words(60))}, []MediaSegment{textSeg(10, 110, words(60))}, 60, true, ""},

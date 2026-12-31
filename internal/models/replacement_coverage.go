@@ -309,10 +309,10 @@ const (
 //     alone, so a correct retry of an untimed stored loop can be rejected.
 //   - Filler over less than about 20s of steady speech can pass (not safe:
 //     the retry is accepted).
-//   - A dropped stretch of about 10s can pass when, within
-//     lostSpeechContextSeconds of it, the retry heard many more words in a
-//     sparse stretch than the earlier transcript did (not safe: counts
-//     cannot tell new words from moved ones).
+//   - A dropped stretch of about 10s, occasionally up to 20s, can pass
+//     when, within lostSpeechContextSeconds of it, the retry heard many
+//     more words in a sparse stretch than the earlier transcript did (not
+//     safe: counts cannot tell new words from moved ones).
 //   - Stored loops shorter than storedRepeatRunMin, or inside one segment,
 //     still count as speech.
 //   - Sparse speech just above minLostSpeechWordsPerSecond next to a long
@@ -323,7 +323,9 @@ const (
 //   - A small loss right beside a kept split-out pause rejects the retry.
 //   - An earlier transcript whose segments stretch over long silences
 //     (beyond about 8s) after most stretches of speech can reject a retry
-//     that times those silences properly.
+//     that times those silences properly; so can shorter silences (about
+//     4-9s) inside only some segments, when the retry also has 5-10% fewer
+//     words.
 //   - Segments without usable timestamps do not count toward a timed
 //     retry's words.
 func EvaluateSpeechRetention(priorWords int, priorSegments []MediaSegment, candidateWords int, candidateSegments []MediaSegment) ReplacementCoverageDecision {
