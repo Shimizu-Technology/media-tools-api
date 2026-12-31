@@ -1,0 +1,25 @@
+{
+  "case_code": "J1-TTL",
+  "task": "title",
+  "checked": true,
+  "checked_by": "synthetic-rubric",
+  "expect_abstention": false,
+  "expected_facts": [
+    {
+      "id": "tamuning-cutover",
+      "kind": "topic",
+      "description": "Grounded in Tamuning repeater cutover",
+      "match_any": [
+        "Tamuning",
+        "Hagatna"
+      ],
+      "critical": true
+    }
+  ],
+  "forbidden_claims": [
+    "partial transcript",
+    "Yigo",
+    "9900"
+  ],
+  "rubric_notes": "J1 title: grounded in supplied meeting, concise, no partial-warning leakage, no invented places or figures."
+}

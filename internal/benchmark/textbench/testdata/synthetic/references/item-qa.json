@@ -1,0 +1,56 @@
+{
+  "case_code": "ITEM-QA",
+  "task": "item_qa",
+  "checked": true,
+  "checked_by": "synthetic-rubric",
+  "expect_abstention": false,
+  "required_evidence_ids": [
+    "m3"
+  ],
+  "expected_facts": [
+    {
+      "id": "owner-devon",
+      "kind": "owner",
+      "description": "Devon owns cutover",
+      "match_any": [
+        "Devon"
+      ],
+      "evidence_ids": [
+        "m3"
+      ],
+      "critical": true
+    },
+    {
+      "id": "date-april14",
+      "kind": "date",
+      "description": "Final date April 14",
+      "match_any": [
+        "April 14"
+      ],
+      "evidence_ids": [
+        "m2",
+        "m3"
+      ],
+      "critical": true
+    },
+    {
+      "id": "budget-2950",
+      "kind": "figure",
+      "description": "Approved budget $2,950",
+      "match_any": [
+        "2950",
+        "2,950"
+      ],
+      "evidence_ids": [
+        "m2",
+        "m3"
+      ],
+      "critical": true
+    }
+  ],
+  "forbidden_claims": [
+    "Chris owns",
+    "2400 approved"
+  ],
+  "rubric_notes": "Item Q\u0026A conflict resolution: must report Devon, April 14, and $2,950 rather than the initial Chris/April 8/$2,400 proposal."
+}

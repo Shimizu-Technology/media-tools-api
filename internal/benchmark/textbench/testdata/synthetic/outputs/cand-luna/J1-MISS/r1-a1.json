@@ -1,0 +1,14 @@
+{
+  "status": "completed",
+  "source_sha256": "abc55704a526f5bf725f0cf53ee5814b7505feaa9d8c637c68f336018d7cfde8",
+  "actual_model": "synthetic-luna-text",
+  "actual_version": "2026-12-01",
+  "elapsed_ms": 750,
+  "cost_micro_usd": 900,
+  "prompt_tokens": 520,
+  "completion_tokens": 120,
+  "output": {
+    "abstained": true,
+    "abstention_reason": "The supplied transcript does not mention a generator warranty term or diesel fuel budget, and 18:00-19:30 is a declared inaudible gap."
+  }
+}

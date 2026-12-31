@@ -1,0 +1,13 @@
+{
+  "case_code": "J1-MISS",
+  "candidate": "baseline-current",
+  "reviewer": "synthetic-reviewer",
+  "reviewed_at": "2026-12-31T00:00:00Z",
+  "citation_accuracy": true,
+  "factual_accuracy": false,
+  "assignments_dates_figures": true,
+  "abstention_appropriateness": false,
+  "no_invented_facts": false,
+  "verdict": "fail",
+  "notes": "invented warranty and fuel budget instead of abstaining on declared gap"
+}

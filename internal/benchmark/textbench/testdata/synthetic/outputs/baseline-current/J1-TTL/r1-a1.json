@@ -1,0 +1,14 @@
+{
+  "status": "completed",
+  "source_sha256": "97164601b6c60b7664d34ae5f1de55c33b8f4aa7e585ea44870b751a40cc26f7",
+  "actual_model": "synthetic-text-baseline",
+  "actual_version": "2026-01-01",
+  "elapsed_ms": 1400,
+  "cost_micro_usd": 2200,
+  "prompt_tokens": 520,
+  "completion_tokens": 120,
+  "output": {
+    "abstained": false,
+    "title": "Tamuning Repeater Cutover and Hagatna Conduit Budget"
+  }
+}

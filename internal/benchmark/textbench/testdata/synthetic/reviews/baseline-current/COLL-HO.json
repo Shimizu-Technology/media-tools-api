@@ -1,0 +1,13 @@
+{
+  "case_code": "COLL-HO",
+  "candidate": "baseline-current",
+  "reviewer": "synthetic-reviewer",
+  "reviewed_at": "2026-12-31T00:00:00Z",
+  "citation_accuracy": true,
+  "factual_accuracy": true,
+  "assignments_dates_figures": true,
+  "abstention_appropriateness": true,
+  "no_invented_facts": true,
+  "verdict": "pass",
+  "notes": "synthetic fixture review"
+}
