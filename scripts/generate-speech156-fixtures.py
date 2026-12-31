@@ -4,11 +4,23 @@
 Synthesizes local audio using macOS `say` and `ffmpeg`/`ffprobe` with zero
 network access, zero provider calls, and zero private recordings. Outputs a
 digest-pinned `mtbench` manifest, measured references, offline control outputs
-(never fake provider results), and explicitly UNAVAILABLE live route stubs.
+(never real provider measurements), and explicitly UNAVAILABLE live route stubs.
 
-Keep generated audio outside Git (e.g. in the private work folder's
-`evidence/speech156` directory). This script refuses to write inside a Git
-working tree unless `--allow-in-repo` is explicitly passed.
+Safety and honesty guarantees:
+- Refuses preexisting paths, symlinks (including symlinked parents), and any
+  path inside any Git checkout before creating or modifying any files.
+- Never deletes caller paths and has no in-repo bypass flag.
+- Always emits `checked: false, checked_by: ""` on generated references;
+  estimated anchor timestamps are uniform linear interpolations over each
+  turn's measured duration and must be human-reviewed separately on pinned
+  actual audio.
+- Approves only offline fixture control IDs in `sample.destinations`; real
+  provider routes remain declared `unavailable`.
+- Uses deterministic seeds for `ffmpeg` `anoisesrc` noise synthesis, while
+  noting that exact audio bytes/SHA-256 digests can still vary across macOS
+  versions, installed `say` voice revisions, and `ffmpeg`/codec builds.
+  Reproducibility is anchored by pinning `manifest.json` + `manifest.sha256`
+  per generated pack.
 """
 
 from __future__ import annotations
@@ -24,7 +36,12 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
+
+
+MANIFEST_SEED = 20270101
+VOICE_FALLBACKS = ("Samantha", "Daniel", "Karen", "Moira", "Tessa", "Alex", "Fred", "Ralph")
+DARWIN_SYSTEM_ROOT_SYMLINKS = frozenset({Path("/tmp"), Path("/var"), Path("/etc")})
 
 
 @dataclass
@@ -424,6 +441,12 @@ SAMPLE_SPECS: list[SampleSpec] = [
 ]
 
 
+def derive_noise_seed(sample_code: str, tag: str) -> int:
+    """Return a deterministic uint32 seed for ffmpeg anoisesrc."""
+    digest = hashlib.sha256(f"{MANIFEST_SEED}:{sample_code}:{tag}".encode("utf-8")).hexdigest()
+    return int(digest[:8], 16)
+
+
 def sha256_file(path: Path) -> tuple[str, int]:
     h = hashlib.sha256()
     size = 0
@@ -446,149 +469,181 @@ def run_cmd(cmd: list[str]) -> str:
     return proc.stdout.strip()
 
 
-def probe_duration(path: Path) -> float:
-    out = run_cmd(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-            str(path),
-        ]
-    )
-    return round(float(out), 3)
-
-
-def check_tools() -> set[str]:
-    for tool in ("say", "ffmpeg", "ffprobe"):
-        if shutil.which(tool) is None:
-            sys.exit(f"required local tool not found on PATH: {tool}")
-    voices_out = run_cmd(["say", "-v", "?"])
-    voices = set()
-    for line in voices_out.splitlines():
-        name = line.split("  ", 1)[0].strip()
-        if name:
-            voices.add(name)
-    return voices
-
-
-def resolve_voice(preferred: str, installed: set[str]) -> str:
-    if preferred in installed:
-        return preferred
-    for fallback in ("Samantha", "Daniel", "Karen", "Fred", "Ralph"):
-        if fallback in installed:
-            return fallback
-    return next(iter(sorted(installed)))
-
-
 def round2(x: float) -> float:
     return round(x, 2)
 
 
-def synthesize_turn_wav(text: str, voice: str, rate: int, workdir: Path, idx: int) -> tuple[Path, float]:
-    aiff_path = workdir / f"turn_{idx}.aiff"
-    wav_path = workdir / f"turn_{idx}.wav"
-    run_cmd(["say", "-v", voice, "-r", str(rate), "-o", str(aiff_path), text])
-    run_cmd(
-        [
-            "ffmpeg",
-            "-y",
-            "-v",
-            "error",
-            "-i",
-            str(aiff_path),
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            "-c:a",
-            "pcm_s16le",
-            str(wav_path),
-        ]
-    )
-    return wav_path, probe_duration(wav_path)
+def _is_allowed_system_symlink(path: Path) -> bool:
+    if sys.platform != "darwin" or path not in DARWIN_SYSTEM_ROOT_SYMLINKS:
+        return False
+    try:
+        return os.readlink(path).startswith("private/")
+    except OSError:
+        return False
 
 
-def synthesize_inaudible_wav(duration_sec: float, workdir: Path, idx: int) -> Path:
-    wav_path = workdir / f"inaudible_{idx}.wav"
-    run_cmd(
-        [
-            "ffmpeg",
-            "-y",
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            f"anoisesrc=color=pink:amplitude=0.18:sample_rate=16000:duration={duration_sec:.2f}",
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            "-c:a",
-            "pcm_s16le",
-            str(wav_path),
-        ]
-    )
-    return wav_path
+def validate_output_dir(raw_out: str | Path) -> Path:
+    """Validate that the target output path is a brand-new, non-symlink, non-Git directory.
 
+    Rejects:
+    - preexisting files, directories, or symlinks (including broken symlinks)
+    - any symlink in the path or its ancestors (except macOS root /tmp, /var, /etc)
+    - any path inside any Git checkout (detected via `.git` file or directory in
+      any ancestor) or inside this repository.
+    """
+    raw = Path(raw_out).expanduser()
+    anchored = raw if raw.is_absolute() else Path.cwd() / raw
 
-def build_sample_audio(
-    spec: SampleSpec,
-    out_audio: Path,
-    installed_voices: set[str],
-    workdir: Path,
-) -> tuple[float, list[dict[str, Any]]]:
-    """Synthesize composite audio and return (actual_duration_sec, measured_excerpts)."""
-    clips: list[tuple[float, Path]] = []
-    excerpts: list[dict[str, Any]] = []
-    max_end = spec.min_duration
+    # Check every raw path component before collapsing `..` so symlinks cannot be
+    # traversed or masked by parent-directory segments.
+    cur = Path(anchored.anchor)
+    for part in anchored.parts[1:]:
+        cur = cur / part
+        if cur.is_symlink() and not _is_allowed_system_symlink(cur):
+            raise ValueError(f"refusing symlink in output path: {cur}")
 
-    for idx, turn in enumerate(spec.turns):
-        if turn.inaudible:
-            dur = 8.0
-            clip_path = synthesize_inaudible_wav(dur, workdir, idx)
-            clips.append((turn.start, clip_path))
-            end = round2(turn.start + dur)
-            excerpts.append(
-                {
-                    "start": round2(turn.start),
-                    "end": end,
-                    "text": "",
-                    "speaker": turn.speaker,
-                    "inaudible": True,
-                }
-            )
-            max_end = max(max_end, end + 2.0)
-            continue
-
-        voice = resolve_voice(turn.voice, installed_voices)
-        clip_path, dur = synthesize_turn_wav(turn.text, voice, turn.rate, workdir, idx)
-        clips.append((turn.start, clip_path))
-        end = round2(turn.start + dur)
-        excerpts.append(
-            {
-                "start": round2(turn.start),
-                "end": end,
-                "text": turn.text,
-                "speaker": turn.speaker,
-                "inaudible": False,
-            }
+    normalized = Path(os.path.normpath(str(anchored)))
+    if os.path.lexists(normalized):
+        raise ValueError(
+            f"refusing preexisting output path (require a brand new directory): {normalized}"
         )
-        max_end = max(max_end, end + 2.0)
 
-    total_dur = round2(max_end)
-    # Build ffmpeg filter_complex: silent base bed (or pink noise bed) + delayed clips.
+    resolved = normalized.resolve(strict=False)
+    if os.path.lexists(resolved):
+        raise ValueError(
+            f"refusing preexisting output path (require a brand new directory): {resolved}"
+        )
+
+    repo_root = Path(__file__).resolve().parent.parent
+    if resolved == repo_root or repo_root in resolved.parents:
+        raise ValueError(f"refusing output path inside this repository: {resolved}")
+
+    for candidate in (normalized, resolved):
+        for ancestor in (candidate, *candidate.parents):
+            if os.path.lexists(ancestor / ".git"):
+                raise ValueError(
+                    f"refusing output path inside a Git checkout ({ancestor}): {normalized}"
+                )
+
+    return normalized
+
+
+def resolve_sample_voices(spec: SampleSpec, installed: set[str]) -> dict[str, str]:
+    """Assign voices per speaker, enforcing distinct voices for multi-speaker samples."""
+    if not installed:
+        raise ValueError("no local speech synthesis voices installed")
+
+    preferred_by_speaker: dict[str, str] = {}
+    for turn in spec.turns:
+        if turn.inaudible:
+            continue
+        preferred_by_speaker.setdefault(turn.speaker, turn.voice)
+
+    assigned: dict[str, str] = {}
+    used_voices: set[str] = set()
+    ordered_installed = sorted(installed)
+
+    for speaker, preferred in preferred_by_speaker.items():
+        chosen = ""
+        if preferred in installed and preferred not in used_voices:
+            chosen = preferred
+        else:
+            for candidate in (*VOICE_FALLBACKS, *ordered_installed):
+                if candidate in installed and candidate not in used_voices:
+                    chosen = candidate
+                    break
+        if not chosen:
+            raise ValueError(
+                f"sample {spec.code}: cannot assign distinct voice for speaker {speaker}; "
+                f"installed voices={sorted(installed)}"
+            )
+        assigned[speaker] = chosen
+        used_voices.add(chosen)
+
+    if spec.speakers > 1 and len(set(assigned.values())) < spec.speakers:
+        raise ValueError(
+            f"sample {spec.code}: requires {spec.speakers} distinct voices, "
+            f"got {len(set(assigned.values()))} ({assigned})"
+        )
+    return assigned
+
+
+def validate_measured_excerpts(
+    spec: SampleSpec,
+    excerpts: list[dict[str, Any]],
+    speaker_voices: dict[str, str],
+) -> None:
+    """Validate acoustic/structural invariants on measured excerpt timings."""
+    audible = [ex for ex in excerpts if not ex["inaudible"]]
+
+    if spec.speakers > 1:
+        used_speakers = {ex["speaker"] for ex in audible}
+        used_voices = {speaker_voices[spk] for spk in used_speakers if spk in speaker_voices}
+        if len(used_voices) < spec.speakers:
+            raise ValueError(
+                f"sample {spec.code}: expected at least {spec.speakers} distinct voices, got {used_voices}"
+            )
+        max_overlap = 0.0
+        for i in range(len(audible)):
+            for j in range(i + 1, len(audible)):
+                if audible[i]["speaker"] == audible[j]["speaker"]:
+                    continue
+                overlap = min(audible[i]["end"], audible[j]["end"]) - max(
+                    audible[i]["start"], audible[j]["start"]
+                )
+                if overlap > max_overlap:
+                    max_overlap = overlap
+        if max_overlap <= 0.0:
+            raise ValueError(
+                f"sample {spec.code}: multi-speaker sample has no measured cross-speaker overlap"
+            )
+
+    for sil in spec.silence:
+        for ex in audible:
+            if ex["start"] < sil.end and ex["end"] > sil.start:
+                raise ValueError(
+                    f"sample {spec.code}: speech excerpt [{ex['start']}, {ex['end']}] "
+                    f"intersects silence control [{sil.start}, {sil.end}]"
+                )
+
+
+def build_inaudible_ffmpeg_cmd(duration_sec: float, seed: int, wav_path: Path) -> list[str]:
+    return [
+        "ffmpeg",
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        f"anoisesrc=color=pink:amplitude=0.18:sample_rate=16000:duration={duration_sec:.2f}:seed={seed}",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-c:a",
+        "pcm_s16le",
+        str(wav_path),
+    ]
+
+
+def build_mix_ffmpeg_cmd(
+    spec: SampleSpec,
+    clips: list[tuple[float, Path]],
+    total_dur: float,
+    out_audio: Path,
+) -> list[str]:
     cmd = ["ffmpeg", "-y", "-v", "error"]
     if spec.noise_level > 0:
+        bg_seed = derive_noise_seed(spec.code, "background")
         cmd += [
             "-f",
             "lavfi",
             "-i",
-            f"anoisesrc=color=pink:amplitude={spec.noise_level}:sample_rate=16000:duration={total_dur:.2f}",
+            (
+                f"anoisesrc=color=pink:amplitude={spec.noise_level}:"
+                f"sample_rate=16000:duration={total_dur:.2f}:seed={bg_seed}"
+            ),
         ]
     else:
         cmd += [
@@ -606,7 +661,9 @@ def build_sample_audio(
     for i, (start_sec, _) in enumerate(clips, start=1):
         delay_ms = int(round(start_sec * 1000))
         label = f"c{i}"
-        filter_parts.append(f"[{i}:a]adelay={delay_ms}|{delay_ms},apad=whole_dur={total_dur:.2f}[{label}]")
+        filter_parts.append(
+            f"[{i}:a]adelay={delay_ms}|{delay_ms},apad=whole_dur={total_dur:.2f}[{label}]"
+        )
         mix_inputs.append(f"[{label}]")
 
     # normalize=0 preserves exact amplitudes without ducking speech during silence/overlap.
@@ -615,7 +672,6 @@ def build_sample_audio(
         f"alimiter=limit=0.95[out]"
     )
 
-    out_audio.parent.mkdir(parents=True, exist_ok=True)
     cmd += ["-filter_complex", ";".join(filter_parts), "-map", "[out]", "-ac", "1", "-ar", "16000"]
     if spec.audio_format == "wav":
         cmd += ["-c:a", "pcm_s16le"]
@@ -627,16 +683,167 @@ def build_sample_audio(
         raise ValueError(f"unsupported audio_format: {spec.audio_format}")
 
     cmd.append(str(out_audio))
-    run_cmd(cmd)
-    actual_dur = probe_duration(out_audio)
+    return cmd
+
+
+class AudioSynthesizer(Protocol):
+    def installed_voices(self) -> set[str]: ...
+
+    def synthesize_turn(
+        self, text: str, voice: str, rate: int, workdir: Path, idx: int
+    ) -> tuple[Path, float]: ...
+
+    def synthesize_inaudible(
+        self, sample_code: str, duration_sec: float, workdir: Path, idx: int
+    ) -> Path: ...
+
+    def mix_sample(
+        self,
+        spec: SampleSpec,
+        clips: list[tuple[float, Path]],
+        total_dur: float,
+        out_audio: Path,
+    ) -> float: ...
+
+
+class MacOSAudioSynthesizer:
+    """Default local audio synthesizer using macOS `say` + `ffmpeg`/`ffprobe`."""
+
+    def installed_voices(self) -> set[str]:
+        for tool in ("say", "ffmpeg", "ffprobe"):
+            if shutil.which(tool) is None:
+                raise RuntimeError(f"required local tool not found on PATH: {tool}")
+        voices_out = run_cmd(["say", "-v", "?"])
+        voices = set()
+        for line in voices_out.splitlines():
+            name = line.split("  ", 1)[0].strip()
+            if name:
+                voices.add(name)
+        return voices
+
+    def _probe_duration(self, path: Path) -> float:
+        out = run_cmd(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(path),
+            ]
+        )
+        return round(float(out), 3)
+
+    def synthesize_turn(
+        self, text: str, voice: str, rate: int, workdir: Path, idx: int
+    ) -> tuple[Path, float]:
+        aiff_path = workdir / f"turn_{idx}.aiff"
+        wav_path = workdir / f"turn_{idx}.wav"
+        run_cmd(["say", "-v", voice, "-r", str(rate), "-o", str(aiff_path), text])
+        run_cmd(
+            [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                str(aiff_path),
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-c:a",
+                "pcm_s16le",
+                str(wav_path),
+            ]
+        )
+        return wav_path, self._probe_duration(wav_path)
+
+    def synthesize_inaudible(
+        self, sample_code: str, duration_sec: float, workdir: Path, idx: int
+    ) -> Path:
+        wav_path = workdir / f"inaudible_{idx}.wav"
+        seed = derive_noise_seed(sample_code, f"inaudible-{idx}")
+        run_cmd(build_inaudible_ffmpeg_cmd(duration_sec, seed, wav_path))
+        return wav_path
+
+    def mix_sample(
+        self,
+        spec: SampleSpec,
+        clips: list[tuple[float, Path]],
+        total_dur: float,
+        out_audio: Path,
+    ) -> float:
+        out_audio.parent.mkdir(parents=True, exist_ok=True)
+        run_cmd(build_mix_ffmpeg_cmd(spec, clips, total_dur, out_audio))
+        return self._probe_duration(out_audio)
+
+
+def build_sample_audio(
+    spec: SampleSpec,
+    out_audio: Path,
+    installed_voices: set[str],
+    workdir: Path,
+    synth: AudioSynthesizer,
+) -> tuple[float, list[dict[str, Any]], dict[str, str]]:
+    """Synthesize composite audio and return (actual_duration_sec, measured_excerpts, speaker_voices)."""
+    speaker_voices = resolve_sample_voices(spec, installed_voices)
+    clips: list[tuple[float, Path]] = []
+    excerpts: list[dict[str, Any]] = []
+    max_end = spec.min_duration
+
+    for idx, turn in enumerate(spec.turns):
+        if turn.inaudible:
+            dur = 8.0
+            clip_path = synth.synthesize_inaudible(spec.code, dur, workdir, idx)
+            clips.append((turn.start, clip_path))
+            end = round2(turn.start + dur)
+            excerpts.append(
+                {
+                    "start": round2(turn.start),
+                    "end": end,
+                    "text": "",
+                    "speaker": turn.speaker,
+                    "inaudible": True,
+                }
+            )
+            max_end = max(max_end, end + 2.0)
+            continue
+
+        voice = speaker_voices[turn.speaker]
+        clip_path, dur = synth.synthesize_turn(turn.text, voice, turn.rate, workdir, idx)
+        clips.append((turn.start, clip_path))
+        end = round2(turn.start + dur)
+        excerpts.append(
+            {
+                "start": round2(turn.start),
+                "end": end,
+                "text": turn.text,
+                "speaker": turn.speaker,
+                "inaudible": False,
+            }
+        )
+        max_end = max(max_end, end + 2.0)
+
+    total_dur = round2(max_end)
+    actual_dur = synth.mix_sample(spec, clips, total_dur, out_audio)
     # Clamp excerpt ends to actual container duration (AAC/MP3 framing can differ by ~20ms).
     for ex in excerpts:
         if ex["end"] > actual_dur:
             ex["end"] = round2(actual_dur)
-    return actual_dur, excerpts
+
+    validate_measured_excerpts(spec, excerpts, speaker_voices)
+    return actual_dur, excerpts, speaker_voices
 
 
 def word_times(ex: dict[str, Any]) -> list[dict[str, Any]]:
+    """Uniform linear word-time estimates across a turn's measured span.
+
+    These are estimates for offline control fixtures only — never verified
+    word-level alignments. Human review must check anchors on pinned audio.
+    """
     toks = ex["text"].split()
     if not toks:
         return []
@@ -664,14 +871,18 @@ def build_control_attempt(
     control_id: str,
     model: str,
     version: str,
-    per_min_micro: int,
+    fabricated_per_min_micro: int,
     spec: SampleSpec,
     duration_sec: float,
     excerpts: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Build strictly labeled offline control outputs (NEVER real provider results)."""
+    """Build strictly labeled offline control outputs (NEVER provider measurements).
+
+    Both `elapsed_ms` and `cost_micro_usd` below are fabricated offline test
+    values used only to exercise `mtbench` scoring and disqualification checks.
+    """
     billable_mins = int(math.ceil(duration_sec / 60.0))
-    cost = billable_mins * per_min_micro
+    fabricated_cost = billable_mins * fabricated_per_min_micro
     target_sec = speed_target(duration_sec)
     segments: list[dict[str, Any]] = []
     gaps: list[dict[str, Any]] = []
@@ -692,7 +903,7 @@ def build_control_attempt(
                 }
             )
     elif control_id == "control-whisper-shape":
-        # Models whisper-1 output shape: word timestamps present, no native diarization.
+        # Models whisper-1 capability shape: word timestamps present, no native diarization.
         elapsed_ms = int(round(target_sec * 0.75 * 1000))
         for ex in excerpts:
             if ex["inaudible"]:
@@ -769,50 +980,30 @@ def build_control_attempt(
         "actual_model": model,
         "actual_version": version,
         "elapsed_ms": elapsed_ms,
-        "cost_micro_usd": cost,
+        "cost_micro_usd": fabricated_cost,
         "segments": segments,
         "gaps": gaps,
     }
 
 
-def is_inside_repo(target: Path) -> bool:
-    repo_root = Path(__file__).resolve().parent.parent
-    cur = target.resolve()
-    return cur == repo_root or repo_root in cur.parents
+def generate_pack(
+    out_path: str | Path,
+    *,
+    synth: AudioSynthesizer | None = None,
+    specs: list[SampleSpec] | None = None,
+) -> dict[str, Any]:
+    """Generate the offline matched fixture pack into a brand-new output directory."""
+    out_dir = validate_output_dir(out_path)
+    active_synth = synth if synth is not None else MacOSAudioSynthesizer()
+    active_specs = specs if specs is not None else SAMPLE_SPECS
 
+    installed_voices = active_synth.installed_voices()
+    # Pre-check voice availability before creating the output directory.
+    for spec in active_specs:
+        resolve_sample_voices(spec, installed_voices)
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Generate offline matched speech fixture pack for #156.")
-    parser.add_argument("--out", required=True, help="Output directory (must be outside Git unless --allow-in-repo).")
-    parser.add_argument(
-        "--allow-in-repo",
-        action="store_true",
-        help="Allow writing inside a Git working tree (use only for temporary test runs).",
-    )
-    parser.add_argument(
-        "--mark-checked-as",
-        default="",
-        help=(
-            "Optional reviewer code to set checked=true on generated references. "
-            "Default is empty (checked=false), honestly marking human review as missing."
-        ),
-    )
-    args = parser.parse_args()
-
-    out_dir = Path(args.out).expanduser().resolve()
-    if not args.allow_in_repo and is_inside_repo(out_dir):
-        sys.exit(
-            f"refusing to write generated audio inside the media-tools-api repository: {out_dir}\n"
-            "Write to a private work folder outside this repository (e.g. .../evidence/speech156)."
-        )
-
-    installed_voices = check_tools()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for sub in ("samples", "references", "outputs"):
-        sub_path = out_dir / sub
-        if sub_path.exists():
-            shutil.rmtree(sub_path)
-
+    # Fabricated synthetic control rates (micro-USD/min) for offline mtbench
+    # scoring checks only — NOT provider quotes or live measurements.
     offline_controls = [
         {
             "id": "control-exact",
@@ -861,50 +1052,58 @@ def main() -> int:
             "id": "openai-whisper-1",
             "provider": "openai",
             "reason": (
-                "offline preparation only; live baseline run requires trial approval before "
-                "February 26, 2027 whisper-1 shutdown"
+                "offline preparation only; live baseline requires verified account data controls, "
+                "separate trial credentials, and pre-dispatch validation before February 26, 2027 shutdown"
             ),
         },
         {
             "id": "openai-gpt-transcribe-local-align",
             "provider": "openai+local",
             "reason": (
-                "offline preparation only; live continuity trial requires approval, live model-pin "
-                "verification, and local forced-alignment runner integration"
+                "offline preparation only; local forced alignment has not run and live trial requires "
+                "verified account data controls, separate trial credentials, and live model-pin validation"
             ),
         },
         {
             "id": "deepgram-nova-3",
             "provider": "deepgram",
             "reason": (
-                "out of Jan 4-22 trial scope (config-round.md); requires new-provider disclosure, "
-                "opt-in consent, and mip_opt_out=true ZDR verification"
+                "out of current trial scope; new third-party provider destination requires separate "
+                "disclosure, provider-specific consent, and official terms verification"
             ),
         },
         {
             "id": "assemblyai-stt-3-7",
             "provider": "assemblyai",
             "reason": (
-                "out of Jan 4-22 trial scope (config-round.md); pre-recorded async API lacks default "
-                "zero data retention and requires new-provider disclosure and consent"
+                "out of current trial scope; new third-party provider destination requires separate "
+                "disclosure, provider-specific consent, and official terms verification"
             ),
         },
     ]
 
-    all_dest_ids = [c["id"] for c in offline_controls] + [u["id"] for u in unavailable_live_routes]
+    # Approve ONLY offline fixture control IDs in sample.destinations.
+    # Real provider routes remain declared unavailable and are never pre-approved here.
+    offline_dest_ids = [c["id"] for c in offline_controls]
     manifest_samples: list[dict[str, Any]] = []
+
+    out_dir.mkdir(parents=True, exist_ok=False)
 
     with tempfile.TemporaryDirectory(prefix="speech156-gen-") as tmp:
         tmp_path = Path(tmp)
-        for spec in SAMPLE_SPECS:
+        for spec in active_specs:
             sample_workdir = tmp_path / spec.code
             sample_workdir.mkdir(parents=True, exist_ok=True)
             rel_audio = Path("samples") / f"{spec.code.lower()}.{spec.audio_format}"
             abs_audio = out_dir / rel_audio
 
-            duration_sec, measured_excerpts = build_sample_audio(spec, abs_audio, installed_voices, sample_workdir)
+            duration_sec, measured_excerpts, _ = build_sample_audio(
+                spec, abs_audio, installed_voices, sample_workdir, active_synth
+            )
             audio_sha, audio_size = sha256_file(abs_audio)
 
+            # Estimated midpoint anchors from uniform turn interpolation; must be
+            # human-verified on pinned audio before setting checked=true.
             anchors: list[dict[str, Any]] = []
             for ex in measured_excerpts:
                 if ex["inaudible"]:
@@ -916,8 +1115,8 @@ def main() -> int:
 
             ref_obj: dict[str, Any] = {
                 "sample": spec.code,
-                "checked": bool(args.mark_checked_as.strip()),
-                "checked_by": args.mark_checked_as.strip(),
+                "checked": False,
+                "checked_by": "",
                 "duration_sec": duration_sec,
                 "speakers": spec.speakers,
                 "excerpts": measured_excerpts,
@@ -951,7 +1150,7 @@ def main() -> int:
                     "language": "en",
                     "format": spec.audio_format,
                     "approved": True,
-                    "destinations": all_dest_ids,
+                    "destinations": offline_dest_ids,
                     "reference": rel_ref.as_posix(),
                     "reference_sha256": ref_sha,
                 }
@@ -967,8 +1166,8 @@ def main() -> int:
                     duration_sec,
                     measured_excerpts,
                 )
-                out_path = out_dir / "outputs" / ctrl["id"] / spec.code / "r1-a1.json"
-                write_json(out_path, attempt)
+                out_path_attempt = out_dir / "outputs" / ctrl["id"] / spec.code / "r1-a1.json"
+                write_json(out_path_attempt, attempt)
 
     def pricing_obj(per_min: int) -> dict[str, int]:
         return {
@@ -990,7 +1189,10 @@ def main() -> int:
                 "version": ctrl["version"],
                 "preprocess": ctrl["preprocess"],
                 "capabilities": {"speakers": ctrl["speakers"], "timestamps": ctrl["timestamps"]},
-                "steps": [{"name": st["name"], "host": st["host"], "pricing": pricing_obj(ctrl["per_min_micro"])} for st in ctrl["steps"]],
+                "steps": [
+                    {"name": st["name"], "host": st["host"], "pricing": pricing_obj(ctrl["per_min_micro"])}
+                    for st in ctrl["steps"]
+                ],
                 "outputs": f"outputs/{ctrl['id']}",
             }
         )
@@ -1018,7 +1220,7 @@ def main() -> int:
         "evidence": "synthetic",
         "mode": "offline",
         "expires_at": "2027-02-26T00:00:00Z",
-        "seed": 20270101,
+        "seed": MANIFEST_SEED,
         "repeats": 1,
         "max_attempts": 2,
         "budget": {"cap_micro_usd": 0, "currency": "USD", "lease_seconds": 0},
@@ -1050,9 +1252,36 @@ def main() -> int:
     manifest_sha = hashlib.sha256(manifest_raw).hexdigest()
     (out_dir / "manifest.sha256").write_text(manifest_sha + "\n", encoding="utf-8")
 
-    print(f"generated {len(manifest_samples)} matched synthetic speech samples in {out_dir}")
-    print(f"manifest sha256: {manifest_sha}")
-    print(f"human reference checked: {bool(args.mark_checked_as.strip())}")
+    return {
+        "out_dir": out_dir,
+        "sample_count": len(manifest_samples),
+        "manifest_sha256": manifest_sha,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Generate the offline matched synthetic speech fixture pack for #156 "
+            "into a brand-new private directory outside any Git checkout."
+        )
+    )
+    parser.add_argument(
+        "--out",
+        required=True,
+        help="Brand-new output directory outside any Git checkout (preexisting paths and symlinks are rejected).",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        result = generate_pack(args.out)
+    except (ValueError, RuntimeError, FileExistsError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"generated {result['sample_count']} matched synthetic speech samples in {result['out_dir']}")
+    print(f"manifest sha256: {result['manifest_sha256']}")
+    print("human reference checked: False (estimated anchors require separate human review on pinned audio)")
     return 0
 
 

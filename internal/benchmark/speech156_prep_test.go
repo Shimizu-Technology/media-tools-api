@@ -250,9 +250,10 @@ func writeSpeech156FixturePack(t *testing.T, checked bool) (string, string) {
 		},
 	}
 
+	// Only offline fixture control IDs are approved destinations; real provider
+	// routes stay declared unavailable and are never pre-approved here.
 	dests := []string{
 		"control-exact", "control-whisper-shape", "control-gpt-no-align", "control-disq-checks",
-		"openai-whisper-1", "openai-gpt-transcribe-local-align", "deepgram-nova-3", "assemblyai-stt-3-7",
 	}
 
 	checkedBy := ""
@@ -364,19 +365,19 @@ func writeSpeech156FixturePack(t *testing.T, checked bool) (string, string) {
 			},
 			{
 				ID: "openai-whisper-1", Kind: "speech", Adapter: benchmark.AdapterUnavailable, Provider: "openai",
-				UnavailableReason: "offline preparation only; requires trial approval before Feb 26, 2027 shutdown",
+				UnavailableReason: "offline preparation only; live baseline requires verified account controls, trial credentials, and pre-dispatch validation before Feb 26, 2027 shutdown",
 			},
 			{
 				ID: "openai-gpt-transcribe-local-align", Kind: "speech", Adapter: benchmark.AdapterUnavailable, Provider: "openai+local",
-				UnavailableReason: "offline preparation only; requires trial approval and local forced-alignment runner",
+				UnavailableReason: "offline preparation only; local forced alignment has not run and live trial requires verified account controls, trial credentials, and live model-pin validation",
 			},
 			{
 				ID: "deepgram-nova-3", Kind: "speech", Adapter: benchmark.AdapterUnavailable, Provider: "deepgram",
-				UnavailableReason: "out of Jan 4-22 trial scope; requires new-provider disclosure, opt-in consent, and ZDR verification",
+				UnavailableReason: "out of current trial scope; new third-party provider destination requires separate disclosure, consent, and terms verification",
 			},
 			{
 				ID: "assemblyai-stt-3-7", Kind: "speech", Adapter: benchmark.AdapterUnavailable, Provider: "assemblyai",
-				UnavailableReason: "out of Jan 4-22 trial scope; async API lacks default ZDR and requires new-provider consent",
+				UnavailableReason: "out of current trial scope; new third-party provider destination requires separate disclosure, consent, and terms verification",
 			},
 		},
 	}
