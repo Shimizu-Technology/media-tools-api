@@ -79,11 +79,18 @@ go run ./internal/benchmark/textbench/testdata/synthetic/gen.go
   Only a failed attempt with matching input and no reported model mismatch
   permits another attempt. Gaps, attempts past the limit and attempts after
   a terminal result invalidate the run. All recorded costs and elapsed times
-  still count. Malformed names and unplanned repeats stop replay.
+  still count. Only attempt files belong in these directories.
+  Any other entry, including a temporary file or a name ending in `.JSON`,
+  stops replay. Unplanned repeats also stop replay.
 - **Model, latency, and cost integrity:** Unrecorded `actual_model` or
   `actual_version` marks a run `unverified_model`; a mismatch fails as
   `model_substituted`. Unknown cost (`cost_micro_usd: null`) or missing latency
-  marks the candidate incomplete. When a timing is missing, reported extra processing time is a lower bound.
+  marks the candidate incomplete. The report keeps known charges as a lower
+  bound and leaves the per-case price unset. Missing timings also make extra
+  processing time a lower bound.
+- **Abstention credit** requires a passing review. An otherwise valid refusal
+  awaiting review counts as pending. A rejected refusal counts as missed.
+  Neither receives credit for facts, citations or abstention.
 - **No production recommendation without live evidence:** Synthetic runs always
   print `SYNTHETIC TEXT FIXTURES - not provider evidence; no production route recommendation`.
   Each ranking describes one split only. Offline replay cannot verify provider

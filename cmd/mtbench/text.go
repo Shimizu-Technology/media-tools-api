@@ -142,6 +142,8 @@ func cmdTextShow(args []string, out io.Writer) error {
 	cost := "unknown"
 	if r.CostMicro != nil {
 		cost = fmt.Sprintf("$%.7f (all attempts)", float64(*r.CostMicro)/1e6)
+	} else if r.CostLowerBound != nil {
+		cost = fmt.Sprintf("unknown (at least $%.7f)", float64(*r.CostLowerBound)/1e6)
 	}
 	lat := "unknown"
 	if r.ElapsedMs != nil {
@@ -231,15 +233,17 @@ func cmdTextShow(args []string, out io.Writer) error {
 	}
 
 	fmt.Fprintf(out, "\nreview identifiers: manifest_sha256=%s attempt_sha256=%s repeat=%d attempt=%d\n", m.Digest, r.AttemptSHA256, r.Repeat, r.Attempts)
-	if r.HumanReview == nil {
+	if r.Status != textbench.RunCompleted {
+		fmt.Fprintln(out, "\nhuman review: unavailable (no verified completion)")
+	} else if r.HumanReview == nil {
 		fmt.Fprintln(out, "\nhuman review: MISSING (manual review required before live qualification)")
 	} else {
 		hr := r.HumanReview
+		fmt.Fprintf(out, "\nhuman review: verdict=%s reviewer=%s (citations=%v facts=%v owners_dates_figures=%v abstention=%v no_invented=%v)\n",
+			hr.Verdict, hr.Reviewer, hr.CitationAccuracy, hr.FactualAccuracy, hr.AssignmentsDatesFigures, hr.AbstentionAppropriateness, hr.NoInventedFacts)
 		if hr.ConfirmedDenial {
 			fmt.Fprintln(out, "  Reviewer confirmed denial of flagged phrases.")
 		}
-		fmt.Fprintf(out, "\nhuman review: verdict=%s reviewer=%s (citations=%v facts=%v owners_dates_figures=%v abstention=%v no_invented=%v)\n",
-			hr.Verdict, hr.Reviewer, hr.CitationAccuracy, hr.FactualAccuracy, hr.AssignmentsDatesFigures, hr.AbstentionAppropriateness, hr.NoInventedFacts)
 		if hr.Notes != "" {
 			fmt.Fprintf(out, "  notes: %s\n", hr.Notes)
 		}

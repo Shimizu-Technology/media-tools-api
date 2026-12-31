@@ -74,6 +74,7 @@ type CandidateSummary struct {
 	NotPermitted           int                 `json:"not_permitted"`
 	Unverified             int                 `json:"unverified_model"`
 	InputMismatches        int                 `json:"input_mismatches"`
+	AbstentionsPending     int                 `json:"abstentions_pending_review"`
 	AbstentionsCorrect     int                 `json:"abstentions_correct"`
 	AbstentionsMissed      int                 `json:"abstentions_missed"`
 	AbstentionsUnjustified int                 `json:"abstentions_unjustified"`
@@ -251,11 +252,12 @@ func summarize(m *Manifest, cs *CandidateSummary, inSplit map[string]bool, codes
 			cs.Ambiguous++
 		case RunUnverified:
 			cs.Unverified++
-		case RunInputMismatch:
-			cs.InputMismatches++
-			disq[run.CaseCode+": comparable_input_mismatch"] = true
 		case RunCompleted:
 			cs.Eventual++
+		}
+		if run.InputMismatch || run.Status == RunInputMismatch {
+			cs.InputMismatches++
+			disq[run.CaseCode+": comparable_input_mismatch"] = true
 		}
 		if run.FirstPass {
 			cs.FirstPass++
@@ -278,12 +280,18 @@ func summarize(m *Manifest, cs *CandidateSummary, inSplit map[string]bool, codes
 			cs.Flags = append(cs.Flags, fmt.Sprintf("%s repeat %d: verify the figure in the abstention reason", run.CaseCode, run.Repeat))
 		}
 		if run.Attempts > 0 {
-			if run.CostMicro == nil {
+			amount := run.CostMicro
+			if amount == nil {
 				costKnown = false
-			} else if *run.CostMicro > math.MaxInt64-cs.TotalCostMicro {
-				costKnown = false
-			} else {
-				cs.TotalCostMicro += *run.CostMicro
+				amount = run.CostLowerBound
+			}
+			if amount != nil {
+				if *amount > math.MaxInt64-cs.TotalCostMicro {
+					costKnown = false
+					cs.TotalCostMicro = math.MaxInt64
+				} else {
+					cs.TotalCostMicro += *amount
+				}
 			}
 		}
 
@@ -316,7 +324,9 @@ func summarize(m *Manifest, cs *CandidateSummary, inSplit map[string]bool, codes
 		}
 		sc := run.Score
 		if sc.ExpectedAbstain {
-			if sc.Abstained && sc.Categories[CatAbstention] == 100 {
+			if sc.AbstentionPending {
+				cs.AbstentionsPending++
+			} else if sc.Abstained && sc.Categories[CatAbstention] == 100 {
 				cs.AbstentionsCorrect++
 			} else {
 				cs.AbstentionsMissed++
@@ -551,13 +561,17 @@ func (r *Report) WriteText(dst io.Writer) error {
 			cost := "unknown"
 			if c.CostPerCaseMicro != nil {
 				cost = usd(*c.CostPerCaseMicro) + "/completed case"
+			} else if !c.CostKnown {
+				cost = "unknown (at least " + usd(float64(c.TotalCostMicro)) + " total)"
+			} else {
+				cost = usd(float64(c.TotalCostMicro)) + " total"
 			}
 			fmt.Fprintf(w, "- %s [%s/%s]  pinned %s@%s  actual %s  retention_passed=%v\n",
 				c.ID, c.Role, c.Route, c.PinnedModel, c.PinnedVersion, strings.Join(orNone(c.ActualModels), ", "), c.RetentionPassed)
 			fmt.Fprintf(w, "    total %.1f  eligible %v  complete %v  first-pass %d/%d  eventual %d/%d  failed %d  ambiguous %d  absent %d\n",
 				c.Total, c.Eligible, c.Complete, c.FirstPass, c.Runs, c.Eventual, c.Runs, c.Failed, c.Ambiguous, c.Absent)
-			fmt.Fprintf(w, "    abstention correct=%d missed=%d unjustified=%d  human-review pass=%d fail=%d missing=%d\n",
-				c.AbstentionsCorrect, c.AbstentionsMissed, c.AbstentionsUnjustified, c.HumanReviewsPassed, c.HumanReviewsFailed, c.HumanReviewsMissing)
+			fmt.Fprintf(w, "    abstention correct=%d missed=%d unjustified=%d pending=%d  human-review pass=%d fail=%d missing=%d\n",
+				c.AbstentionsCorrect, c.AbstentionsMissed, c.AbstentionsUnjustified, c.AbstentionsPending, c.HumanReviewsPassed, c.HumanReviewsFailed, c.HumanReviewsMissing)
 			fmt.Fprintf(w, "    latency n=%d median %.0fms p90 %.0fms max %.0fms  extra %s  cost %s\n",
 				c.Latency.N, c.Latency.MedianMs, c.Latency.P90Ms, c.Latency.MaxMs, FormatExtra(c.ExtraMs, c.ExtraLowerBound), cost)
 			var failures []string

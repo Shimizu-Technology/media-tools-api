@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 )
 
 // Attempt statuses in recorded fixture files.
@@ -74,6 +73,8 @@ type RunResult struct {
 	ExtraLowerBound bool             `json:"extra_processing_is_lower_bound"`
 	ExtraMs         float64          `json:"extra_processing_ms"`
 	CostMicro       *int64           `json:"cost_micro_usd"`
+	CostLowerBound  *int64           `json:"cost_lower_bound_micro_usd,omitempty"`
+	InputMismatch   bool             `json:"input_mismatch,omitempty"`
 	ActualModel     string           `json:"actual_model"`
 	ActualVersion   string           `json:"actual_version"`
 	Score           *CaseScore       `json:"score,omitempty"`
@@ -172,7 +173,7 @@ func Run(m *Manifest, opts RunOptions) (*Report, error) {
 		if err != nil {
 			return nil, err
 		}
-		rw.HumanReview = hr
+		rw.applyReview(hr)
 		runs = append(runs, rw.RunResult)
 	}
 	return buildReport(m, opts, codes, refs, runs), nil
@@ -199,9 +200,6 @@ func recordedAttempts(m *Manifest, c *Candidate, cs *CaseSpec, repeat int) (numb
 		return nil, err
 	}
 	for _, name := range names {
-		if !strings.HasSuffix(name, ".json") {
-			continue
-		}
 		var r, a int
 		if _, err := fmt.Sscanf(name, "r%d-a%d.json", &r, &a); err != nil || r < 1 || r > m.Repeats || a < 1 || name != fmt.Sprintf("r%d-a%d.json", r, a) {
 			return nil, fmt.Errorf("%w: unexpected attempt file in %s/%s", ErrManifestInvalid, c.ID, cs.Code)
@@ -279,6 +277,7 @@ func runFixture(m *Manifest, c *Candidate, cs *CaseSpec, repeat int) (runWork, e
 
 		// Invalid sequences still contribute all recorded time and cost.
 		// They cannot supply a scoreable response or reuse a prior review.
+		rw.InputMismatch = rw.InputMismatch || out.SourceSHA256 != cs.SourceSHA256
 		if terminal || attempt != i+1 || attempt > m.MaxAttempts {
 			rw.Flags = append(rw.Flags, fmt.Sprintf("invalid attempt sequence at attempt %d", attempt))
 			rw.Status = RunInvalidSequence
@@ -292,7 +291,7 @@ func runFixture(m *Manifest, c *Candidate, cs *CaseSpec, repeat int) (runWork, e
 		terminal = true
 		// Enforce comparable inputs: every recorded attempt must prove it ran
 		// against the exact pinned source excerpt digest for this case.
-		if out.SourceSHA256 != cs.SourceSHA256 {
+		if rw.InputMismatch {
 			rw.Status = RunInputMismatch
 			rw.Failures = append(rw.Failures, AttemptFailure{attempt, "source_digest_mismatch", out.ActualModel, out.ActualVersion})
 			rw.Flags = append(rw.Flags, "comparable input violation: recorded source_sha256 does not match pinned case input")
@@ -346,15 +345,30 @@ func runFixture(m *Manifest, c *Candidate, cs *CaseSpec, repeat int) (runWork, e
 	if rw.Status != RunCompleted {
 		rw.ExtraMs = totalMs
 	}
-	if rw.Attempts > 0 {
-		if costKnown {
-			cVal := cost
-			rw.CostMicro = &cVal
-		} else {
-			rw.Flags = append(rw.Flags, "cost unknown for at least one attempt")
-		}
+	if costKnown {
+		rw.CostMicro = &cost
+	} else {
+		// Preserve known bills without making a partial price comparable.
+		rw.CostLowerBound = &cost
+		rw.Flags = append(rw.Flags, "cost unknown for at least one attempt")
 	}
 	return rw, nil
+}
+
+// Inspection and the aggregate report must give the same credit. Lexical
+// screening alone cannot establish whether the reason denies a claim.
+func (rw *runWork) applyReview(hr *HumanReview) {
+	rw.HumanReview = hr
+	sc := rw.Score
+	if sc == nil || !sc.ExpectedAbstain || !sc.Abstained || (hr != nil && hr.Passed()) {
+		return
+	}
+	if hr == nil && sc.Categories[CatAbstention] == 100 {
+		sc.AbstentionPending = true
+	}
+	sc.Categories[CatFacts] = 0
+	sc.Categories[CatAbstention] = 0
+	sc.Categories[CatCitations] = 0
 }
 
 func fallbackCategory(cat string) string {
@@ -470,7 +484,7 @@ func Inspect(m *Manifest, candidateID, caseCode string, repeat int, unseal bool)
 	if err != nil {
 		return nil, err
 	}
-	rw.HumanReview = hr
+	rw.applyReview(hr)
 	ins.Run = rw.RunResult
 	ins.Payload = rw.payload
 	return ins, nil

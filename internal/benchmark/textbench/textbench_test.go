@@ -694,6 +694,18 @@ func TestAbstentionPhraseNeedsExplicitReview(t *testing.T) {
 			t.Fatal(err)
 		}
 		c := rep.Splits[0].Candidates[0]
+		ins, err := Inspect(m, "baseline-current", "ITEM-HO", 1, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, category := range []string{CatFacts, CatAbstention} {
+			if (ins.Run.Score.Categories[category] == 100) != tc.canRank {
+				t.Errorf("%+v wrong %s credit: %+v", tc, category, ins.Run.Score)
+			}
+		}
+		if (c.AbstentionsCorrect == 2) != tc.canRank || (c.AbstentionsPending == 1) != (!tc.canRank && tc.verdict == "pass") || (c.AbstentionsMissed == 1) != (tc.verdict == "fail") {
+			t.Errorf("%+v got correct=%d missed=%d", tc, c.AbstentionsCorrect, c.AbstentionsMissed)
+		}
 		if (c.Eligible && c.Complete) != tc.canRank || (tc.verdict == "fail" && c.HumanReviewsFailed != 1) {
 			t.Fatalf("%+v got %+v", tc, c)
 		}
@@ -701,7 +713,7 @@ func TestAbstentionPhraseNeedsExplicitReview(t *testing.T) {
 }
 
 func TestUnexpectedReplayRecordsStopInspection(t *testing.T) {
-	for _, name := range []string{"r1-a01.json", "r2-a1.json", "r1-a0.json", "other.json"} {
+	for _, name := range []string{"r1-a01.json", "r2-a1.json", "r1-a0.json", "other.json", "r1-a2.JSON", "r1-a2.json.tmp", "r1-a2"} {
 		t.Run(name, func(t *testing.T) {
 			m := loadSynthetic(t)
 			dir, _ := copySynthetic(t)
@@ -714,5 +726,49 @@ func TestUnexpectedReplayRecordsStopInspection(t *testing.T) {
 				t.Fatalf("unexpected file accepted: %v", err)
 			}
 		})
+	}
+}
+
+func TestPartialRetryCostRemainsInSplit(t *testing.T) {
+	m := loadSynthetic(t)
+	dir, _ := copySynthetic(t)
+	m.Dir = dir
+	opts := RunOptions{Split: SplitDev, Clock: fixedClock{testNow}}
+	before, err := Run(m, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "outputs", "baseline-current", "ITEM-QA")
+	writeMutatedManifest(t, filepath.Join(path, "r1-a1.json"), func(doc map[string]any) { doc["cost_micro_usd"] = nil })
+	after, err := Run(m, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ins, err := Inspect(m, "baseline-current", "ITEM-QA", 1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ins.Run.CostMicro != nil || ins.Run.CostLowerBound == nil || *ins.Run.CostLowerBound != 2200 {
+		t.Fatalf("bad lower bound: %+v", ins.Run)
+	}
+	got, want := after.Splits[0].Candidates[0], before.Splits[0].Candidates[0]
+	if got.TotalCostMicro != want.TotalCostMicro || got.CostKnown || got.CostPerCaseMicro != nil || got.Complete {
+		t.Fatalf("missing price changed known spend from %d to %d or allowed comparison", want.TotalCostMicro, got.TotalCostMicro)
+	}
+}
+
+func TestRetryAfterMismatchPreservesBothFindings(t *testing.T) {
+	m := loadSynthetic(t)
+	dir, _ := copySynthetic(t)
+	m.Dir = dir
+	path := filepath.Join(dir, "outputs", "baseline-current", "ITEM-QA", "r1-a1.json")
+	writeMutatedManifest(t, path, func(doc map[string]any) { doc["source_sha256"] = strings.Repeat("a", 64) })
+	rep, err := Run(m, RunOptions{Split: SplitDev, Clock: fixedClock{testNow}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := rep.Splits[0].Candidates[0]
+	if c.InputMismatches != 1 || !hasPrefix(c.Disqualified, "ITEM-QA: comparable_input_mismatch") || !hasPrefix(c.Disqualified, "ITEM-QA: invalid_attempt_sequence") {
+		t.Fatalf("mismatches=%d exclusions=%v", c.InputMismatches, c.Disqualified)
 	}
 }

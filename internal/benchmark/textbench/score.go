@@ -134,18 +134,19 @@ func (hr HumanReview) Passed() bool {
 
 // CaseScore is the automated screening result for one completed run.
 type CaseScore struct {
-	Categories       map[string]float64 `json:"categories"`
-	Abstained        bool               `json:"abstained"`
-	ExpectedAbstain  bool               `json:"expected_abstention"`
-	WordsUnchangedOK *bool              `json:"words_unchanged_ok,omitempty"`
-	MissingFacts     []string           `json:"missing_facts,omitempty"`
-	MatchedFacts     int                `json:"matched_facts"`
-	TotalFacts       int                `json:"total_facts"`
-	Critical         []string           `json:"critical,omitempty"`
-	Disqualify       []string           `json:"disqualify,omitempty"`
-	ReviewPhrases    []string           `json:"review_denial_phrases,omitempty"`
-	ReviewFigure     bool               `json:"review_abstention_figure,omitempty"`
-	ScreeningNote    string             `json:"screening_note"`
+	AbstentionPending bool               `json:"abstention_pending_review,omitempty"`
+	Categories        map[string]float64 `json:"categories"`
+	Abstained         bool               `json:"abstained"`
+	ExpectedAbstain   bool               `json:"expected_abstention"`
+	WordsUnchangedOK  *bool              `json:"words_unchanged_ok,omitempty"`
+	MissingFacts      []string           `json:"missing_facts,omitempty"`
+	MatchedFacts      int                `json:"matched_facts"`
+	TotalFacts        int                `json:"total_facts"`
+	Critical          []string           `json:"critical,omitempty"`
+	Disqualify        []string           `json:"disqualify,omitempty"`
+	ReviewPhrases     []string           `json:"review_denial_phrases,omitempty"`
+	ReviewFigure      bool               `json:"review_abstention_figure,omitempty"`
+	ScreeningNote     string             `json:"screening_note"`
 }
 
 // ScreeningDisclaimer is attached to every automated score and report so
