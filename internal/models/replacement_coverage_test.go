@@ -396,6 +396,17 @@ func TestEvaluateSpeechRetention(t *testing.T) {
 		}
 		regrouped = append(regrouped, textSeg(float64(i*12), float64(i*12+12), text))
 	}
+	// Five minutes in 10s segments; the retry keeps every word but times a
+	// 1.5s pause inside each segment, and drops 1:40–1:50 entirely. The
+	// tightened pauses beside the loss must not cancel it.
+	pausedAndLost := make([]MediaSegment, 0, 58)
+	for i := 0; i < 30; i++ {
+		if i == 10 {
+			continue
+		}
+		x := float64(i * 10)
+		pausedAndLost = append(pausedAndLost, textSeg(x, x+4, words(12)), textSeg(x+5.5, x+8.5, words(13)))
+	}
 	for _, tc := range []struct {
 		name       string
 		priorWords int
@@ -419,14 +430,22 @@ func TestEvaluateSpeechRetention(t *testing.T) {
 		{"speech dropped a few seconds at a time", 200, twoHundred, fragmented, 122, false, "left out speech"},
 		{"a repaired gap does not hide nearby lost speech", 580, gapped, repairedButLost, 580, false, "1:10–1:20"},
 		{"short pauses in a retry do not each claim the same words", 750, fiveSteady, pausedRetry, 690, true, ""},
+		{"tightened pauses do not cancel a real loss beside them", 750, fiveSteady, pausedAndLost, 725, false, "1:50"},
 		{"one lost span in a long recording", 750, fiveSteady, oneSpanLost, 725, false, "1:40–1:50"},
 		{"short losses add up", 300, twelves, halfEach, 150, false, "left out speech"},
 		{"a split-out pause keeps every word", 190, splitPrior, splitRetry, 190, true, ""},
 		// The same split pause, plus a 6s loss 23s later: too small to reject
 		// on its own, and the kept pause must not take the blame for it.
-		// A 6s loss only 7s before the kept pause: still too small to reject,
-		// and the pause's own check must leave the loss's words out.
-		{"a kept split pause is not blamed for a loss right beside it", 190, []MediaSegment{textSeg(0, 20, words(50)), textSeg(20, 30, words(25)), textSeg(30, 55, words(40)), textSeg(55, 85, words(75))}, []MediaSegment{textSeg(0, 20, words(50)), textSeg(26, 30, words(10)), textSeg(30, 38, words(20)), textSeg(47, 55, words(20)), textSeg(55, 85, words(75))}, 175, true, ""},
+		// A 6s loss only 7s before a kept split pause shares its context, so
+		// the pair is rejected: the retry did lose speech there (fails safe).
+		{"a small loss right beside a kept split pause rejects", 190, []MediaSegment{textSeg(0, 20, words(50)), textSeg(20, 30, words(25)), textSeg(30, 55, words(40)), textSeg(55, 85, words(75))}, []MediaSegment{textSeg(0, 20, words(50)), textSeg(26, 30, words(10)), textSeg(30, 38, words(20)), textSeg(47, 55, words(20)), textSeg(55, 85, words(75))}, 175, false, "left out speech"},
+		// A real 10s loss beside a 10s kept split pause: the pause's kept
+		// words must not cancel the loss.
+		{"a kept split pause does not cancel a real loss beside it", 190, []MediaSegment{textSeg(0, 20, words(50)), textSeg(20, 30, words(25)), textSeg(30, 55, words(40)), textSeg(55, 85, words(75))}, []MediaSegment{textSeg(0, 20, words(50)), textSeg(30, 32, words(20)), textSeg(42, 55, words(20)), textSeg(55, 85, words(75))}, 165, false, "0:20–0:30"},
+		// A 6s real loss (15% of the words, too short on its own) and a kept
+		// split pause 34s later: the pause kept its words, so its time must
+		// not push the loss over the cumulative minimum.
+		{"a kept split pause does not add to lost time", 130, []MediaSegment{textSeg(0, 10, words(20)), textSeg(10, 16, words(20)), textSeg(16, 30, words(20)), textSeg(30, 45, words(30)), textSeg(45, 65, words(40))}, []MediaSegment{textSeg(0, 10, words(20)), textSeg(16, 30, words(20)), textSeg(30, 45, words(30)), textSeg(45, 50, words(20)), textSeg(59, 65, words(20))}, 110, true, ""},
 		{"unspaced script regrouped into longer segments", 100, japaneseFive, regrouped, 25, true, ""},
 		{"unspaced script collapsing to one word in a short recording", 1, []MediaSegment{textSeg(0, 20, strings.Repeat("今日は会議の議題について話します", 4))}, []MediaSegment{textSeg(0, 20, "はい")}, 1, false, "words where your earlier transcript had"},
 		{"short speech after leading silence", 60, []MediaSegment{textSeg(10, 35, words(60))}, []MediaSegment{textSeg(10, 110, words(60))}, 60, true, ""},
@@ -475,6 +494,7 @@ func TestSegmentWordUnits(t *testing.T) {
 		"   ":               0,
 		"。。。":               0,
 		"♪ ♪":               0,
+		"สวัสดี\u200bครับ":  5,
 	} {
 		if got := segmentWordUnits(text); got != want {
 			t.Errorf("segmentWordUnits(%q) = %v, want %v", text, got, want)

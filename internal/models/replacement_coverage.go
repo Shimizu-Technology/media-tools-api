@@ -311,7 +311,11 @@ const (
 // count as speech; sparse speech just above minLostSpeechWordsPerSecond next
 // to a long pause can be rejected when a retry re-segments it; and speech
 // that moves into an earlier pause of speechPauseBridgeSeconds or more does
-// not count as kept.
+// not count as kept, so a uniform shift of about a second around long pauses
+// can reject a retry that kept every word; and a small loss right beside a
+// kept split-out pause can reject a retry. Each of these fails safe: the
+// earlier transcript is kept. Segments without usable timestamps do not
+// count toward a timed retry's words.
 func EvaluateSpeechRetention(priorWords int, priorSegments []MediaSegment, candidateWords int, candidateSegments []MediaSegment) ReplacementCoverageDecision {
 	// Compare against the earlier transcript without any stored loop, so a
 	// retry that correctly drops a hallucination is not "losing speech".
@@ -332,6 +336,11 @@ func EvaluateSpeechRetention(priorWords int, priorSegments []MediaSegment, candi
 	if len(priorSpeech) > 0 {
 		prior := newTimedWordIndex(priorSegments)
 		candidate := newTimedWordIndex(candidateSegments)
+		// With timestamps, the word-count check below compares counted word
+		// units, which handle scripts written without spaces; stored word
+		// counts only split on spaces.
+		priorWords = int(math.Round(prior.total))
+		candidateWords = int(math.Round(candidate.total))
 		reject := lostSpeechSpans(prior, candidate, priorSpeech, candidateSpeech)
 		if len(reject) == 0 && priorSpeech[len(priorSpeech)-1].End-priorSpeech[0].Start >= speechWindowSeconds {
 			reject = collapsedSpeechWindows(prior, candidate, priorSpeech, priorSpeech[len(priorSpeech)-1].End)
@@ -346,12 +355,6 @@ func EvaluateSpeechRetention(priorWords int, priorSegments []MediaSegment, candi
 				),
 			}
 		}
-	}
-	// With timestamps, compare the counted word units, which handle scripts
-	// written without spaces; stored word counts only split on spaces.
-	if len(priorSpeech) > 0 {
-		priorWords = int(math.Round(newTimedWordIndex(priorSegments).total))
-		candidateWords = int(math.Round(newTimedWordIndex(candidateSegments).total))
 	}
 	if priorWords-candidateWords >= minLostWords && candidateWords*2 < priorWords {
 		return ReplacementCoverageDecision{
@@ -374,17 +377,18 @@ func EvaluateSpeechRetention(priorWords int, priorSegments []MediaSegment, candi
 // where the earlier transcript had speech: words in a gap the retry
 // repaired are new speech, not a replacement for speech it lost nearby. And
 // spans whose context windows overlap share one shortfall, so a handful of
-// missing words is not counted once per pause around them; each span's own
-// shortfall also leaves out the words other uncovered spans nearby lost.
+// missing words is not counted once per pause around them. A kept pause
+// right beside a real loss shares that loss's shortfall and can be named in
+// the rejection: the retry did lose speech there, so it fails safe. (Words
+// cannot be told apart by count alone, so subtracting a neighbour's words
+// would let kept pauses cancel real losses.)
 func lostSpeechSpans(prior, candidate timedWordIndex, priorSpeech, candidateSpeech []OmittedAudioRange) []OmittedAudioRange {
 	type lostSpan struct {
-		span           OmittedAudioRange
-		words, context float64
-		lost           float64
+		span OmittedAudioRange
+		lost float64
 	}
 	var spans []lostSpan
-	uncovered := subtractOmittedRanges(priorSpeech, candidateSpeech, coverageIntervalEpsilon)
-	for k, span := range uncovered {
+	for _, span := range subtractOmittedRanges(priorSpeech, candidateSpeech, coverageIntervalEpsilon) {
 		duration := span.End - span.Start
 		words := prior.within(span.Start, span.End)
 		if words < minLostSpeechWordsPerSecond*duration {
@@ -394,17 +398,10 @@ func lostSpeechSpans(prior, candidate timedWordIndex, priorSpeech, candidateSpee
 		shortfall := prior.within(from, to) - candidate.withinRanges(priorSpeech, from, to)
 		// Words missing from other uncovered spans nearby are their loss, not
 		// this span's: a kept pause next to a real drop is not blamed for it.
-		// uncovered is sorted and disjoint, so only neighbours can overlap.
-		for m := k - 1; m >= 0 && uncovered[m].End > from; m-- {
-			shortfall -= prior.within(math.Max(from, uncovered[m].Start), uncovered[m].End)
-		}
-		for m := k + 1; m < len(uncovered) && uncovered[m].Start < to; m++ {
-			shortfall -= prior.within(uncovered[m].Start, math.Min(to, uncovered[m].End))
-		}
 		if shortfall < minLostSpeechShortfallPct*words {
 			continue
 		}
-		spans = append(spans, lostSpan{span: span, words: words, lost: math.Min(words, shortfall)})
+		spans = append(spans, lostSpan{span: span, lost: math.Min(words, shortfall)})
 	}
 	var single, counted []OmittedAudioRange
 	lostWords, lostSeconds := 0.0, 0.0
@@ -541,7 +538,8 @@ func segmentWordUnits(text string) float64 {
 		case isUnspacedScript(r):
 			unspaced++
 			inWord = false
-		case unicode.IsSpace(r):
+		case unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) || unicode.IsControl(r):
+			// Zero-width spaces mark word breaks in Thai or Khmer text.
 			inWord = false
 		case unicode.IsPunct(r) || unicode.IsSymbol(r):
 			// Punctuation and symbols neither start nor end a word, so
