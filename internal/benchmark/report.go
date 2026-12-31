@@ -301,6 +301,7 @@ func summarize(m *Manifest, cs *CandidateSummary, inSplit map[string]bool, refs 
 	var elapsed []float64
 	costKnown := true
 	crit, disq := map[string]bool{}, map[string]bool{}
+	unclear := map[string]bool{}
 	for _, run := range runs {
 		if run.Candidate != cs.ID || !inSplit[run.Sample] {
 			continue
@@ -367,6 +368,9 @@ func summarize(m *Manifest, cs *CandidateSummary, inSplit map[string]bool, refs 
 		}
 		sc := run.Score
 		cs.Duplicates += sc.Duplicates
+		if sc.OverlapUnclear {
+			unclear[run.Sample] = true
+		}
 		for _, cat := range []string{CatWords, CatEntities, CatSpeakers, CatTiming} {
 			if v, ok := sc.Categories[cat]; ok && applicable(cat, ref) {
 				vals[cat] = append(vals[cat], v)
@@ -462,7 +466,10 @@ func summarize(m *Manifest, cs *CandidateSummary, inSplit map[string]bool, refs 
 	if cs.NotPermitted > 0 {
 		cs.Flags = append(cs.Flags, "not eligible: unmatched inputs across candidates")
 	}
-	cs.Complete = cs.CostKnown && cs.Runs > 0 && cs.Eventual == cs.Runs && len(elapsed) == cs.Runs && allChecked
+	for _, sample := range sortedKeys(unclear) {
+		cs.Flags = append(cs.Flags, sample+": overlapping speech requires manual review before ranking")
+	}
+	cs.Complete = len(unclear) == 0 && cs.CostKnown && cs.Runs > 0 && cs.Eventual == cs.Runs && len(elapsed) == cs.Runs && allChecked
 }
 
 func sortedSampleKeys(m map[string]map[string][]float64) []string {

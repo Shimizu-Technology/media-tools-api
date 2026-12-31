@@ -517,3 +517,28 @@ func TestHeldOutLeaderAlwaysMatchesRanking(t *testing.T) {
 		m.Candidates[0], m.Candidates[1] = m.Candidates[1], m.Candidates[0]
 	}
 }
+
+func TestUnclearOverlapCannotLeadRanking(t *testing.T) {
+	m := loadFixture(t)
+	m.Evidence = EvidenceLive
+	code := m.Samples[0].Code
+	m.Candidates = []Candidate{{ID: "unclear", Adapter: AdapterFixture}}
+	ref := Reference{DurationSec: 10, Checked: true, Speakers: 2, Excerpts: []Excerpt{
+		{Start: 0, End: 10, Speaker: "A", Text: "one two three four"},
+		{Start: 0, End: 10, Speaker: "B", Text: "hafa adai"},
+	}}
+	score := ScoreSample(ref, Hypothesis{Segments: []Segment{
+		{End: 10, Speaker: "x", Text: "one two three four"},
+		{End: 10, Speaker: "y", Text: "hoffa a day"},
+	}}, Capabilities{Speakers: true}, testScoring)
+	if !score.OverlapUnclear || score.HiddenOmission != 0 || len(score.Disqualify) != 0 {
+		t.Fatalf("expected uncertain overlap, got %+v", score)
+	}
+	elapsed, cost := 1.0, int64(5)
+	run := RunResult{Candidate: "unclear", Sample: code, Status: RunCompleted, Attempts: 1, FirstPass: true, AudioHours: 1, ElapsedSec: &elapsed, CostMicro: &cost, Score: &score}
+	sr := buildSplit(m, SplitHeldOut, []string{code}, map[string]Reference{code: ref}, []RunResult{run})
+	c := candidate(t, sr, "unclear")
+	if c.Complete || len(sr.Ranking) != 0 || !strings.Contains(strings.Join(c.Flags, " "), "manual review") {
+		t.Fatalf("ambiguous result entered ranking: %+v", sr)
+	}
+}

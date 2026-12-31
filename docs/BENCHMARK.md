@@ -86,11 +86,14 @@ Each output word contributes once to WER/entity scoring when it falls inside
 any audible checked excerpt, and each word can support at most one audible
 reference excerpt for coverage. For simultaneous turns, a word matching
 one speaker's reference cannot fill a turn that lacks that word. The scorer
-prefers a matching full turn, then a phrase, then a token. Unmatched words
-can support a simultaneous turn only if the same segment has matching words
-for that turn and no competing turn has stronger evidence. Shared words and
-recognition errors can be ambiguous. Inspect overlapping turns manually,
-especially if speakers repeat each other or labels are missing.
+prefers a matching full turn, then a phrase, then a token. An unmatched word
+stays with the turn best supported by other words in that segment. If none
+match, the closest start and end times can locate a separate but misheard
+interjection. Its word errors still count. If timing also ties and coverage
+would otherwise indicate an omission, the report marks the result incomplete
+and excludes it from ranking until a human can check it. Inspect overlapping
+turns manually, especially with identical timing, repeated phrases or missing
+speaker labels.
 
 When complete word-level timestamps are present on a segment, words are
 assigned to the checked windows they fall in. When word-level timestamps are

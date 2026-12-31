@@ -90,6 +90,7 @@ type SampleScore struct {
 	Disqualify     []string           `json:"disqualify,omitempty"`
 	Duplicates     int                `json:"duplicates"`
 	HiddenOmission int                `json:"hidden_omissions"`
+	OverlapUnclear bool               `json:"overlap_unclear,omitempty"`
 	DeclaredGaps   int                `json:"declared_gaps"`
 }
 
@@ -343,13 +344,14 @@ func unitMatchesExcerpt(u speechUnit, ex Excerpt) (bool, float64) {
 // reference excerpt using maximum flow, so overlapping speakers cannot share
 // the same tokens and a single segment straddling consecutive checked windows
 // can support both windows proportionally to their expected words.
-func allocateCoverage(excerpts []Excerpt, units []speechUnit, gaps []Span) (wordsByEx []int, spansByEx [][]Span) {
+func allocateCoverage(excerpts []Excerpt, units []speechUnit, gaps []Span) (wordsByEx []int, spansByEx [][]Span, uncertain []bool) {
 	nEx := len(excerpts)
 	wordsByEx = make([]int, nEx)
 	spansByEx = make([][]Span, nEx)
+	uncertain = make([]bool, nEx)
 	nU := len(units)
 	if nEx == 0 || nU == 0 {
-		return wordsByEx, spansByEx
+		return wordsByEx, spansByEx, uncertain
 	}
 
 	need := make([]int, nEx)
@@ -456,21 +458,40 @@ func allocateCoverage(excerpts []Excerpt, units []speechUnit, gaps []Span) (word
 				if m.affinity > 0 || other.excerpt == m.excerpt || overlaps(x.Start, x.End, y.Start, y.End) == 0 {
 					continue
 				}
-				// Without a token match, require supporting words in this
-				// segment. Never use a stray word to fill a missing turn.
-				if other.affinity > 0 || segmentHits[m.excerpt] == 0 || segmentHits[other.excerpt] > segmentHits[m.excerpt] {
+				// A typo stays with the turn supported by the rest of its
+				// segment. An independently returned but entirely misheard
+				// interjection has no such matches. Its timing still counts
+				// as coverage and its substitutions still count toward WER.
+				if other.affinity > 0 || segmentHits[other.excerpt] > segmentHits[m.excerpt] {
 					weaker = true
 					break
+				}
+				if segmentHits[m.excerpt] == 0 {
+					// Require a better match to both segment boundaries.
+					// An indistinguishable span cannot prove another turn.
+					distance := func(ex Excerpt) float64 {
+						return math.Abs(u.span.Start-ex.Start) + math.Abs(u.span.End-ex.End)
+					}
+					if distance(x) >= distance(y) {
+						weaker = true
+						break
+					}
 				}
 			}
 			if !weaker {
 				eligible = append(eligible, m)
 			}
 		}
-		matches[i] = eligible
 		if len(eligible) == 0 {
+			// No word evidence and tied boundaries. We cannot distinguish
+			// a missing turn from a recognition error automatically.
+			for _, m := range matches[i] {
+				uncertain[m.excerpt] = true
+			}
+			matches[i] = nil
 			continue
 		}
+		matches[i] = eligible
 		// Prefer an exact turn, then a phrase, then a matching word.
 		// Break timing ties independently of reference input order.
 		slices.SortFunc(matches[i], func(x, y match) int {
@@ -544,7 +565,7 @@ func allocateCoverage(excerpts []Excerpt, units []speechUnit, gaps []Span) (word
 			}
 		}
 	}
-	return wordsByEx, spansByEx
+	return wordsByEx, spansByEx, uncertain
 }
 
 // speechIn uses the same checked intervals as coverage. Complete alignments
@@ -647,7 +668,7 @@ func ScoreSample(ref Reference, h Hypothesis, caps Capabilities, sc Scoring) Sam
 	hypToks := checkedWords(ref, h)
 	excerpts := scoringExcerpts(ref, h)
 	units := extractSpeechUnits(h)
-	wordsByEx, spansByEx := allocateCoverage(excerpts, units, h.Gaps)
+	wordsByEx, spansByEx, uncertain := allocateCoverage(excerpts, units, h.Gaps)
 	var represented, speechSeconds float64
 	for i, ex := range excerpts {
 		if ex.Inaudible {
@@ -663,7 +684,9 @@ func ScoreSample(ref Reference, h Hypothesis, caps Capabilities, sc Scoring) Sam
 		speechSeconds += ex.End - ex.Start
 		refToks = append(refToks, normalize(ex.Text)...)
 		represented += covered
-		if hidden {
+		if hidden && uncertain[i] {
+			out.OverlapUnclear = true
+		} else if hidden {
 			out.HiddenOmission++
 		}
 	}

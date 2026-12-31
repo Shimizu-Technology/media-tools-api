@@ -442,7 +442,7 @@ func BenchmarkOverlappingCoverage(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		counts, _ := allocateCoverage(ref, extractSpeechUnits(h), h.Gaps)
+		counts, _, _ := allocateCoverage(ref, extractSpeechUnits(h), h.Gaps)
 		if counts[0] != n || counts[1] != n {
 			b.Fatal(counts)
 		}
@@ -583,6 +583,26 @@ func TestRecognitionErrorsCannotFillAnAbsentOverlappingTurn(t *testing.T) {
 					if s.HiddenOmission != 1 || len(s.Disqualify) == 0 || s.Categories[CatReliable] != 50 {
 						t.Errorf("turn %q, segments %d timed=%v hidden=%d coverage=%v", short, len(segs), timed, s.HiddenOmission, s.Categories[CatReliable])
 					}
+				}
+			}
+		}
+	}
+}
+
+func TestSeparateMisheardInterjectionIsNotAnOmission(t *testing.T) {
+	long := Excerpt{Start: 0, End: 10, Speaker: "A", Text: "we will meet at the hagatna office on friday"}
+	for _, tc := range []struct{ reference, heard string }{{"hafa adai", "hoffa a day"}, {"mm-hmm", "mhm"}} {
+		short := Excerpt{Start: 4, End: 6, Speaker: "B", Text: tc.reference}
+		for _, turns := range [][]Excerpt{{long, short}, {short, long}} {
+			ref := Reference{DurationSec: 10, Speakers: 2, Excerpts: turns}
+			h := Hypothesis{Segments: []Segment{{End: 10, Speaker: "x", Text: long.Text}, {Start: 4, End: 6, Speaker: "y", Text: tc.heard}}}
+			for _, timed := range []bool{false, true} {
+				if timed {
+					addWordTimes(h.Segments)
+				}
+				s := ScoreSample(ref, h, Capabilities{Speakers: true}, testScoring)
+				if s.WER == 0 || s.HiddenOmission > 0 || len(s.Disqualify) > 0 || s.Categories[CatReliable] != 100 {
+					t.Errorf("heard %q timed=%v WER=%v hidden=%d reliability=%v", tc.heard, timed, s.WER, s.HiddenOmission, s.Categories[CatReliable])
 				}
 			}
 		}

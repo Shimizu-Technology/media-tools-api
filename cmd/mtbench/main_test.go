@@ -126,7 +126,7 @@ func TestVerifyChecksReferencePins(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	refPath := filepath.Join(dst, "references", "A1.json")
+	refPath := filepath.Join(dst, "references", "a1.json")
 	raw, err := os.ReadFile(refPath)
 	if err != nil {
 		t.Fatal(err)
