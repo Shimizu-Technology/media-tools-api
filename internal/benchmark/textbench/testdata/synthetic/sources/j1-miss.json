@@ -1,0 +1,41 @@
+{
+  "case_code": "J1-MISS",
+  "prompt": "What generator vendor warranty term and backup diesel fuel budget were agreed during the 18:00-19:30 interval?",
+  "items": [
+    {
+      "item_id": "item-hag-01",
+      "title": "Hagatna Fiber and Tamuning Repeater Cutover",
+      "segments": [
+        {
+          "id": "h1",
+          "speaker": "S1",
+          "start_ms": 15000,
+          "end_ms": 45000,
+          "text": "Ken proposed starting the Tamuning repeater cutover on May 12 with a 4,200 dollar conduit estimate from the Hagatna depot."
+        },
+        {
+          "id": "h2",
+          "speaker": "S2",
+          "start_ms": 1450000,
+          "end_ms": 1485000,
+          "text": "Maria noted the Hagatna conduit permit requires an extra splice enclosure, raising the budget to 4,850 dollars and moving cutover to May 19."
+        },
+        {
+          "id": "h3",
+          "speaker": "S1",
+          "start_ms": 3360000,
+          "end_ms": 3400000,
+          "text": "Final decision: Maria owns the Tamuning repeater cutover on May 19 with the approved 4,850 dollar budget, and Ken owns the rollback checklist due May 15."
+        }
+      ]
+    }
+  ],
+  "gaps": [
+    {
+      "item_id": "item-hag-01",
+      "start_ms": 1080000,
+      "end_ms": 1170000,
+      "reason": "inaudible backup generator test"
+    }
+  ]
+}

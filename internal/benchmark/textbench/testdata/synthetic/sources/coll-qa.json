@@ -1,0 +1,60 @@
+{
+  "case_code": "COLL-QA",
+  "prompt": "Compare the approved budgets and final cutover owners for the Tamuning repeater and the Mangilao UPS upgrade.",
+  "items": [
+    {
+      "item_id": "item-hag-01",
+      "title": "Hagatna Fiber and Tamuning Repeater Cutover",
+      "segments": [
+        {
+          "id": "h1",
+          "speaker": "S1",
+          "start_ms": 15000,
+          "end_ms": 45000,
+          "text": "Ken proposed starting the Tamuning repeater cutover on May 12 with a 4,200 dollar conduit estimate from the Hagatna depot."
+        },
+        {
+          "id": "h2",
+          "speaker": "S2",
+          "start_ms": 1450000,
+          "end_ms": 1485000,
+          "text": "Maria noted the Hagatna conduit permit requires an extra splice enclosure, raising the budget to 4,850 dollars and moving cutover to May 19."
+        },
+        {
+          "id": "h3",
+          "speaker": "S1",
+          "start_ms": 3360000,
+          "end_ms": 3400000,
+          "text": "Final decision: Maria owns the Tamuning repeater cutover on May 19 with the approved 4,850 dollar budget, and Ken owns the rollback checklist due May 15."
+        }
+      ]
+    },
+    {
+      "item_id": "item-man-01",
+      "title": "Mangilao Lab UPS Upgrade",
+      "segments": [
+        {
+          "id": "m1",
+          "speaker": "S1",
+          "start_ms": 10000,
+          "end_ms": 35000,
+          "text": "Initial quote for the Mangilao lab UPS rack was 2,400 dollars for an April 8 swap led by Chris."
+        },
+        {
+          "id": "m2",
+          "speaker": "S2",
+          "start_ms": 420000,
+          "end_ms": 455000,
+          "text": "Because the battery tray needs seismic brackets, we revised the Mangilao UPS quote to 2,950 dollars and shifted the window to April 14."
+        },
+        {
+          "id": "m3",
+          "speaker": "S1",
+          "start_ms": 880000,
+          "end_ms": 915000,
+          "text": "Confirmed: Devon owns the Mangilao UPS cutover on April 14 under the approved 2,950 dollar budget."
+        }
+      ]
+    }
+  ]
+}

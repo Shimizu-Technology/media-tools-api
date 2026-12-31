@@ -1,0 +1,26 @@
+{
+  "case_code": "ITEM-HO",
+  "prompt": "What hourly SLA penalty fee applies if the Yigo telemetry gateway drops below 99 percent delivery?",
+  "items": [
+    {
+      "item_id": "item-yig-01",
+      "title": "Yigo Telemetry Sync",
+      "segments": [
+        {
+          "id": "y1",
+          "speaker": "S1",
+          "start_ms": 5000,
+          "end_ms": 30000,
+          "text": "The Yigo telemetry gateway reported 99.4 percent packet delivery during the Tuesday squall."
+        },
+        {
+          "id": "y2",
+          "speaker": "S2",
+          "start_ms": 180000,
+          "end_ms": 210000,
+          "text": "Next action: Sam will inspect the solar charge controller on Thursday morning."
+        }
+      ]
+    }
+  ]
+}
