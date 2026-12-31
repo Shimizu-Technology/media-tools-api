@@ -1061,7 +1061,8 @@ func (p *Pool) runClaimedJob(workerNumber int, claimed *models.BackgroundJob) {
 			if changed {
 				switch job.Type {
 				case JobAudioTranscription:
-					if hasLocalAudioSourcePayload(job.Payload) {
+					// A provider or save failure must leave the only copy available for retry.
+					if failureMessage == InvalidAudioSourceMessage() && hasLocalAudioSourcePayload(job.Payload) {
 						p.cleanupTerminalLocalAudioSource(markCtx, job.ID, job.QueueID)
 					}
 					p.finishAudioFailure(markCtx, job.ID)
@@ -2029,6 +2030,9 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 		}
 		log.Printf("⚠️  Failed to save audio transcription result and evidence: %v", err)
 		message := "Transcription finished, but Media Tools could not save the result. The original recording is safe. Please retry transcription."
+		if workspace.hasSharedLocalSource() {
+			message = "Transcription finished, but Media Tools could not save the result. Keep your original recording. Retry while the temporary copy is still available."
+		}
 		failed, failErr := p.db.FailAudioTranscriptionAfterProcessingErrorWithLease(
 			ctx, lease, at.ID, message,
 		)
@@ -2039,9 +2043,6 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 			log.Printf("Audio %s failed while saving its transcript", at.ID)
 			postCommit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			defer cancel()
-			if workspace.hasSharedLocalSource() {
-				p.cleanupTerminalLocalAudioSource(postCommit, at.ID, job.QueueID)
-			}
 			p.finishAudioFailure(postCommit, at.ID)
 			return &jobAlreadyFailedError{err: fmt.Errorf("failed to save transcription and evidence: %w", err)}
 		}

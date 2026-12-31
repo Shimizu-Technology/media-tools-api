@@ -347,6 +347,7 @@ func TestTerminalLocalAudioSourceCleanupSerializationPostgres(t *testing.T) {
 				completed.Language = "en"
 				completed.Duration = 12.5
 				completed.WordCount = 5
+				completed.OmittedRanges = []byte("[]")
 				completed.FormattingStatus = "none"
 				updated, err := db.CompleteAudioTranscriptionWithSegmentsWithLease(ctx, lease, &completed, nil)
 				if err != nil || !updated {
@@ -357,8 +358,12 @@ func TestTerminalLocalAudioSourceCleanupSerializationPostgres(t *testing.T) {
 				if err != nil || !failed {
 					t.Fatalf("FailAudioTranscriptionAfterProcessingErrorWithLease = (%t, %v), want (true, nil)", failed, err)
 				}
-			case "fail_job":
-				changed, err := db.FailBackgroundJobWithLease(ctx, lease, "transcription failed")
+			case "fail_job", "invalid":
+				message := "transcription failed"
+				if mode == "invalid" {
+					message = InvalidAudioSourcePublicMessage
+				}
+				changed, err := db.FailBackgroundJobWithLease(ctx, lease, message)
 				if err != nil || !changed {
 					t.Fatalf("FailBackgroundJobWithLease = (%t, %v), want (true, nil)", changed, err)
 				}
@@ -378,7 +383,7 @@ func TestTerminalLocalAudioSourceCleanupSerializationPostgres(t *testing.T) {
 
 		// 1. Serialization A: Retry acquires the parent FOR UPDATE lock first while
 		// former worker's Cleanup waits. Former worker must preserve accepted bytes,
-		// and replacement's own terminal completion/failure cleans them up.
+		// including after a replacement reaches its own terminal state.
 		for _, tc := range []struct {
 			name            string
 			firstMode       string
@@ -463,7 +468,7 @@ func TestTerminalLocalAudioSourceCleanupSerializationPostgres(t *testing.T) {
 					t.Fatalf("accepted local bytes damaged after stale cleanup: (%q, %v)", string(gotBytes), err)
 				}
 
-				// Replacement attempt claims, reaches terminal outcome, and cleans up its own local source.
+				// Let the replacement finish before replaying the original cleanup.
 				job2, lease2 := claimQueuedJob(t, at.ID, "worker-b-"+tc.name)
 				if job2.ID == job1.ID {
 					t.Fatalf("expected distinct replacement job ID, got %s", job2.ID)
@@ -478,7 +483,16 @@ func TestTerminalLocalAudioSourceCleanupSerializationPostgres(t *testing.T) {
 					t.Fatalf("expected local source to survive late job1 cleanup: %v", err)
 				}
 
-				// Replacement job2's own terminal cleanup removes the file.
+				// A failed save or provider call leaves the source usable for retry.
+				if tc.replacementMode != "complete" {
+					if removed, err := db.CleanupTerminalLocalAudioSource(raceCtx, at.ID, job2.ID); err != nil || removed {
+						t.Fatalf("recoverable failure cleanup removed=%t err=%v", removed, err)
+					}
+					if _, prepared, err := db.PrepareLocalAudioRetranscriptionForActor(ctx, retryReqFor(at.ID), &ownerID, nil); err != nil || !prepared {
+						t.Fatalf("retry after replacement failure prepared=%t err=%v", prepared, err)
+					}
+					return
+				}
 				if removed, err := db.CleanupTerminalLocalAudioSource(raceCtx, at.ID, job2.ID); err != nil || !removed {
 					t.Fatalf("replacement job2 cleanup = (%t, %v), want (true, nil)", removed, err)
 				}
@@ -491,7 +505,7 @@ func TestTerminalLocalAudioSourceCleanupSerializationPostgres(t *testing.T) {
 		// 2. Serialization B: Cleanup acquires the parent FOR UPDATE lock first while
 		// Retry waits. Cleanup removes the file before releasing the lock, so Retry
 		// observes ErrLocalAudioSourceUnavailable and rolls back cleanly.
-		for _, mode := range []string{"complete", "fail_save", "fail_job"} {
+		for _, mode := range []string{"complete", "invalid"} {
 			t.Run("cleanup_wins_lock_"+mode, func(t *testing.T) {
 				at, tempPath := createLocalAudio(t, "cleanup-first-"+mode+".wav", "cleanup-first-"+mode)
 				job1, lease1 := claimQueuedJob(t, at.ID, "worker-c-"+mode)
@@ -646,7 +660,7 @@ func TestTerminalLocalAudioSourceCleanupSerializationPostgres(t *testing.T) {
 			}
 			tamperedAt, _ := createLocalAudio(t, "tampered.wav", "original")
 			tamperedJob, tamperedLease := claimQueuedJob(t, tamperedAt.ID, "worker-tampered")
-			commitTerminal(t, tamperedLease, tamperedAt, "fail_job")
+			commitTerminal(t, tamperedLease, tamperedAt, "complete")
 			if _, err := db.ExecContext(ctx, `
 				UPDATE background_jobs
 				SET payload = jsonb_set(payload, '{temp_file_path}', to_jsonb($2::text), true)

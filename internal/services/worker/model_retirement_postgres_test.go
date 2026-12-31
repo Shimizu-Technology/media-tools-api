@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +21,11 @@ import (
 )
 
 func TestModelRetirementTerminalizesResumedSpeechWithoutCharging(t *testing.T) {
+	t.Run("object storage", func(t *testing.T) { testResumedSpeechRefusal(t, "synthetic-object") })
+	t.Run("local upload", func(t *testing.T) { testResumedSpeechRefusal(t, "") })
+}
+
+func testResumedSpeechRefusal(t *testing.T, storageKey string) {
 	db := backfillDB(t)
 	ctx := context.Background()
 	user, id := uuid.NewString(), uuid.NewString()
@@ -39,11 +46,21 @@ func TestModelRetirementTerminalizesResumedSpeechWithoutCharging(t *testing.T) {
 	if err := transcriber.CheckAvailability(); err != nil {
 		t.Fatal(err)
 	}
+	filename := uuid.NewString() + ".wav"
 	_, err := db.ExecContext(ctx, `INSERT INTO audio_transcriptions
 		(id,filename,original_name,user_id,status,transcript_text,summary_text,audio_s3_key)
-		VALUES($1,'fixture.wav','Fixture',$2,'pending','Earlier transcript','Earlier summary','synthetic-object')`, id, user)
+		VALUES($1,$3,'Fixture',$2,'pending','Earlier transcript','Earlier summary',$4)`, id, user, filename, storageKey)
 	if err != nil {
 		t.Fatal(err)
+	}
+	var localPath string
+	if storageKey == "" {
+		t.Setenv("TMPDIR", t.TempDir())
+		localPath = filepath.Join(os.TempDir(), filename)
+		writeSyntheticWAV(t, localPath)
+		if _, err := db.ExecContext(ctx, `UPDATE background_jobs SET payload=jsonb_set(payload,'{temp_file_path}',to_jsonb($2::text)) WHERE resource_id=$1 AND job_type='audio_transcription'`, id, localPath); err != nil {
+			t.Fatal(err)
+		}
 	}
 	usage, err := db.AccountUsage(ctx, user)
 	if err != nil || usage.TranscriptionSeconds != 60 {
@@ -97,7 +114,7 @@ func TestModelRetirementTerminalizesResumedSpeechWithoutCharging(t *testing.T) {
 
 	saved, err := db.GetAudioTranscription(ctx, id)
 	if err != nil || saved.Status != "failed" || !strings.Contains(saved.ErrorMessage, "Speech transcription is unavailable") ||
-		saved.TranscriptText != "Earlier transcript" || saved.SummaryText != "Earlier summary" || saved.AudioS3Key != "synthetic-object" {
+		saved.TranscriptText != "Earlier transcript" || saved.SummaryText != "Earlier summary" || saved.AudioS3Key != storageKey {
 		t.Fatalf("resumed audio failed to retain the saved result, source and reason: %+v, %v", saved, err)
 	}
 	usage, err = db.AccountUsage(ctx, user)
@@ -107,6 +124,15 @@ func TestModelRetirementTerminalizesResumedSpeechWithoutCharging(t *testing.T) {
 	var status string
 	if err := db.GetContext(ctx, &status, `SELECT status FROM background_jobs WHERE id=$1`, claimed.ID); err != nil || status != "failed" {
 		t.Fatalf("durable job should be terminal: status=%s, err=%v", status, err)
+	}
+	if localPath != "" {
+		if _, err := os.Stat(localPath); err != nil {
+			t.Fatalf("refusal lost accepted local upload: %v", err)
+		}
+		retry := &models.AudioTranscription{ID: id, Status: "pending", ProcessingStage: "queued"}
+		if _, admitted, err := db.PrepareLocalAudioRetranscriptionForActor(ctx, retry, &user, nil); err != nil || !admitted {
+			t.Fatalf("local retry admitted=%v, err=%v", admitted, err)
+		}
 	}
 }
 

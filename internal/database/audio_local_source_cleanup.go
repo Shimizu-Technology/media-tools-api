@@ -169,11 +169,12 @@ func (db *DB) CleanupTerminalLocalAudioSource(ctx context.Context, audioID, jobI
 		Filename   string `db:"filename"`
 		AudioS3Key string `db:"audio_s3_key"`
 		Status     string `db:"status"`
+		Stage      string `db:"processing_stage"`
 	}
 	err = tx.GetContext(ctx, &parent, `
 		SELECT filename,
 		       COALESCE(audio_s3_key, '') AS audio_s3_key,
-		       status
+		       status, COALESCE(processing_stage, '') AS processing_stage
 		FROM audio_transcriptions
 		WHERE id = $1::uuid
 		FOR UPDATE`, audioID)
@@ -186,7 +187,9 @@ func (db *DB) CleanupTerminalLocalAudioSource(ctx context.Context, audioID, jobI
 	if parent.AudioS3Key != "" {
 		return false, nil
 	}
-	if parent.Status != "completed" && parent.Status != "failed" {
+	// Only an unusable source is disposable on failure. A save outage,
+	// exhausted retry budget or Stop can also leave the parent failed.
+	if parent.Status != "completed" && !(parent.Status == "failed" && parent.Stage == "invalid_source") {
 		return false, nil
 	}
 
@@ -217,7 +220,7 @@ func (db *DB) CleanupTerminalLocalAudioSource(ctx context.Context, audioID, jobI
 	if err != nil {
 		return false, fmt.Errorf("load terminal audio attempt for local source cleanup: %w", err)
 	}
-	if attempt.Status != "completed" && attempt.Status != "failed" {
+	if attempt.Status != parent.Status {
 		return false, nil
 	}
 	if attempt.AudioS3Key != "" || attempt.TempFilePath == "" {
