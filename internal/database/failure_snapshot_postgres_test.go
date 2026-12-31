@@ -11,9 +11,9 @@ import (
 func TestFailAudioSnapshotTransactionsInPostgres(t *testing.T) {
 	db := openPostgresIntegrationDB(t)
 	ctx := context.Background()
-
-	t.Run("save_failure_returns_committed_snapshot_and_rejects_stale", func(t *testing.T) {
-		id := insertTestAudio(t, db, "processing")
+	claim := func(t *testing.T) (string, models.BackgroundJob) {
+		t.Helper()
+		id := insertTestAudio(t, db, "pending")
 		var job models.BackgroundJob
 		if err := db.GetContext(ctx, &job, `
 			UPDATE background_jobs
@@ -25,6 +25,15 @@ func TestFailAudioSnapshotTransactionsInPostgres(t *testing.T) {
 			t.Fatalf("lease audio job: %v", err)
 		}
 
+		lease := JobLease{JobID: job.ID, Owner: *job.LockedBy, Token: *job.LeaseToken}
+		if _, started, err := db.StartAudioTranscription(ctx, lease, id); err != nil || !started {
+			t.Fatalf("start audio job: %t, %v", started, err)
+		}
+		return id, job
+	}
+
+	t.Run("save_failure_returns_committed_snapshot_and_rejects_stale", func(t *testing.T) {
+		id, job := claim(t)
 		staleLease := JobLease{JobID: job.ID, Owner: "worker-stale", Token: *job.LeaseToken}
 		snap, err := db.FailAudioTranscriptionAfterProcessingErrorWithLeaseSnapshot(ctx, staleLease, id, "stale save failure")
 		if err != nil || snap != nil {
@@ -52,18 +61,7 @@ func TestFailAudioSnapshotTransactionsInPostgres(t *testing.T) {
 	})
 
 	t.Run("final_failure_returns_committed_snapshot_and_rejects_stale", func(t *testing.T) {
-		id := insertTestAudio(t, db, "processing")
-		var job models.BackgroundJob
-		if err := db.GetContext(ctx, &job, `
-			UPDATE background_jobs
-			SET status = 'running', attempts = 1, locked_by = 'worker-a',
-				locked_at = NOW(), lease_expires_at = NOW() + INTERVAL '5 minutes',
-				lease_token = gen_random_uuid()
-			WHERE resource_id = $1 AND job_type = 'audio_transcription'
-			RETURNING `+backgroundJobColumns, id); err != nil {
-			t.Fatalf("lease audio job: %v", err)
-		}
-
+		id, job := claim(t)
 		staleLease := JobLease{JobID: job.ID, Owner: "worker-stale", Token: *job.LeaseToken}
 		res, err := db.FailBackgroundJobWithLeaseSnapshot(ctx, staleLease, "stale final failure")
 		if !errors.Is(err, ErrJobLeaseLost) || res.Changed || res.Audio != nil {

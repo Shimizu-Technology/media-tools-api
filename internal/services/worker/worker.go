@@ -207,12 +207,12 @@ type AudioPayload struct {
 
 // Pool manages a pool of worker goroutines.
 type Pool struct {
-	usageDefaults          database.UsageDefaults
-	email                  *emailservice.Service
-	wake                   chan struct{}
-	workers                int
-	instanceID             string
-	leaseDuration          time.Duration
+	usageDefaults           database.UsageDefaults
+	email                   *emailservice.Service
+	wake                    chan struct{}
+	workers                 int
+	instanceID              string
+	leaseDuration           time.Duration
 	db                      *database.DB
 	enqueueBackgroundJob    func(context.Context, string, string, []byte) (bool, error)
 	ensureBackgroundJob     func(context.Context, string, string, []byte) (bool, error)
@@ -222,29 +222,29 @@ type Pool struct {
 	failAudioAfterSaveError func(context.Context, database.JobLease, string, string) (*models.AudioTranscription, error)
 	dispatchOverride        func(Job) error
 	notifyWebhook           func(event string, userID, apiKeyID *string, data interface{})
-	claimRetryInitialDelay time.Duration
-	claimRetryMaxDelay     time.Duration
-	leaseRecoveryGrace     time.Duration
-	extractor              transcript.Extractor
-	summarizer             *summary.Service
-	audioTranscriber       *audio.Transcriber // Audio transcription via Whisper
-	transcriptFormatter    *transcriptformat.Formatter
-	audioStorage           *storage.S3
-	audioTempRoot          string // Parent directory for per-attempt audio temp dirs ("" uses os.TempDir())
-	timings                *diagnostics.AudioTimingTracker
-	chunkConcurrency       int
-	transcriptionSem       chan struct{}
-	webhooks               *webhookservice.Service // MTA-18: webhook notifications
-	webhookSem             chan struct{}           // Caps concurrent webhook goroutines
-	wg                     sync.WaitGroup
-	webhookWG              sync.WaitGroup
-	webhookMu              sync.Mutex
-	webhooksClosed         bool
-	ctx                    context.Context
-	cancel                 context.CancelFunc
-	stopOnce               sync.Once
-	stateMu                sync.RWMutex
-	stopped                bool
+	claimRetryInitialDelay  time.Duration
+	claimRetryMaxDelay      time.Duration
+	leaseRecoveryGrace      time.Duration
+	extractor               transcript.Extractor
+	summarizer              *summary.Service
+	audioTranscriber        *audio.Transcriber // Audio transcription via Whisper
+	transcriptFormatter     *transcriptformat.Formatter
+	audioStorage            *storage.S3
+	audioTempRoot           string // Parent directory for per-attempt audio temp dirs ("" uses os.TempDir())
+	timings                 *diagnostics.AudioTimingTracker
+	chunkConcurrency        int
+	transcriptionSem        chan struct{}
+	webhooks                *webhookservice.Service // MTA-18: webhook notifications
+	webhookSem              chan struct{}           // Caps concurrent webhook goroutines
+	wg                      sync.WaitGroup
+	webhookWG               sync.WaitGroup
+	webhookMu               sync.Mutex
+	webhooksClosed          bool
+	ctx                     context.Context
+	cancel                  context.CancelFunc
+	stopOnce                sync.Once
+	stateMu                 sync.RWMutex
+	stopped                 bool
 }
 
 // SetWebhookService sets the webhook service for notifications (MTA-18).
@@ -3090,7 +3090,7 @@ func publicAudioFailureMessage(err error) string {
 }
 
 const durableAudioSaveFailureMessage = "Transcription finished, but Media Tools could not save the result. The original recording is safe. Please retry transcription."
-const localAudioSaveFailureMessage = "Transcription finished, but Media Tools could not save the result. Keep your original recording; without durable storage, retry is only available via the API on the same host while the temporary copy remains, or re-upload the recording."
+const localAudioSaveFailureMessage = "Transcription finished, but Media Tools could not save the result. Keep your original recording. Without durable storage, you can retry through the API on the same host while the temporary copy remains. Otherwise, upload the recording again."
 
 func (p *Pool) failDurableJob(ctx context.Context, lease database.JobLease, message string) (database.FailedJobResult, error) {
 	if p.failBackgroundJob != nil {
