@@ -52,6 +52,8 @@ func TestGetAudioOpsTimings_Authorization(t *testing.T) {
 		{name: "owner api key allowed on detail", apiKey: &models.APIKey{ID: "owner-key-id"}, path: "/api/v1/ops/audio/timings/" + id, wantCode: http.StatusOK},
 		{name: "owner api key 404 on unknown id", apiKey: &models.APIKey{ID: "owner-key-id"}, path: "/api/v1/ops/audio/timings/" + uuid.NewString(), wantCode: http.StatusNotFound},
 		{name: "owner api key 400 on invalid limit", apiKey: &models.APIKey{ID: "owner-key-id"}, path: "/api/v1/ops/audio/timings?limit=0", wantCode: http.StatusBadRequest},
+		{name: "negative limit", apiKey: &models.APIKey{ID: "owner-key-id"}, path: "/api/v1/ops/audio/timings?limit=-1", wantCode: http.StatusBadRequest},
+		{name: "overflowing limit", apiKey: &models.APIKey{ID: "owner-key-id"}, path: "/api/v1/ops/audio/timings?limit=9999999999999999999999999", wantCode: http.StatusBadRequest},
 		{name: "owner api key 400 on non-numeric limit", apiKey: &models.APIKey{ID: "owner-key-id"}, path: "/api/v1/ops/audio/timings?limit=abc", wantCode: http.StatusBadRequest},
 	}
 
@@ -68,6 +70,39 @@ func TestGetAudioOpsTimings_Authorization(t *testing.T) {
 				t.Fatalf("Cache-Control = %q, want no-store", got)
 			}
 		})
+	}
+}
+
+func TestGetAudioOpsTimings_QueryLimits(t *testing.T) {
+	// Retain more than the endpoint limit to exercise the HTTP clamp independently.
+	const capacity = diagnostics.DefaultMaxEntries + 1
+	tracker := diagnostics.NewAudioTimingTracker(diagnostics.AudioTimingOptions{MaxEntries: capacity})
+	for i := 0; i < capacity; i++ {
+		tracker.RecordAccepted(uuid.NewString(), time.Now(), nil)
+	}
+	h := &Handler{AudioTimings: tracker, OwnerAPIKeyID: "owner-key-id"}
+	r := setupOpsTimingsRouter(h, &models.APIKey{ID: h.OwnerAPIKeyID})
+	for _, tc := range []struct {
+		query string
+		want  int
+	}{
+		{"", defaultOpsTimingsLimit},
+		{"?limit=", defaultOpsTimingsLimit},
+		{"?limit=%205%20", 5},
+		{"?limit=999", diagnostics.DefaultMaxEntries},
+	} {
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/ops/audio/timings"+tc.query, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("query %q returned %d", tc.query, rec.Code)
+		}
+		var report diagnostics.Report
+		if err := json.Unmarshal(rec.Body.Bytes(), &report); err != nil {
+			t.Fatal(err)
+		}
+		if len(report.Recordings) != tc.want {
+			t.Errorf("query %q returned %d recordings, want %d", tc.query, len(report.Recordings), tc.want)
+		}
 	}
 }
 

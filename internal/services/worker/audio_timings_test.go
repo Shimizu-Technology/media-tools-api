@@ -41,6 +41,20 @@ func TestClassifyAudioTimingError(t *testing.T) {
 			wantCat:     diagnostics.ErrorInvalidSource,
 		},
 		{
+			name:        "video with no audio after conversion",
+			err:         fmt.Errorf("transcode: %w", newPublicAudioError("This video has no audio track. Upload a video that contains audio.")),
+			stage:       "preparation",
+			wantOutcome: diagnostics.OutcomeFailed,
+			wantCat:     diagnostics.ErrorInvalidSource,
+		},
+		{
+			name:        "unreadable duration is not a missing audio track",
+			err:         newPublicAudioError("We couldn't read this recording's duration. Try another supported audio file."),
+			stage:       "preparation",
+			wantOutcome: diagnostics.OutcomeFailed,
+			wantCat:     diagnostics.ErrorPreparation,
+		},
+		{
 			name:        "raw invalid source",
 			err:         errors.New("moov atom not found"),
 			stage:       "preparation",

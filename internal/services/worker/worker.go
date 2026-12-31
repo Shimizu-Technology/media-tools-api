@@ -1615,7 +1615,7 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 		if err := transcodeForWhisper(ctx, payload.TempFilePath, compressedPath, transcodeProgress); err != nil {
 
 			if strings.Contains(strings.ToLower(err.Error()), "matches no streams") {
-				return newPublicAudioError("This video has no audio track. Upload a video that contains audio.")
+				return newPublicAudioError(noAudioTrackPublicMessage)
 			}
 			if IsInvalidAudioSourceError(err) {
 				return newPublicAudioError(InvalidAudioSourceMessage())
@@ -2820,6 +2820,7 @@ func probeMediaDuration(ctx context.Context, inputPath string) (float64, error) 
 	return duration, nil
 }
 
+const noAudioTrackPublicMessage = "This video has no audio track. Upload a video that contains audio."
 const invalidAudioSourcePublicMessage = "This recording file was not finalized correctly and cannot be transcribed. Retry will not repair it; replace the file with the original recording if available."
 
 // InvalidAudioSourceMessage is safe for API clients. Detailed ffprobe and
@@ -2834,6 +2835,15 @@ func InvalidAudioSourceMessage() string {
 func IsInvalidAudioSourceError(err error) bool {
 	if err == nil {
 		return false
+	}
+	// Conversion replaces tool output with a safe, typed message. Recognize
+	// both forms without treating arbitrary stored text as a worker error.
+	var public *publicAudioError
+	if errors.As(err, &public) {
+		switch public.message {
+		case invalidAudioSourcePublicMessage, noAudioTrackPublicMessage:
+			return true
+		}
 	}
 	message := strings.ToLower(err.Error())
 	for _, marker := range []string{
