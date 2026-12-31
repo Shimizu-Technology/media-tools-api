@@ -4,6 +4,7 @@ package database
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
@@ -157,6 +158,9 @@ func (db *DB) GetCollectionItems(ctx context.Context, collectionID string, userI
 		}
 		item.ItemTitle = metadata.Title
 		item.ItemStatus = metadata.Status
+		if item.ItemType == "audio" {
+			item.ApplyAudioCoverage(metadata.QualityWarning, metadata.OmittedRanges)
+		}
 		items = append(items, item)
 	}
 	return items, nil
@@ -293,9 +297,11 @@ func (db *DB) ActorOwnsCollectionItem(ctx context.Context, itemType, itemID stri
 }
 
 type collectionItemMetadata struct {
-	ID     string `db:"id"`
-	Title  string `db:"title"`
-	Status string `db:"status"`
+	ID             string          `db:"id"`
+	Title          string          `db:"title"`
+	Status         string          `db:"status"`
+	QualityWarning string          `db:"quality_warning"`
+	OmittedRanges  json.RawMessage `db:"omitted_ranges"`
 }
 
 type collectionItemContentRow struct {
@@ -373,7 +379,9 @@ func (db *DB) getOwnedCollectionItemMetadataBatch(ctx context.Context, items []m
 	if len(groupedIDs["audio"]) > 0 {
 		var rows []collectionItemMetadata
 		if err := db.SelectContext(ctx, &rows, `
-			SELECT id, COALESCE(original_name, '') AS title, COALESCE(status, '') AS status
+			SELECT id, COALESCE(original_name, '') AS title, COALESCE(status, '') AS status,
+			       COALESCE(quality_warning, '') AS quality_warning,
+			       COALESCE(omitted_ranges, '[]'::jsonb) AS omitted_ranges
 			FROM audio_transcriptions
 			WHERE id = ANY($1)
 			  AND (($2::uuid IS NOT NULL AND user_id = $2)

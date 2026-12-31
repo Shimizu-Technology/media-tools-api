@@ -5,7 +5,9 @@ import { deleteCollection, getCollection, getErrorMessage, removeCollectionItem,
 import { APP_ROUTES } from '../lib/appRoutes';
 import { isCollectionId } from '../lib/collections';
 import { pluralize } from '../lib/format';
+import { canonicalLibraryTitle } from '../lib/library';
 import { parseLibraryQuery, type LibraryType } from '../lib/libraryQuery';
+import { isPartialItem } from '../lib/partialCoverage';
 import { ChatPanel } from '../components/ChatPanel';
 import { ItemRow, LoadingRows } from '../components/library/ItemRow';
 import { Button } from '../components/ui/Button';
@@ -22,12 +24,16 @@ function toRow(entry: CollectionItem): Row {
     collectionItemId: entry.id,
     item_type: entry.item_type === 'transcript' ? 'youtube' : entry.item_type,
     title: entry.item_title || 'Untitled',
+    canonical_title: entry.canonical_title,
     subtitle: '',
     status: entry.item_status || 'completed',
     word_count: 0,
     duration: 0,
     page_count: 0,
     summary_status: '',
+    quality_warning: entry.quality_warning,
+    omitted_ranges: entry.omitted_ranges,
+    coverage: entry.coverage,
     favorite: false,
     archived: false,
     tags: [],
@@ -74,13 +80,15 @@ function CollectionDetail({ id }: { id: string }) {
     setParams(next, { replace: 'q' in changes });
   };
 
+  const allRows = useMemo(() => (collection?.items ?? []).map(toRow), [collection]);
+  const partialCount = useMemo(() => allRows.filter((row) => isPartialItem(row)).length, [allRows]);
+
   const rows = useMemo(() => {
     const needle = q.trim().toLocaleLowerCase();
-    return (collection?.items ?? [])
-      .map(toRow)
-      .filter((row) => !needle || row.title.toLocaleLowerCase().includes(needle))
+    return allRows
+      .filter((row) => !needle || canonicalLibraryTitle(row).toLocaleLowerCase().includes(needle))
       .filter((row) => !type || row.item_type === type);
-  }, [collection, q, type]);
+  }, [allRows, q, type]);
 
   const removeItem = async (row: Row) => {
     try {
@@ -155,6 +163,16 @@ function CollectionDetail({ id }: { id: string }) {
             </>
           )}
 
+          {partialCount > 0 && (
+            <div className="mt-3">
+              <Notice tone="warning">
+                {partialCount === 1
+                  ? '1 recording in this collection has a partial transcript. Open it to inspect missing sections before relying on answers.'
+                  : `${partialCount.toLocaleString()} recordings in this collection have partial transcripts. Open them to inspect missing sections before relying on answers.`}
+              </Notice>
+            </div>
+          )}
+
           {error && <div className="mt-3"><Notice tone="error">{error}</Notice></div>}
 
           {total === 0 ? (
@@ -189,6 +207,9 @@ function RenameCollectionDialog({ open, collection, onClose, onRenamed }: { open
   const [name, setName] = useState(collection.name);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  useEffect(() => {
+    if (open) queueMicrotask(() => { setName(collection.name); setError(''); });
+  }, [collection.name, open]);
   const save = async () => {
     if (!name.trim()) return;
     setBusy(true);

@@ -64,14 +64,42 @@ components:
           properties:
             description: {type: string}
             item_count: {type: integer}
+    OmittedAudioRange:
+      type: object
+      required: [start, end]
+      properties:
+        start: {type: number, minimum: 0, description: Start time of the omitted audio interval in seconds.}
+        end: {type: number, minimum: 0, description: End time of the omitted audio interval in seconds.}
+        reason: {type: string, description: Optional reason why the interval was omitted (for example silence or low confidence).}
+    TranscriptCoverage:
+      type: object
+      required: [status, is_partial, missing_ranges, missing_count]
+      description: Additive transcript completeness summary derived from quality_warning or omitted_ranges for both existing and new recordings.
+      properties:
+        status: {type: string, enum: [complete, partial, unknown]}
+        is_partial: {type: boolean}
+        warning: {type: string, description: Plain-language partial warning when is_partial is true.}
+        missing_ranges:
+          type: array
+          items: {$ref: "#/components/schemas/OmittedAudioRange"}
+        missing_count: {type: integer, minimum: 0}
+        detail_path: {type: string, description: Canonical web detail path (/app/items/audio/{id}) for inspecting exact ranges and playback.}
     LibraryItem:
       type: object
       required: [collections]
-      description: Existing library fields are unchanged. Additions are optional except collections, which is always an array. Badges are ordered by collection creation time, oldest first.
+      description: Existing library fields are unchanged. Additions are optional except collections, which is always an array. Badges are ordered by collection creation time, oldest first. For partial audio items, title carries an unambiguous reversible display label for older readers while canonical_title holds the stored title.
       properties:
         id: {type: string, format: uuid}
         item_type: {type: string, enum: [audio, youtube, pdf]}
         title: {type: string}
+        audio_retry_blocked: {type: boolean, description: Failed recording has an invalid or unavailable source.}
+        canonical_title: {type: string, description: Stored canonical title without compatibility partial-transcript display decoration (audio items).}
+        quality_warning: {type: string, description: Stored partial transcript warning for audio items when present.}
+        omitted_ranges:
+          type: array
+          items: {$ref: "#/components/schemas/OmittedAudioRange"}
+          description: Stored omitted audio intervals for partial audio items.
+        coverage: {$ref: "#/components/schemas/TranscriptCoverage"}
         excerpt: {type: string, maxLength: 200, description: Plain text from the summary or opening source text, ending at a word boundary. Omitted when empty.}
         waveform:
           type: array
@@ -82,9 +110,26 @@ components:
         collections:
           type: array
           items: {$ref: "#/components/schemas/CollectionBadge"}
+    CollectionItem:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        collection_id: {type: string, format: uuid}
+        item_type: {type: string, enum: [transcript, audio, pdf]}
+        item_id: {type: string, format: uuid}
+        position: {type: integer}
+        added_at: {type: string, format: date-time}
+        item_title: {type: string, description: Display title; carries the reversible partial indicator for partial audio items so older readers show a warning.}
+        canonical_title: {type: string, description: Stored canonical title without display decoration (audio items).}
+        item_status: {type: string}
+        quality_warning: {type: string}
+        omitted_ranges:
+          type: array
+          items: {$ref: "#/components/schemas/OmittedAudioRange"}
+        coverage: {$ref: "#/components/schemas/TranscriptCoverage"}
     AudioTranscription:
       type: object
-      description: Complete audio transcription response. Internal waveform status and title provenance flags are not exposed. Waveform is optional.
+      description: Complete audio transcription response. Internal waveform status and title provenance flags are not exposed. Waveform is optional. When partial, title carries a display-only compatibility label for older readers while original_name stays canonical and coverage provides structured status and missing ranges.
       required: [id, filename, original_name, duration, language, transcript_text, formatted_transcript_text, formatting_status, word_count, status, omitted_ranges, content_type, key_points, action_items, decisions, summary_length, summary_status, summary_evidence, created_at]
       properties:
         waveform:
@@ -93,6 +138,7 @@ components:
           maxItems: 200
           items: {type: integer, minimum: 0, maximum: 100}
         id: {type: string, format: uuid}
+        title: {type: string, description: Display-only compatibility label emitted when coverage.is_partial is true so older iOS and Android readers show a partial warning without altering original_name.}
         filename: {type: string}
         original_name: {type: string}
         audio_s3_key: {type: string}
@@ -115,12 +161,8 @@ components:
         quality_warning: {type: string}
         omitted_ranges:
           type: array
-          items:
-            type: object
-            properties:
-              start: {type: number}
-              end: {type: number}
-              reason: {type: string}
+          items: {$ref: "#/components/schemas/OmittedAudioRange"}
+        coverage: {$ref: "#/components/schemas/TranscriptCoverage"}
         content_type: {type: string}
         summary_text: {type: string}
         key_points: {type: array, items: {type: string}}
@@ -2200,7 +2242,25 @@ paths:
     patch:
       tags: [Audio]
       summary: Rename an audio transcription
-      responses: {"200": {description: Audio transcription updated}}
+      description: Updates the canonical stored original_name. Updated clients should send canonical_name (in addition to or instead of name) to store the title after trimming outer whitespace. Legacy clients sending only name have at most one server-injected partial display decoration stripped while preserving plain user-typed lookalike text.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              anyOf:
+                - required: [name]
+                - required: [canonical_name]
+              properties:
+                name: {type: string, minLength: 1, description: Legacy title. Maximum 500 characters after removing one tagged display label and trimming outer whitespace.}
+                canonical_name: {type: string, minLength: 1, maxLength: 500, description: Explicit title. Takes precedence over name and preserves the text inside outer whitespace.}
+      responses:
+        "200":
+          description: Audio transcription updated
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AudioTranscription"}
     delete:
       tags: [Audio]
       summary: Delete an audio transcription
@@ -2238,8 +2298,10 @@ paths:
     get:
       tags: [Audio]
       summary: Export an audio transcription
+      description: Exports a recording as Markdown (md), plain text (txt), or JSON (json). Markdown includes a separate partial-transcript warning block with missing ranges and web detail path before the summary and transcript while leaving spoken words and titles unchanged. Plain text preserves verbatim transcript words and exposes coverage via the X-Media-Tools-Transcript-Coverage response header. JSON includes the structured coverage object.
       parameters:
         - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+        - {name: format, in: query, required: false, schema: {type: string, enum: [txt, md, json], default: txt}}
         - {name: source, in: query, required: false, schema: {type: string, enum: [readable, original], default: readable}}
       responses: {"200": {description: Export file}}
   /audio/transcriptions/{id}/summarize:

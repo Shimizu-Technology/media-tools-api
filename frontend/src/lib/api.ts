@@ -263,8 +263,24 @@ export interface BatchResponse {
 
 export type AudioContentType = 'general' | 'phone_call' | 'meeting' | 'voice_memo' | 'interview' | 'lecture';
 
+export interface OmittedAudioRange {
+  start: number;
+  end: number;
+  reason?: string;
+}
+
+export interface TranscriptCoverage {
+  status: 'complete' | 'partial' | 'unknown';
+  is_partial: boolean;
+  warning?: string;
+  missing_ranges: OmittedAudioRange[];
+  missing_count: number;
+  detail_path?: string;
+}
+
 export interface AudioTranscription {
   id: string;
+  title?: string;
   filename: string;
   original_name: string;
   audio_s3_key?: string;
@@ -285,7 +301,8 @@ export interface AudioTranscription {
   status: 'pending' | 'processing' | 'completed' | 'failed';
   error_message?: string;
   quality_warning?: string;
-  omitted_ranges?: Array<{ start: number; end: number; reason: string }>;
+  omitted_ranges?: OmittedAudioRange[];
+  coverage?: TranscriptCoverage;
   content_type: AudioContentType;
   summary_text?: string;
   key_points: string[];
@@ -385,12 +402,17 @@ export interface LibraryItem {
   id: string;
   item_type: 'youtube' | 'audio' | 'pdf';
   title: string;
+  canonical_title?: string;
+  audio_retry_blocked?: boolean;
   subtitle: string;
   status: string;
   word_count: number;
   duration: number;
   page_count: number;
   summary_status: string;
+  quality_warning?: string;
+  omitted_ranges?: OmittedAudioRange[];
+  coverage?: TranscriptCoverage;
   favorite: boolean;
   archived: boolean;
   tags: string[];
@@ -732,9 +754,53 @@ export function getExportUrl(transcriptId: string, format: ExportFormat): string
   return `${API_BASE}/transcripts/${transcriptId}/export?format=${format}`;
 }
 
+const EXPORT_ERROR_FALLBACK = "Couldn't export this file right now. Please try again.";
+
+function defaultExportErrorMessage(status?: number): string {
+  if (status === 401 || status === 403) {
+    return "You don't have permission to export this file. Sign in again and try once more.";
+  }
+  if (status === 404) {
+    return 'This item is no longer available to export. Reload the page and try again.';
+  }
+  if (status === 429) {
+    return 'Too many export requests right now. Wait a moment and try again.';
+  }
+  return EXPORT_ERROR_FALLBACK;
+}
+
+/**
+ * Returns a safe, user-readable export error message from the server when
+ * available, falling back to an actionable default if the response is empty,
+ * HTML, or looks like an internal/provider payload.
+ */
+export function getExportErrorMessage(message?: string, status?: number): string {
+  const value = message?.trim();
+  if (!value) return defaultExportErrorMessage(status);
+
+  const looksUnsafe =
+    value.length > 240 ||
+    /<[a-z!/]/i.test(value) ||
+    /^HTTP\s+\d+/i.test(value) ||
+    /^Export failed:\s*$/i.test(value) ||
+    /openrouter|provider_name|previous_errors|user_id|goroutine|sqlstate|pq:|traceback|\{\s*"?error/i.test(value);
+
+  return looksUnsafe ? defaultExportErrorMessage(status) : value;
+}
+
+async function parseExportError(res: Response): Promise<APIError> {
+  const body = await res.json().catch(() => null) as Partial<APIError> | null;
+  const rawMessage = typeof body?.message === 'string' ? body.message : undefined;
+  return {
+    error: typeof body?.error === 'string' && body.error.trim() ? body.error : 'export_failed',
+    message: getExportErrorMessage(rawMessage, res.status),
+    code: typeof body?.code === 'number' ? body.code : res.status,
+  };
+}
+
 export async function downloadExport(transcriptId: string, format: ExportFormat): Promise<Blob> {
   const res = await fetchWithAuth(getExportUrl(transcriptId, format), { headers: await getHeaders() });
-  if (!res.ok) throw new Error(`Export failed: ${res.statusText}`);
+  if (!res.ok) throw await parseExportError(res);
   return res.blob();
 }
 
@@ -864,7 +930,7 @@ export async function renameAudioTranscription(id: string, name: string): Promis
   const res = await fetchWithAuth(`${API_BASE}/audio/transcriptions/${id}`, {
     method: 'PATCH',
     headers: await getHeaders(),
-    body: JSON.stringify({ name }),
+    body: JSON.stringify({ name, canonical_name: name }),
   });
   return handleResponse<AudioTranscription>(res);
 }
@@ -977,7 +1043,7 @@ export function getAudioExportUrl(id: string, format: 'txt' | 'md' | 'json'): st
 
 export async function downloadAudioExport(id: string, format: 'txt' | 'md' | 'json'): Promise<Blob> {
   const res = await fetchWithAuth(getAudioExportUrl(id, format), { headers: await getHeaders() });
-  if (!res.ok) throw new Error(`Export failed: ${res.statusText}`);
+  if (!res.ok) throw await parseExportError(res);
   return res.blob();
 }
 
@@ -1106,7 +1172,11 @@ export interface CollectionItem {
   item_type: 'transcript' | 'audio' | 'pdf';
   item_id: string;
   item_title?: string;
+  canonical_title?: string;
   item_status?: string;
+  quality_warning?: string;
+  omitted_ranges?: OmittedAudioRange[];
+  coverage?: TranscriptCoverage;
   position: number;
   added_at: string;
 }

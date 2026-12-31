@@ -39,13 +39,15 @@ import { downloadBlob } from '../lib/download';
 import { displayTitle, type ItemDetailType } from '../lib/library';
 import { formatClock, formatDuration, formatItemDate, pluralize } from '../lib/format';
 import { notifyLibraryActivityChanged } from '../lib/libraryActivityEvents';
+import { clearLibraryPageCache } from '../lib/libraryPageCache';
 import { addVideoLink } from '../lib/mediaUpload';
+import { canFetchAudioPlaybackUrl, evaluateAudioRetry, getPartialCoverage, resolveAudioPlaybackState, type AudioPlaybackState } from '../lib/partialCoverage';
 import { parseKeyPoints } from '../lib/summaries';
 import { activeSegmentId } from '../lib/waveform';
 import { useAIProcessingConsent } from '../contexts/useAIProcessingConsent';
 import { AddToCollectionModal } from '../components/AddToCollectionModal';
 import { ChatPanel } from '../components/ChatPanel';
-import { AudioPlayer, type PlayerHandle } from '../components/item/AudioPlayer';
+import { AudioPlayer, type AudioExpiredResult, type PlayerHandle } from '../components/item/AudioPlayer';
 import { SummarySection, type SummaryView } from '../components/item/SummarySection';
 import { TranscriptSection } from '../components/item/TranscriptSection';
 import { Menu, type MenuItem } from '../components/ui/Menu';
@@ -102,6 +104,12 @@ function useBackoffRefresh(active: boolean, refresh: () => Promise<void>) {
 
 export function ItemDetailPage() {
   const { itemType, itemId } = useParams();
+  // Keep all item-specific work, including in-flight URL refreshes and
+  // edits, on its own React instance. Changing only ?t= keeps the player.
+  return <ItemDetail key={`${itemType}:${itemId}`} itemType={itemType} itemId={itemId} />;
+}
+
+function ItemDetail({ itemType, itemId }: { itemType?: string; itemId?: string }) {
   const type = itemType as ItemDetailType;
   const validType = type === 'transcript' || type === 'audio' || type === 'pdf';
   const navigate = useNavigate();
@@ -121,7 +129,8 @@ export function ItemDetailPage() {
   const [videoSummaries, setVideoSummaries] = useState<Summary[] | undefined>(undefined);
   const videoSummary = videoSummaries?.[0];
   const savedVideoSummary = videoSummaries?.find((summary) => summary.status === 'completed');
-  const [audioSource, setAudioSource] = useState<{ id: string; url: string } | null>(null);
+  const [audioSource, setAudioSource] = useState<string | null>(null);
+  const [playbackFailed, setPlaybackFailed] = useState(false);
   const [automaticSummaries, setAutomaticSummaries] = useState<boolean | undefined>(undefined);
   const [showVideo, setShowVideo] = useState(false);
   const [videoStart, setVideoStart] = useState(0);
@@ -130,6 +139,12 @@ export function ItemDetailPage() {
   const [dialog, setDialog] = useState<'collection' | 'rename' | 'tags' | 'summarize' | 'ask' | 'export' | null>(null);
   const playerRef = useRef<PlayerHandle | null>(null);
   const videoRef = useRef<HTMLIFrameElement | null>(null);
+  const consumedLink = useRef('');
+  const landingRef = useRef<Citation | null>(null);
+  const setActiveDialog = useCallback((next: 'collection' | 'rename' | 'tags' | 'summarize' | 'ask' | 'export' | null) => {
+    setError('');
+    setDialog(next);
+  }, []);
 
   const load = useCallback(async () => {
     if (!itemId || !validType) return;
@@ -153,7 +168,6 @@ export function ItemDetailPage() {
   }, [itemId, type]);
 
   useEffect(() => {
-    queueMicrotask(() => { setItem(null); setLoadError(''); setVideoSummaries(undefined); setShowVideo(false); setTab('summary'); setPlayback({ segment: null, playing: false }); });
     void load();
     if (!itemId || !validType) return;
     getLibraryPreferences(type, itemId).then(setPreferences).catch(() => undefined);
@@ -162,6 +176,8 @@ export function ItemDetailPage() {
 
   const status = item?.status ?? '';
   const audio = type === 'audio' ? (item as AudioTranscription | null) : null;
+  const partialCoverage = useMemo(() => (audio ? getPartialCoverage(audio) : null), [audio]);
+  const audioRetry = useMemo(() => evaluateAudioRetry(audio), [audio]);
   const complete = status === 'completed';
   const canRead = complete || Boolean(audio?.transcript_text);
   // A successful retry replaces the segments and removes the old chat.
@@ -189,15 +205,29 @@ export function ItemDetailPage() {
 
   // The playback URL is fetched once per recording, not on every refresh of
   // the item, so background polling never resets the player.
-  const playable = type === 'audio' && Boolean(item) && status !== 'pending' && audio?.audio_s3_status !== 'pending';
-  const fetchAudioURL = useCallback(() => {
-    if (!itemId) return;
-    getAudioPlaybackUrl(itemId).then((result) => setAudioSource({ id: itemId, url: result.url })).catch(() => setAudioSource({ id: itemId, url: '' }));
+  const playable = type === 'audio' && canFetchAudioPlaybackUrl(audio);
+  const fetchAudioURL = useCallback(async (): Promise<AudioExpiredResult> => {
+    if (!itemId) return { status: 'failed' };
+    try {
+      const { url } = await getAudioPlaybackUrl(itemId);
+      if (url) {
+        setPlaybackFailed(false);
+        setAudioSource(url);
+        return { status: 'refreshed', url };
+      }
+    } catch {
+      // A failed refresh leaves the current player mounted to show its error.
+    }
+    setAudioSource((previous) => previous ?? '');
+    setPlaybackFailed(true);
+    return { status: 'failed' };
   }, [itemId]);
-  const currentAudio = audioSource && audioSource.id === itemId ? audioSource : null;
-  const audioURL = currentAudio?.url ?? '';
-  const audioUnavailable = currentAudio !== null && currentAudio.url === '';
-  useEffect(() => { if (playable) fetchAudioURL(); }, [fetchAudioURL, playable]);
+  const audioURL = playable ? audioSource ?? '' : '';
+  const audioPlaybackState = resolveAudioPlaybackState({
+    audio, currentAudioLoaded: audioSource !== null, currentAudioUrl: audioURL, playbackFailed,
+  });
+  const audioUnavailable = audioPlaybackState === 'unavailable';
+  useEffect(() => { if (playable) void fetchAudioURL(); }, [fetchAudioURL, playable]);
 
   const itemActive = isActive(status) || isActive(audio?.summary_status) || isActive(audio?.formatting_status);
   useBackoffRefresh(itemActive, load);
@@ -236,17 +266,16 @@ export function ItemDetailPage() {
   // A deep link (?t= or ?page=) lands once the item is ready and the thing it
   // points at (player, video, page text) exists. It is used up once per item and
   // place, so a second citation to another spot is followed too.
-  const consumedLink = useRef('');
-  const landingRef = useRef<Citation | null>(null);
   const isCurrentItem = Boolean(item && item.id === itemId);
   const hasVideo = type === 'transcript' && Boolean((item as Transcript | null)?.youtube_id);
   useEffect(() => {
     const link = parseDeepLink(searchParams, type, itemId);
     if (!link) { consumedLink.current = ''; return; }
-    if (consumedLink.current === link.key || !item || !isCurrentItem || !canRead) return;
+    const isAudioTimeLink = type === 'audio' && Boolean(link.target && 'seconds' in link.target);
+    if (consumedLink.current === link.key || !item || !isCurrentItem || (!canRead && !isAudioTimeLink)) return;
     const action = deepLinkAction(link, {
       type,
-      audioPlayerReady: playerRef.current !== null,
+      audioPlayerReady: Boolean(audioURL) && playerRef.current !== null && audioPlaybackState === 'ready',
       audioUnavailable,
       hasVideo,
       segmentsLoaded,
@@ -261,7 +290,7 @@ export function ItemDetailPage() {
         : { segment_id: 'link', item_type: type, item_id: item.id, page_number: link.target.page };
     }
     setSearchParams({}, { replace: true });
-  }, [audioURL, audioUnavailable, canRead, hasVideo, isCurrentItem, item, itemId, searchParams, segmentsLoaded, setSearchParams, type]);
+  }, [audioPlaybackState, audioURL, audioUnavailable, canRead, hasVideo, isCurrentItem, item, itemId, searchParams, segmentsLoaded, setSearchParams, type]);
 
   useEffect(() => {
     if (!landingRef.current || searchParams.has('t') || searchParams.has('page')) return;
@@ -340,8 +369,7 @@ export function ItemDetailPage() {
       : null;
 
   const openSummaryOptions = () => {
-    setError('');
-    setDialog('summarize');
+    setActiveDialog('summarize');
   };
 
   const summarize = (contentType?: AudioContentType) => run('summary', async () => {
@@ -351,7 +379,7 @@ export function ItemDetailPage() {
       await createSummary(item.id, { length: 'medium', style: 'bullet' });
       await loadVideoSummary();
     }
-    setDialog(null);
+    setActiveDialog(null);
   }, { ai: true });
 
   const remove = () => {
@@ -384,8 +412,14 @@ export function ItemDetailPage() {
       : type === 'audio' ? await downloadAudioExport(item.id, format as AudioExportFormat)
         : new Blob([view.text], { type: 'text/plain;charset=utf-8' });
     downloadBlob(blob, `${safeFilename(view.title)}.${format}`);
-    setDialog(null);
+    setActiveDialog(null);
   });
+
+  const seekAudioRange = (seconds: number) => {
+    if (audioPlaybackState !== 'ready') return;
+    playerRef.current?.seek(seconds);
+    document.getElementById('player')?.scrollIntoView({ block: 'nearest' });
+  };
 
   const stopProcessing = () => void run('cancel', async () => {
     if (!audio) return;
@@ -398,10 +432,10 @@ export function ItemDetailPage() {
   }, { ai: true });
 
   const menu: MenuItem[] = [
-    ...(view.text ? [{ label: 'Copy text', icon: <Copy />, onSelect: () => void copyText() }, { label: exportFormats.length > 1 ? 'Export…' : 'Export as text', icon: <Download />, onSelect: () => (exportFormats.length > 1 ? setDialog('export') : void exportItem(exportFormats[0].format)) }] : []),
+    ...(view.text ? [{ label: 'Copy text', icon: <Copy />, onSelect: () => void copyText() }, { label: exportFormats.length > 1 ? 'Export…' : 'Export as text', icon: <Download />, onSelect: () => (exportFormats.length > 1 ? setActiveDialog('export') : void exportItem(exportFormats[0].format)) }] : []),
     { label: preferences.favorite ? 'Unstar' : 'Star', icon: <Star />, onSelect: () => void savePreferences({ favorite: !preferences.favorite }) },
-    { label: 'Edit tags', icon: <Tag />, onSelect: () => setDialog('tags') },
-    ...(type === 'audio' ? [{ label: 'Rename', icon: <Pencil />, onSelect: () => setDialog('rename') }] : []),
+    { label: 'Edit tags', icon: <Tag />, onSelect: () => setActiveDialog('tags') },
+    ...(type === 'audio' ? [{ label: 'Rename', icon: <Pencil />, onSelect: () => setActiveDialog('rename') }] : []),
     ...(view.sourceURL ? [{ label: 'Open the source', icon: <ExternalLink />, onSelect: () => window.open(view.sourceURL, '_blank', 'noopener,noreferrer') }] : []),
     ...(complete && type !== 'pdf' && summary && !isActive(summary.status)
       ? [{ label: summary.status === 'completed' ? 'Summarize again' : 'Summarize', icon: <RotateCcw />, onSelect: () => (type === 'audio' ? openSummaryOptions() : void summarize()) }]
@@ -423,7 +457,7 @@ export function ItemDetailPage() {
         <div className="flex items-center gap-1">
           <BackLink label={backLabel} onBack={goBack} />
           <div className="flex-1" />
-          <button type="button" onClick={() => setDialog('collection')} aria-label="Add to collection" title="Add to collection" className="pressable inline-flex h-11 w-11 items-center justify-center rounded-full text-accent-text hover:bg-fill"><FolderPlus className="h-[22px] w-[22px]" /></button>
+          <button type="button" onClick={() => setActiveDialog('collection')} aria-label="Add to collection" title="Add to collection" className="pressable inline-flex h-11 w-11 items-center justify-center rounded-full text-accent-text hover:bg-fill"><FolderPlus className="h-[22px] w-[22px]" /></button>
           <Menu label="More actions" trigger={<MoreHorizontal className="h-[22px] w-[22px]" />} items={menu} />
         </div>
 
@@ -436,7 +470,18 @@ export function ItemDetailPage() {
         {preferences.tags.length > 0 && <p className="mt-1 text-meta text-text-secondary">{preferences.tags.map((tag) => `#${tag}`).join('  ')}</p>}
 
         {type === 'audio' && audioURL && (
-          <div id="player"><AudioPlayer src={audioURL} fallbackDuration={audio?.duration} waveform={audio?.waveform} handleRef={playerRef} onExpired={fetchAudioURL} onTime={onPlaybackTime} /></div>
+          <div id="player">
+            <AudioPlayer
+              src={audioURL}
+              fallbackDuration={audio?.duration}
+              waveform={audio?.waveform}
+              handleRef={playerRef}
+              onExpired={fetchAudioURL}
+              onTime={onPlaybackTime}
+              onPlaybackError={() => setPlaybackFailed(true)}
+              onPlaying={() => setPlaybackFailed(false)}
+            />
+          </div>
         )}
         {type === 'transcript' && complete && (item as Transcript).youtube_id && (
           <div id="player" className="mt-4">
@@ -451,7 +496,7 @@ export function ItemDetailPage() {
         )}
 
         {message && <div className="mt-4"><Notice tone="success">{message}</Notice></div>}
-        {error && dialog !== 'summarize' && <div className="mt-4"><Notice tone="error">{error}</Notice></div>}
+        {error && dialog !== 'summarize' && dialog !== 'rename' && dialog !== 'export' && <div className="mt-4"><Notice tone="error">{error}</Notice></div>}
 
         {isActive(status) && <ProgressNote label={view.progressLabel} progress={view.progress} onStop={audio ? stopProcessing : undefined} stopping={busy === 'cancel'} />}
 
@@ -459,8 +504,9 @@ export function ItemDetailPage() {
           <FailedNote
             type={type}
             message={view.errorMessage}
+            retryReason={type === 'audio' && !audioRetry.allowed ? audioRetry.reason : undefined}
             busy={busy === 'retry'}
-            onRetry={type === 'pdf' ? undefined : () => void run('retry', async () => {
+            onRetry={type === 'pdf' || (type === 'audio' && !audioRetry.allowed) ? undefined : () => void run('retry', async () => {
               if (type === 'audio') {
                 setItem(await retryAudioTranscription(item.id));
                 notifyLibraryActivityChanged();
@@ -473,11 +519,13 @@ export function ItemDetailPage() {
           />
         )}
 
-        {audio?.quality_warning && (
-          <div className="mt-4"><Notice>
-            <span className="font-semibold">Part of this recording could not be transcribed.</span> {audio.quality_warning}
-            {(audio.omitted_ranges || []).length > 0 && <span className="mt-1 block text-meta text-text-secondary tabular">Missing: {audio.omitted_ranges?.map((range) => `${formatClock(range.start)}–${formatClock(range.end)}`).join(', ')}</span>}
-          </Notice></div>
+        {partialCoverage?.is_partial && (
+          <PartialCoverageBanner
+            coverage={partialCoverage}
+            playbackState={audioPlaybackState}
+            onSeekRange={seekAudioRange}
+            retryReason={status === 'failed' ? undefined : audioRetry.reason}
+          />
         )}
 
         {canRead && type !== 'pdf' && (
@@ -495,6 +543,7 @@ export function ItemDetailPage() {
               onCitationClick={openCitation}
               automaticSummaries={type === 'audio' ? automaticSummaries : undefined}
               canSummarize={complete}
+              isPartialTranscript={Boolean(partialCoverage?.is_partial)}
             />
           </div>
         )}
@@ -529,21 +578,21 @@ export function ItemDetailPage() {
           </aside>
           {/* Otherwise one button at the thumb opens it. */}
           <div className="pointer-events-none fixed inset-x-0 bottom-0 z-20 px-4 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:left-[var(--sidebar-width)] md:px-8 xl:hidden" data-app-chrome>
-            <button type="button" onClick={() => setDialog('ask')} className="pressable pointer-events-auto mx-auto flex min-h-[3.25rem] w-full max-w-3xl items-center justify-center gap-2 rounded-full bg-accent-fill text-body font-semibold text-on-accent shadow-overlay">
+            <button type="button" onClick={() => setActiveDialog('ask')} className="pressable pointer-events-auto mx-auto flex min-h-[3.25rem] w-full max-w-3xl items-center justify-center gap-2 rounded-full bg-accent-fill text-body font-semibold text-on-accent shadow-overlay">
               <Sparkles className="h-[18px] w-[18px]" aria-hidden="true" />{complete ? 'Ask about this' : 'View conversation'}
             </button>
           </div>
-          <Dialog open={dialog === 'ask'} onClose={() => setDialog(null)} title={complete ? 'Ask' : 'Conversation'} size="lg">
-            <div className="flex h-[min(70dvh,640px)] flex-col"><ChatPanel key={contentKey} itemId={item.id} itemType={type} placeholder={askPlaceholder} onCitationClick={(citation) => { setDialog(null); openCitation(citation); }} autoFocus fill readOnly={!complete} /></div>
+          <Dialog open={dialog === 'ask'} onClose={() => setActiveDialog(null)} title={complete ? 'Ask' : 'Conversation'} size="lg">
+            <div className="flex h-[min(70dvh,640px)] flex-col"><ChatPanel key={contentKey} itemId={item.id} itemType={type} placeholder={askPlaceholder} onCitationClick={(citation) => { setActiveDialog(null); openCitation(citation); }} autoFocus fill readOnly={!complete} /></div>
           </Dialog>
         </>
       )}
 
-      <AddToCollectionModal open={dialog === 'collection'} onClose={() => setDialog(null)} itemType={type} itemId={item.id} itemTitle={view.title} />
-      {audio && <RenameDialog open={dialog === 'rename'} name={audio.original_name} onClose={() => setDialog(null)} onSave={(name) => void run('rename', async () => { setItem(await renameAudioTranscription(audio.id, name)); setDialog(null); })} busy={busy === 'rename'} />}
-      <ExportDialog open={dialog === 'export'} formats={exportFormats} onClose={() => setDialog(null)} onChoose={(format) => void exportItem(format)} busy={busy === 'export'} />
-      <TagsDialog open={dialog === 'tags'} tags={preferences.tags} onClose={() => setDialog(null)} onSave={(tags) => void savePreferences({ tags })} busy={busy === 'preferences'} />
-      {audio && <SummarizeDialog open={dialog === 'summarize'} initial={audio.content_type || 'general'} error={error} onClose={() => setDialog(null)} onSubmit={(contentType) => void summarize(contentType)} busy={busy === 'summary'} />}
+      <AddToCollectionModal open={dialog === 'collection'} onClose={() => setActiveDialog(null)} itemType={type} itemId={item.id} itemTitle={view.title} />
+      {audio && <RenameDialog open={dialog === 'rename'} name={audio.original_name} error={dialog === 'rename' ? error : ''} onClose={() => setActiveDialog(null)} onSave={(name) => void run('rename', async () => { setItem(await renameAudioTranscription(audio.id, name)); clearLibraryPageCache(); setActiveDialog(null); })} busy={busy === 'rename'} />}
+      <ExportDialog open={dialog === 'export'} formats={exportFormats} isPartial={Boolean(partialCoverage?.is_partial)} error={dialog === 'export' ? error : ''} onClose={() => setActiveDialog(null)} onChoose={(format) => void exportItem(format)} busy={busy === 'export'} />
+      <TagsDialog open={dialog === 'tags'} tags={preferences.tags} onClose={() => setActiveDialog(null)} onSave={(tags) => void savePreferences({ tags })} busy={busy === 'preferences'} />
+      {audio && <SummarizeDialog open={dialog === 'summarize'} initial={audio.content_type || 'general'} error={dialog === 'summarize' ? error : ''} onClose={() => setActiveDialog(null)} onSubmit={(contentType) => void summarize(contentType)} busy={busy === 'summary'} />}
     </div>
   );
 }
@@ -567,9 +616,16 @@ function ProgressNote({ label, progress, onStop, stopping }: { label: string; pr
   );
 }
 
-function FailedNote({ type, message, busy, onRetry, onDelete }: { type: ItemDetailType; message: string; busy: boolean; onRetry?: () => void; onDelete: () => void }) {
+function FailedNote({ type, message, retryReason, busy, onRetry, onDelete }: {
+  type: ItemDetailType;
+  message: string;
+  retryReason?: string;
+  busy: boolean;
+  onRetry?: () => void;
+  onDelete: () => void;
+}) {
   const copy = type === 'audio'
-    ? 'The recording is saved, so trying again does not need the file.'
+    ? (retryReason || 'The recording is saved, so trying again does not need the file.')
     : type === 'transcript'
       ? 'Trying again starts a new attempt for the same link. This one stays until you delete it.'
       : 'A PDF cannot be retried from here. If it is a scan, it has no text to read; otherwise add the file again.';
@@ -577,10 +633,14 @@ function FailedNote({ type, message, busy, onRetry, onDelete }: { type: ItemDeta
     <div className="mt-4 rounded-lg bg-warning-surface p-4" role="alert">
       <p className="flex items-start gap-2 text-body font-semibold"><AlertCircle className="mt-0.5 h-[18px] w-[18px] shrink-0 text-warning" aria-hidden="true" />{type === 'audio' ? 'Transcription failed' : type === 'transcript' ? 'The transcript could not be fetched' : 'This PDF could not be read'}</p>
       {message && <p className="mt-1 text-callout">{message}</p>}
-      {/* The server's message for recordings already says the audio is kept. */}
-      {(type !== 'audio' || !message) && <p className="mt-1 text-callout text-text-secondary">{copy}</p>}
+      {/* Show the retry explanation whenever automatic retry is blocked, or the default copy when no server message is present. */}
+      {(type !== 'audio' || !message || Boolean(retryReason)) && <p className="mt-1 text-callout text-text-secondary">{copy}</p>}
       <div className="mt-3 flex flex-wrap gap-2">
-        {onRetry ? <Button variant="primary" onClick={onRetry} busy={busy} icon={<RefreshCw className="h-4 w-4" />}>Try again</Button> : <ButtonLink to={`${APP_ROUTES.add}?source=file`} variant="primary">Add a file</ButtonLink>}
+        {onRetry ? (
+          <Button variant="primary" onClick={onRetry} busy={busy} icon={<RefreshCw className="h-4 w-4" />}>Try again</Button>
+        ) : type === 'pdf' ? (
+          <ButtonLink to={`${APP_ROUTES.add}?source=file`} variant="primary">Add a file</ButtonLink>
+        ) : null}
         <Button variant="danger-plain" onClick={onDelete} icon={<Trash2 className="h-4 w-4" />}>Delete</Button>
       </div>
     </div>
@@ -599,9 +659,104 @@ function exportFormatsFor(type: ItemDetailType): { format: ExportFormat; label: 
   return [{ ...txt, hint: '.txt · the extracted text' }];
 }
 
-function ExportDialog({ open, formats, onClose, onChoose, busy }: { open: boolean; formats: { format: ExportFormat; label: string; hint: string }[]; onClose: () => void; onChoose: (format: ExportFormat) => void; busy: boolean }) {
+function PartialCoverageBanner({
+  coverage,
+  playbackState,
+  onSeekRange,
+  retryReason,
+}: {
+  coverage: NonNullable<ReturnType<typeof getPartialCoverage>>;
+  playbackState: AudioPlaybackState;
+  onSeekRange: (seconds: number) => void;
+  retryReason?: string;
+}) {
+  const ranges = coverage.missing_ranges;
+  const canSeek = playbackState === 'ready';
+  return (
+    <section className="mt-4" aria-labelledby="partial-coverage-heading">
+      <Notice tone="warning" ariaLabelledBy="partial-coverage-heading">
+        <h2 id="partial-coverage-heading" className="text-body font-semibold text-text">
+          Partial transcript — speech is missing
+        </h2>
+        {coverage.warning && (
+          <p className="mt-1 break-words text-callout text-text">{coverage.warning}</p>
+        )}
+        {ranges.length > 0 ? (
+          <div className="mt-3">
+            <p className="text-meta font-semibold text-text-secondary">
+              {canSeek ? 'Select a missing section to listen' : 'Missing sections'}
+            </p>
+            <div data-scroll-row className="no-scrollbar -mx-1 mt-1.5 flex flex-nowrap items-center gap-2 overflow-x-auto px-1">
+              {ranges.map((range, index) => {
+                const label = `${formatClock(range.start)}–${formatClock(range.end)}`;
+                const detail = range.reason ? `${label} (${range.reason})` : label;
+                return canSeek ? (
+                  <button
+                    key={`${range.start}-${range.end}-${index}`}
+                    type="button"
+                    onClick={() => onSeekRange(range.start)}
+                    className="pressable inline-flex min-h-11 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-separator bg-surface px-3 py-2 text-meta font-medium text-text tabular hover:bg-fill"
+                  >
+                    <Play className="h-3.5 w-3.5 shrink-0 fill-current text-accent-text" aria-hidden="true" />
+                    <span>{detail}</span>
+                  </button>
+                ) : (
+                  <span
+                    key={`${range.start}-${range.end}-${index}`}
+                    className="inline-flex min-h-11 shrink-0 items-center whitespace-nowrap rounded-md border border-separator bg-surface px-3 py-2 text-meta text-text tabular"
+                  >
+                    {detail}
+                  </span>
+                );
+              })}
+            </div>
+            {playbackState === 'loading' && (
+              <p className="mt-2 text-meta text-text-secondary">
+                Loading saved audio…
+              </p>
+            )}
+            {playbackState === 'unavailable' && (
+              <p className="mt-2 text-meta text-text-secondary">
+                Audio playback is unavailable for this recording, so these ranges cannot be played directly.
+              </p>
+            )}
+          </div>
+        ) : (
+          <p className="mt-2 text-meta text-text-secondary">
+            {playbackState === 'ready'
+              ? 'Exact missing time ranges are not available for this recording. Listen to the saved audio to check for gaps.'
+              : playbackState === 'loading'
+                ? 'Exact missing time ranges are not available for this recording. Loading saved audio…'
+                : 'Exact missing time ranges are not available for this recording, and audio playback is unavailable.'}
+          </p>
+        )}
+        {retryReason && (
+          <p className="mt-2 text-meta text-text-secondary">{retryReason}</p>
+        )}
+      </Notice>
+    </section>
+  );
+}
+
+function ExportDialog({ open, formats, isPartial = false, error = '', onClose, onChoose, busy }: {
+  open: boolean;
+  formats: { format: ExportFormat; label: string; hint: string }[];
+  isPartial?: boolean;
+  error?: string;
+  onClose: () => void;
+  onChoose: (format: ExportFormat) => void;
+  busy: boolean;
+}) {
   return (
     <Dialog open={open} onClose={onClose} title="Export">
+      {isPartial && (
+        <div className="mb-3">
+          <Notice tone="warning">
+            Markdown includes the partial-transcript warning and missing ranges. JSON includes structured coverage. Plain text exports only the spoken words.
+          </Notice>
+        </div>
+      )}
+      {error && <div className="mb-3"><Notice tone="error">{error}</Notice></div>}
       <ul className="divide-y divide-separator">
         {formats.map((option) => (
           <li key={option.format}>
@@ -616,7 +771,7 @@ function ExportDialog({ open, formats, onClose, onChoose, busy }: { open: boolea
   );
 }
 
-function RenameDialog({ open, name, onClose, onSave, busy }: { open: boolean; name: string; onClose: () => void; onSave: (name: string) => void; busy: boolean }) {
+function RenameDialog({ open, name, error = '', onClose, onSave, busy }: { open: boolean; name: string; error?: string; onClose: () => void; onSave: (name: string) => void; busy: boolean }) {
   const [value, setValue] = useState(name);
   useEffect(() => { if (open) queueMicrotask(() => setValue(name)); }, [name, open]);
   const save = () => { if (value.trim() && value.trim() !== name) onSave(value.trim()); else onClose(); };
@@ -626,6 +781,7 @@ function RenameDialog({ open, name, onClose, onSave, busy }: { open: boolean; na
         <Input value={value} onChange={(event) => setValue(event.target.value)} aria-label="Title" maxLength={255} autoFocus />
       </form>
       <p className="mt-2 text-meta text-text-secondary">A title you set is never replaced by an automatic one.</p>
+      {error && <div className="mt-3"><Notice tone="error">{error}</Notice></div>}
     </Dialog>
   );
 }

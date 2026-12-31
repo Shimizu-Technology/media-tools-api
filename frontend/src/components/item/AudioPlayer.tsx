@@ -1,10 +1,29 @@
-import { useEffect, useMemo, useRef, useState, type MutableRefObject, type PointerEvent as ReactPointerEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject, type PointerEvent as ReactPointerEvent } from 'react';
 import { Pause, Play } from 'lucide-react';
+import { clampSeekTarget, formatAudioPlaybackError, type PendingSeek } from '../../lib/audioSeek';
 import { formatClock } from '../../lib/format';
 import { normalizeWaveform } from '../../lib/waveform';
+import { Notice } from '../ui/Field';
 import { Waveform } from '../ui/Waveform';
 
 export type PlayerHandle = { seek: (seconds: number, play?: boolean) => void };
+
+export type AudioExpiredResult =
+  | { status: 'refreshed'; url: string }
+  | { status: 'failed' };
+
+// S3 signs for the configured duration. Measure from receipt so the device
+// clock need not agree with the server. Allow for signing and transfer time.
+function refreshDeadline(src: string) {
+  let seconds = 0;
+  try {
+    seconds = Number(new URL(src).searchParams.get('X-Amz-Expires'));
+  } catch {
+    // Relative and malformed sources use the default retry window.
+  }
+  const lifetime = Number.isInteger(seconds) && seconds >= 60 && seconds <= 604800 ? seconds : 3600;
+  return Date.now() + (lifetime - 5) * 1000;
+}
 
 const SPEEDS = [1, 1.25, 1.5, 2, 0.75];
 const BAR_SPACING_PX = 5;
@@ -16,50 +35,134 @@ const TOUCH_SLOP_PX = 6;
  * The element keeps its position when the page refreshes the item in the
  * background, because the source only changes when the item does.
  */
-export function AudioPlayer({ src, fallbackDuration, waveform, handleRef, onExpired, onTime }: {
+export function AudioPlayer({ src, fallbackDuration, waveform, handleRef, onExpired, onTime, onPlaybackError, onPlaying }: {
   src: string;
   fallbackDuration?: number;
   waveform?: number[];
   handleRef: MutableRefObject<PlayerHandle | null>;
   /** The signed URL expired; the parent fetches a new one. */
-  onExpired: () => void;
+  onExpired: () => Promise<AudioExpiredResult>;
   onTime?: (seconds: number, playing: boolean) => void;
+  onPlaybackError?: () => void;
+  onPlaying?: () => void;
 }) {
   const audioRef = useRef<HTMLAudioElement>(null);
-  const resumeAtRef = useRef<number | null>(null);
+  const pendingSeekRef = useRef<PendingSeek | null>(null);
+  const refreshed = useRef(false);
+  const retryPosition = useRef<number | null>(null);
+  const expiresAt = useRef<number | null>(null);
+  useEffect(() => { expiresAt.current = refreshDeadline(src); }, [src]);
+  const refreshInFlightRef = useRef(false);
   const surfaceRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{ startX: number; touch: boolean; moved: boolean } | null>(null);
   const [playing, setPlaying] = useState(false);
   const [time, setTime] = useState(0);
   const [duration, setDuration] = useState(fallbackDuration || 0);
   const [speed, setSpeed] = useState(1);
-  const [failed, setFailed] = useState(false);
+  const [playbackError, setPlaybackError] = useState('');
   const [width, setWidth] = useState(0);
   const peaks = useMemo(() => normalizeWaveform(waveform), [waveform]);
 
-  useEffect(() => {
-    handleRef.current = {
-      seek: (seconds, play = true) => {
-        const audio = audioRef.current;
-        if (!audio) return;
-        audio.currentTime = Math.max(0, seconds);
-        setTime(audio.currentTime);
-        if (play) void audio.play().catch(() => undefined);
-      },
-    };
-    return () => { handleRef.current = null; };
-  }, [handleRef]);
+  const applyImmediateSeek = useCallback((audio: HTMLAudioElement, seconds: number, play: boolean) => {
+    const clamped = clampSeekTarget(seconds, audio.duration);
+    try {
+      audio.currentTime = clamped;
+    } catch {
+      pendingSeekRef.current = { seconds: clamped, play };
+      setTime(clamped);
+      return;
+    }
+    pendingSeekRef.current = null;
+    setTime(clamped);
+    onTime?.(clamped, !audio.paused);
+    if (play) {
+      void audio.play().catch((err: unknown) => {
+        const msg = formatAudioPlaybackError(err, clamped);
+        if (msg) setPlaybackError(msg);
+      });
+    }
+  }, [onTime]);
 
-  // A new signed URL for the same recording: carry on from the same moment.
-  useEffect(() => {
+  const flushPendingSeek = useCallback((audio: HTMLAudioElement) => {
+    const pending = pendingSeekRef.current;
+    if (!pending) return;
+    applyImmediateSeek(audio, pending.seconds, pending.play);
+  }, [applyImmediateSeek]);
+
+  async function handleAudioError(retryFromPlay = false) {
     const audio = audioRef.current;
-    if (!audio || resumeAtRef.current === null) return;
-    const at = resumeAtRef.current;
-    resumeAtRef.current = null;
-    const restore = () => { audio.currentTime = at; };
-    audio.addEventListener('loadedmetadata', restore, { once: true });
-    return () => audio.removeEventListener('loadedmetadata', restore);
-  }, [src]);
+    if (!audio || refreshInFlightRef.current) return;
+    // A stale link can fail after metadata loads. At expiry, retry even a
+    // decode error. While fresh, allow just one network/source recovery,
+    // even if the replacement plays briefly before failing on the same bytes.
+    const code = audio.error?.code;
+    const stale = expiresAt.current !== null && Date.now() >= expiresAt.current;
+    // A failed signing request leaves the same expired URL mounted. Wait
+    // for an explicit Play tap before retrying, even on repeated errors.
+    if (retryPosition.current !== null && !retryFromPlay) return;
+    if (code !== 1 && (stale || (code !== 3 && (!refreshed.current || retryFromPlay)))) {
+      refreshed.current = true;
+      refreshInFlightRef.current = true;
+      // Save the seek before asking for a new source. Even a cached response
+      // can deliver metadata before a React effect watching src would run.
+      if (retryFromPlay) {
+        pendingSeekRef.current = { seconds: pendingSeekRef.current?.seconds ?? retryPosition.current ?? audio.currentTime, play: true };
+      } else {
+        pendingSeekRef.current ??= { seconds: audio.currentTime, play: !audio.paused };
+      }
+      try {
+        const result = await onExpired();
+        if (audioRef.current !== audio) return;
+        if (result.status === 'refreshed' && result.url) {
+          // S3 may sign the exact same URL twice in one second. A changed
+          // src reloads automatically, an identical one needs an explicit load.
+          retryPosition.current = null;
+          expiresAt.current = refreshDeadline(result.url);
+          if (result.url === src) audio.load();
+          return;
+        }
+      } catch {
+        // A failed refresh and a failed second load have the same outcome.
+      } finally {
+        refreshInFlightRef.current = false;
+      }
+      retryPosition.current = pendingSeekRef.current?.seconds ?? audio.currentTime;
+    }
+    if (audioRef.current !== audio) return;
+    pendingSeekRef.current = null;
+    setPlaying(false);
+    setPlaybackError(retryPosition.current !== null
+      ? 'Could not refresh the recording. Press Play to try again.'
+      : 'This recording could not be played. Try reloading the page.');
+    onPlaybackError?.();
+  }
+
+  // Citations and the scrubber must update the same target, including
+  // while the media element still has metadata for a failed URL.
+  const seek = useCallback((seconds: number, play = true) => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    const target = clampSeekTarget(seconds);
+    if (retryPosition.current !== null && !refreshInFlightRef.current) {
+      retryPosition.current = target;
+      setTime(target);
+      return;
+    }
+    setPlaybackError('');
+    if (audio.readyState >= 1 && !refreshInFlightRef.current) {
+      applyImmediateSeek(audio, target, play);
+      return;
+    }
+    // Before metadata loads, browsers ignore or clamp currentTime to 0.
+    pendingSeekRef.current = { seconds: target, play };
+    setTime(target);
+    if (audio.networkState === 0 && !refreshInFlightRef.current) audio.load();
+  }, [applyImmediateSeek]);
+
+  useEffect(() => {
+    handleRef.current = { seek };
+    return () => { handleRef.current = null; };
+  }, [seek, handleRef]);
 
   // As many bars as fit, so a phone and a wide window both read cleanly.
   useEffect(() => {
@@ -73,8 +176,19 @@ export function AudioPlayer({ src, fallbackDuration, waveform, handleRef, onExpi
   const toggle = () => {
     const audio = audioRef.current;
     if (!audio) return;
-    if (audio.paused) void audio.play().catch(() => setFailed(true));
-    else audio.pause();
+    setPlaybackError('');
+    if (retryPosition.current !== null) {
+      void handleAudioError(true);
+      return;
+    }
+    if (audio.paused) {
+      void audio.play().catch((err: unknown) => {
+        const msg = formatAudioPlaybackError(err);
+        if (msg) setPlaybackError(msg);
+      });
+    } else {
+      audio.pause();
+    }
   };
 
   const cycleSpeed = () => {
@@ -86,13 +200,7 @@ export function AudioPlayer({ src, fallbackDuration, waveform, handleRef, onExpi
   const total = duration || fallbackDuration || 0;
   const position = Math.min(time, total || 1);
 
-  const seekTo = (seconds: number) => {
-    const audio = audioRef.current;
-    if (!audio) return;
-    audio.currentTime = seconds;
-    setTime(audio.currentTime);
-    onTime?.(audio.currentTime, !audio.paused);
-  };
+  const seekTo = (seconds: number) => seek(seconds, false);
 
   const seekToPointer = (clientX: number) => {
     const rect = surfaceRef.current?.getBoundingClientRect();
@@ -143,19 +251,25 @@ export function AudioPlayer({ src, fallbackDuration, waveform, handleRef, onExpi
         ref={audioRef}
         src={src}
         preload="metadata"
-        onPlay={(event) => { setPlaying(true); onTime?.(event.currentTarget.currentTime, true); }}
+        onPlay={(event) => { setPlaying(true); setPlaybackError(''); onTime?.(event.currentTarget.currentTime, true); }}
         onPause={(event) => { setPlaying(false); onTime?.(event.currentTarget.currentTime, false); }}
         onEnded={() => setPlaying(false)}
         onTimeUpdate={(event) => { setTime(event.currentTarget.currentTime); onTime?.(event.currentTarget.currentTime, !event.currentTarget.paused); }}
-        onLoadedMetadata={(event) => { if (Number.isFinite(event.currentTarget.duration)) setDuration(event.currentTarget.duration); event.currentTarget.playbackRate = speed; setFailed(false); }}
-        onError={() => {
-          // Most often an expired link. Ask for a fresh one once.
-          if (!failed) {
-            resumeAtRef.current = audioRef.current?.currentTime ?? 0;
-            setFailed(true);
-            onExpired();
-          }
+        onLoadedMetadata={(event) => {
+          if (Number.isFinite(event.currentTarget.duration)) setDuration(event.currentTarget.duration);
+          event.currentTarget.playbackRate = speed;
+          if (retryPosition.current === null) setPlaybackError('');
+          flushPendingSeek(event.currentTarget);
         }}
+        onCanPlay={(event) => {
+          flushPendingSeek(event.currentTarget);
+        }}
+        onPlaying={() => {
+          retryPosition.current = null;
+          setPlaybackError('');
+          onPlaying?.();
+        }}
+        onError={() => void handleAudioError()}
       />
       {peaks ? (
         <div
@@ -180,6 +294,7 @@ export function AudioPlayer({ src, fallbackDuration, waveform, handleRef, onExpi
           <span className="font-mono text-meta text-text-secondary">{formatClock(total)}</span>
         </span>
       </div>
+      {playbackError && <div className="mt-3"><Notice tone="error">{playbackError}</Notice></div>}
     </div>
   );
 }

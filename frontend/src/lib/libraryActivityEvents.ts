@@ -1,3 +1,5 @@
+import { clearLibraryPageCache } from './libraryPageCache';
+
 export const LIBRARY_ACTIVITY_CHANGED_EVENT = 'media-tools:library-activity-changed';
 
 /**
@@ -6,6 +8,7 @@ export const LIBRARY_ACTIVITY_CHANGED_EVENT = 'media-tools:library-activity-chan
  * while still refreshing the global processing badge immediately.
  */
 export function notifyLibraryActivityChanged(): void {
+  clearLibraryPageCache();
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new Event(LIBRARY_ACTIVITY_CHANGED_EVENT));
   }

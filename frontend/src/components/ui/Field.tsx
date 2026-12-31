@@ -12,12 +12,22 @@ export function TextArea({ className = '', ...rest }: ComponentProps<'textarea'>
   return <textarea className={`${inputClass} py-2.5 leading-6 ${className}`} {...rest} />;
 }
 
-/** An inline message. Errors use the warning surface and an icon, so color is not the only signal. */
-export function Notice({ tone = 'info', children, action }: { tone?: 'info' | 'error' | 'success'; children: ReactNode; action?: ReactNode }) {
-  const Icon = tone === 'error' ? AlertCircle : tone === 'success' ? CheckCircle2 : Info;
+/** An inline message. Warnings and errors use the warning surface and an icon, so color is not the only signal. */
+export function Notice({ tone = 'info', children, action, ariaLabelledBy }: {
+  tone?: 'info' | 'warning' | 'error' | 'success';
+  children: ReactNode;
+  action?: ReactNode;
+  ariaLabelledBy?: string;
+}) {
+  const isWarnOrError = tone === 'error' || tone === 'warning';
+  const Icon = isWarnOrError ? AlertCircle : tone === 'success' ? CheckCircle2 : Info;
   return (
-    <div role={tone === 'error' ? 'alert' : 'status'} className={`flex items-start gap-3 rounded-md px-3.5 py-3 text-callout text-text ${tone === 'error' ? 'bg-warning-surface' : 'bg-surface-2'}`}>
-      <Icon className={`mt-0.5 h-[18px] w-[18px] shrink-0 ${tone === 'error' ? 'text-warning' : tone === 'success' ? 'text-accent-text' : 'text-text-secondary'}`} aria-hidden="true" />
+    <div
+      role={tone === 'error' ? 'alert' : 'status'}
+      aria-labelledby={ariaLabelledBy}
+      className={`flex items-start gap-3 rounded-md px-3.5 py-3 text-callout text-text ${isWarnOrError ? 'bg-warning-surface' : 'bg-surface-2'}`}
+    >
+      <Icon className={`mt-0.5 h-[18px] w-[18px] shrink-0 ${isWarnOrError ? 'text-warning' : tone === 'success' ? 'text-accent-text' : 'text-text-secondary'}`} aria-hidden="true" />
       <div className="min-w-0 flex-1">{children}</div>
       {action && <div className="-my-1.5 shrink-0">{action}</div>}
     </div>

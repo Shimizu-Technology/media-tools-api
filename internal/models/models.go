@@ -294,44 +294,46 @@ func (w WaveformPeaks) MarshalJSON() ([]byte, error) {
 }
 
 type AudioTranscription struct {
-	Waveform            WaveformPeaks    `json:"waveform,omitempty" db:"waveform"`
-	WaveformStatus      string           `json:"-" db:"waveform_status"`
-	ID                  string           `json:"id" db:"id"`
-	Filename            string           `json:"filename" db:"filename"`
-	OriginalName        string           `json:"original_name" db:"original_name"`
-	AudioS3Key          string           `json:"audio_s3_key,omitempty" db:"audio_s3_key"`
-	AudioS3Status       string           `json:"audio_s3_status,omitempty" db:"audio_s3_status"`
-	AudioS3Size         int64            `json:"audio_s3_size,omitempty" db:"audio_s3_size"`
-	ProcessingStage     string           `json:"processing_stage,omitempty" db:"processing_stage"`
-	ProcessingProgress  int              `json:"processing_progress,omitempty" db:"processing_progress"`
-	RetryCount          int              `json:"retry_count,omitempty" db:"retry_count"`
-	Duration            float64          `json:"duration" db:"duration"`
-	Language            string           `json:"language" db:"language"`
-	TranscriptText      string           `json:"transcript_text" db:"transcript_text"`
-	FormattedTranscript string           `json:"formatted_transcript_text" db:"formatted_transcript_text"`
-	FormattingStatus    string           `json:"formatting_status" db:"formatting_status"`
-	FormattingModel     string           `json:"formatting_model,omitempty" db:"formatting_model"`
-	FormattingVersion   string           `json:"formatting_version,omitempty" db:"formatting_version"`
-	FormattingError     string           `json:"formatting_error_message,omitempty" db:"formatting_error_message"`
-	WordCount           int              `json:"word_count" db:"word_count"`
-	Status              string           `json:"status" db:"status"`
-	ErrorMessage        string           `json:"error_message,omitempty" db:"error_message"`
-	QualityWarning      string           `json:"quality_warning,omitempty" db:"quality_warning"`
-	OmittedRanges       json.RawMessage  `json:"omitted_ranges" db:"omitted_ranges"`
-	ContentType         AudioContentType `json:"content_type" db:"content_type"`
-	SummaryText         string           `json:"summary_text,omitempty" db:"summary_text"`
-	KeyPoints           json.RawMessage  `json:"key_points" db:"key_points"`
-	ActionItems         json.RawMessage  `json:"action_items" db:"action_items"`
-	Decisions           json.RawMessage  `json:"decisions" db:"decisions"`
-	SummaryModel        string           `json:"summary_model,omitempty" db:"summary_model"`
-	SummaryLength       string           `json:"summary_length" db:"summary_length"`
-	SummaryStatus       string           `json:"summary_status" db:"summary_status"`
-	SummaryEvidence     json.RawMessage  `json:"summary_evidence" db:"summary_evidence"`
-	SummaryErrorMessage string           `json:"summary_error_message,omitempty" db:"summary_error_message"`
-	UserID              *string          `json:"user_id,omitempty" db:"user_id"`
-	APIKeyID            *string          `json:"api_key_id,omitempty" db:"api_key_id"`
-	CreatedAt           time.Time        `json:"created_at" db:"created_at"`
-	SearchVector        string           `json:"-" db:"search_vector"`
+	Waveform            WaveformPeaks       `json:"waveform,omitempty" db:"waveform"`
+	WaveformStatus      string              `json:"-" db:"waveform_status"`
+	ID                  string              `json:"id" db:"id"`
+	Title               string              `json:"title,omitempty" db:"-"`
+	Filename            string              `json:"filename" db:"filename"`
+	OriginalName        string              `json:"original_name" db:"original_name"`
+	AudioS3Key          string              `json:"audio_s3_key,omitempty" db:"audio_s3_key"`
+	AudioS3Status       string              `json:"audio_s3_status,omitempty" db:"audio_s3_status"`
+	AudioS3Size         int64               `json:"audio_s3_size,omitempty" db:"audio_s3_size"`
+	ProcessingStage     string              `json:"processing_stage,omitempty" db:"processing_stage"`
+	ProcessingProgress  int                 `json:"processing_progress,omitempty" db:"processing_progress"`
+	RetryCount          int                 `json:"retry_count,omitempty" db:"retry_count"`
+	Duration            float64             `json:"duration" db:"duration"`
+	Language            string              `json:"language" db:"language"`
+	TranscriptText      string              `json:"transcript_text" db:"transcript_text"`
+	FormattedTranscript string              `json:"formatted_transcript_text" db:"formatted_transcript_text"`
+	FormattingStatus    string              `json:"formatting_status" db:"formatting_status"`
+	FormattingModel     string              `json:"formatting_model,omitempty" db:"formatting_model"`
+	FormattingVersion   string              `json:"formatting_version,omitempty" db:"formatting_version"`
+	FormattingError     string              `json:"formatting_error_message,omitempty" db:"formatting_error_message"`
+	WordCount           int                 `json:"word_count" db:"word_count"`
+	Status              string              `json:"status" db:"status"`
+	ErrorMessage        string              `json:"error_message,omitempty" db:"error_message"`
+	QualityWarning      string              `json:"quality_warning,omitempty" db:"quality_warning"`
+	OmittedRanges       json.RawMessage     `json:"omitted_ranges" db:"omitted_ranges"`
+	Coverage            *TranscriptCoverage `json:"coverage,omitempty" db:"-"`
+	ContentType         AudioContentType    `json:"content_type" db:"content_type"`
+	SummaryText         string              `json:"summary_text,omitempty" db:"summary_text"`
+	KeyPoints           json.RawMessage     `json:"key_points" db:"key_points"`
+	ActionItems         json.RawMessage     `json:"action_items" db:"action_items"`
+	Decisions           json.RawMessage     `json:"decisions" db:"decisions"`
+	SummaryModel        string              `json:"summary_model,omitempty" db:"summary_model"`
+	SummaryLength       string              `json:"summary_length" db:"summary_length"`
+	SummaryStatus       string              `json:"summary_status" db:"summary_status"`
+	SummaryEvidence     json.RawMessage     `json:"summary_evidence" db:"summary_evidence"`
+	SummaryErrorMessage string              `json:"summary_error_message,omitempty" db:"summary_error_message"`
+	UserID              *string             `json:"user_id,omitempty" db:"user_id"`
+	APIKeyID            *string             `json:"api_key_id,omitempty" db:"api_key_id"`
+	CreatedAt           time.Time           `json:"created_at" db:"created_at"`
+	SearchVector        string              `json:"-" db:"search_vector"`
 }
 
 // BackgroundJob is the durable queue record claimed by worker processes.
@@ -377,7 +379,8 @@ type SummarizeAudioRequest struct {
 }
 
 type RenameAudioTranscriptionRequest struct {
-	Name string `json:"name" binding:"required"`
+	Name          string  `json:"name"`
+	CanonicalName *string `json:"canonical_name,omitempty"`
 }
 
 // AudioSearchParams for searching audio transcriptions (MTA-25).
@@ -544,23 +547,30 @@ type WorkspaceResponse struct {
 // LibraryItem is the common metadata shape used by the unified library. The
 // full transcript/text remains available from the item-specific detail route.
 type LibraryItem struct {
-	ExcerptFallback string          `json:"-" db:"excerpt_fallback"`
-	Excerpt         string          `json:"excerpt,omitempty" db:"excerpt"`
-	Waveform        json.RawMessage `json:"waveform,omitempty" db:"waveform"`
-	Collections     json.RawMessage `json:"collections" db:"collections"`
-	ID              string          `json:"id" db:"id"`
-	ItemType        string          `json:"item_type" db:"item_type"`
-	Title           string          `json:"title" db:"title"`
-	Subtitle        string          `json:"subtitle" db:"subtitle"`
-	Status          string          `json:"status" db:"status"`
-	WordCount       int             `json:"word_count" db:"word_count"`
-	Duration        float64         `json:"duration" db:"duration"`
-	PageCount       int             `json:"page_count" db:"page_count"`
-	SummaryStatus   string          `json:"summary_status" db:"summary_status"`
-	Favorite        bool            `json:"favorite" db:"favorite"`
-	Archived        bool            `json:"archived" db:"archived"`
-	Tags            json.RawMessage `json:"tags" db:"tags"`
-	CreatedAt       time.Time       `json:"created_at" db:"created_at"`
+	AudioRetryBlocked bool `json:"audio_retry_blocked,omitempty" db:"audio_retry_blocked"`
+	// Status includes summary progress. AudioStatus describes only the transcript.
+	AudioStatus     string              `json:"-" db:"audio_status"`
+	ExcerptFallback string              `json:"-" db:"excerpt_fallback"`
+	Excerpt         string              `json:"excerpt,omitempty" db:"excerpt"`
+	Waveform        json.RawMessage     `json:"waveform,omitempty" db:"waveform"`
+	Collections     json.RawMessage     `json:"collections" db:"collections"`
+	ID              string              `json:"id" db:"id"`
+	ItemType        string              `json:"item_type" db:"item_type"`
+	Title           string              `json:"title" db:"title"`
+	CanonicalTitle  string              `json:"canonical_title,omitempty" db:"-"`
+	Subtitle        string              `json:"subtitle" db:"subtitle"`
+	Status          string              `json:"status" db:"status"`
+	WordCount       int                 `json:"word_count" db:"word_count"`
+	Duration        float64             `json:"duration" db:"duration"`
+	PageCount       int                 `json:"page_count" db:"page_count"`
+	SummaryStatus   string              `json:"summary_status" db:"summary_status"`
+	QualityWarning  string              `json:"quality_warning,omitempty" db:"quality_warning"`
+	OmittedRanges   json.RawMessage     `json:"omitted_ranges,omitempty" db:"omitted_ranges"`
+	Coverage        *TranscriptCoverage `json:"coverage,omitempty" db:"-"`
+	Favorite        bool                `json:"favorite" db:"favorite"`
+	Archived        bool                `json:"archived" db:"archived"`
+	Tags            json.RawMessage     `json:"tags" db:"tags"`
+	CreatedAt       time.Time           `json:"created_at" db:"created_at"`
 }
 
 type LibraryListParams struct {
@@ -629,8 +639,12 @@ type CollectionItem struct {
 	Position     int       `json:"position" db:"position"`
 	AddedAt      time.Time `json:"added_at" db:"added_at"`
 	// Populated by JOIN queries — not always present
-	ItemTitle  string `json:"item_title,omitempty" db:"item_title"`
-	ItemStatus string `json:"item_status,omitempty" db:"item_status"`
+	ItemTitle      string              `json:"item_title,omitempty" db:"item_title"`
+	CanonicalTitle string              `json:"canonical_title,omitempty" db:"-"`
+	ItemStatus     string              `json:"item_status,omitempty" db:"item_status"`
+	QualityWarning string              `json:"quality_warning,omitempty" db:"-"`
+	OmittedRanges  json.RawMessage     `json:"omitted_ranges,omitempty" db:"-"`
+	Coverage       *TranscriptCoverage `json:"coverage,omitempty" db:"-"`
 }
 
 // CollectionWithItems is a collection plus its items (for detail view).

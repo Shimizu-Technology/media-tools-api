@@ -314,3 +314,40 @@ func TestQueueAudioSummaryPromotesQueuedBackfillJob(t *testing.T) {
 		t.Fatalf("priority = %d, want 0", priority)
 	}
 }
+
+func TestLibraryCoverageWhileSummarizing(t *testing.T) {
+	db := openPostgresIntegrationDB(t)
+	user := insertAIReportUser(t, db)
+	id := insertTestAudio(t, db, "completed")
+	if _, err := db.Exec("UPDATE audio_transcriptions SET user_id=$1, summary_status='processing' WHERE id=$2", user, id); err != nil {
+		t.Fatal(err)
+	}
+	items, _, err := db.ListLibraryItems(context.Background(), models.LibraryListParams{UserID: &user, Status: "active"})
+	if err != nil || len(items) != 1 {
+		t.Fatalf("active items=%d err=%v", len(items), err)
+	}
+	row := items[0]
+	if row.Status != "processing" || row.Coverage == nil || row.Coverage.Status != "complete" {
+		t.Fatalf("summary status=%s transcript coverage=%+v", row.Status, row.Coverage)
+	}
+}
+
+func TestLibraryRetryRequiresStoredValidAudio(t *testing.T) {
+	db := openPostgresIntegrationDB(t)
+	user := insertAIReportUser(t, db)
+	id := insertTestAudio(t, db, "failed")
+	for _, tc := range []struct {
+		key, stage string
+		blocked    bool
+	}{
+		{"", "failed", true}, {"saved", "invalid_source", true}, {"saved", "failed", false},
+	} {
+		if _, err := db.Exec("UPDATE audio_transcriptions SET user_id=$1, audio_s3_status='uploaded',audio_s3_key=$2, processing_stage=$3 WHERE id=$4", user, tc.key, tc.stage, id); err != nil {
+			t.Fatal(err)
+		}
+		items, _, err := db.ListLibraryItems(context.Background(), models.LibraryListParams{UserID: &user})
+		if err != nil || len(items) != 1 || items[0].AudioRetryBlocked != tc.blocked {
+			t.Fatalf("key=%q stage=%q rows=%+v err=%v", tc.key, tc.stage, items, err)
+		}
+	}
+}
