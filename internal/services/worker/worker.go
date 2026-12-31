@@ -43,6 +43,7 @@ import (
 	"github.com/Shimizu-Technology/media-tools-api/internal/database"
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/audio"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/diagnostics"
 	emailservice "github.com/Shimizu-Technology/media-tools-api/internal/services/email"
 	evidenceservice "github.com/Shimizu-Technology/media-tools-api/internal/services/evidence"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
@@ -180,6 +181,7 @@ type Pool struct {
 	audioTranscriber       *audio.Transcriber // Audio transcription via Whisper
 	transcriptFormatter    *transcriptformat.Formatter
 	audioStorage           *storage.S3
+	timings                *diagnostics.AudioTimingTracker
 	chunkConcurrency       int
 	transcriptionSem       chan struct{}
 	webhooks               *webhookservice.Service // MTA-18: webhook notifications
@@ -295,6 +297,7 @@ func NewPool(workers, queueSize int, db *database.DB, ext transcript.Extractor, 
 		leaseRecoveryGrace:     defaultLeaseRecoveryGrace,
 		extractor:              ext,
 		summarizer:             sum,
+		timings:                diagnostics.NewAudioTimingTracker(diagnostics.AudioTimingOptions{}),
 		webhookSem:             make(chan struct{}, 20), // Cap concurrent webhook goroutines
 		chunkConcurrency:       3,
 		transcriptionSem:       make(chan struct{}, 6),
@@ -855,11 +858,13 @@ func (p *Pool) runClaimedJob(workerNumber int, claimed *models.BackgroundJob) {
 	close(heartbeatDone)
 	<-heartbeatStopped
 	if errors.Is(err, database.ErrSummaryLeaseLost) || errors.Is(err, database.ErrUsageClaimLost) {
+		p.recordClaimedJobOutcome(job, diagnostics.OutcomeFailed, diagnostics.ErrorLeaseLost)
 		leaseRecovery.stopSignaling()
 		return
 	}
 
 	if p.ctx.Err() != nil {
+		p.recordClaimedJobOutcome(job, diagnostics.OutcomeCancelled, diagnostics.ErrorCancelled)
 		releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		releaseErr := p.db.ExpireBackgroundJobLease(releaseCtx, job.QueueID, job.leaseOwner)
 		releaseCancel()
@@ -902,6 +907,7 @@ func (p *Pool) runClaimedJob(workerNumber int, claimed *models.BackgroundJob) {
 			if markErr := p.db.RequeueBackgroundJob(markCtx, job.QueueID, job.leaseOwner, failureMessage, retryable.delay, resetAttempts); markErr != nil {
 				log.Printf("⚠️  Failed to requeue durable job %s: %v", job.QueueID, markErr)
 			} else {
+				p.recordClaimedJobRequeued(job)
 				leaseRecovery.stopSignaling()
 				p.signalWorkers()
 				log.Printf("↻ Worker %d: job %s will retry in %s: %v", workerNumber, job.ID, retryable.delay.Round(time.Second), err)
@@ -916,6 +922,7 @@ func (p *Pool) runClaimedJob(workerNumber int, claimed *models.BackgroundJob) {
 		if changed, markErr := p.db.FailBackgroundJobWithResult(markCtx, job.QueueID, job.leaseOwner, failureMessage); markErr != nil {
 			log.Printf("⚠️  Failed to mark durable job %s failed: %v", job.QueueID, markErr)
 		} else {
+			p.recordClaimedJobTerminalFailure(job, err)
 			leaseRecovery.stopSignaling()
 			if job.Type == JobAudioTranscription {
 				p.finishAudioFailure(markCtx, job.ID, failureMessage)
@@ -1191,7 +1198,7 @@ func (p *Pool) processSummary(job Job) error {
 	return nil
 }
 
-func (p *Pool) processAudioSummary(job Job) error {
+func (p *Pool) processAudioSummary(job Job) (retErr error) {
 	ctx := p.ctx
 	var payload AudioSummaryPayload
 	if err := json.Unmarshal(job.Payload, &payload); err != nil {
@@ -1214,6 +1221,40 @@ func (p *Pool) processAudioSummary(job Job) error {
 	if at.Status != "completed" || strings.TrimSpace(at.TranscriptText) == "" {
 		return fmt.Errorf("audio transcription is not ready for summarization")
 	}
+
+	var (
+		summaryAttempt  int
+		summaryStarted  time.Time
+		summaryStages   = diagnostics.NewUnknownStageBreakdown()
+		summaryOutcome  = diagnostics.OutcomeFailed
+		summaryErrCat   = diagnostics.ErrorNone
+		summarySaved    bool
+		recordTiming    bool
+		summaryFinished bool
+	)
+	if !payload.TitleOnly {
+		summaryAttempt = p.timings.StartAttempt(payload.AudioID, diagnostics.AttemptSummary, job.CreatedAt)
+		recordTiming = true
+		defer func() {
+			if !recordTiming || summaryFinished {
+				return
+			}
+			if !summaryStarted.IsZero() && summaryStages.Summary.Status == diagnostics.StageUnknown {
+				summaryStages.Summary = diagnostics.ObservedDuration(time.Since(summaryStarted))
+			}
+			if retErr != nil {
+				summaryOutcome, summaryErrCat = classifySummaryTimingError(retErr)
+			}
+			p.timings.FinishAttempt(payload.AudioID, diagnostics.AttemptSummary, summaryAttempt, diagnostics.AttemptUpdate{
+				Stages:        summaryStages,
+				HasStages:     true,
+				Outcome:       summaryOutcome,
+				ErrorCategory: summaryErrCat,
+				SummarySaved:  summarySaved,
+			})
+		}()
+	}
+
 	if payload.Automatic {
 		var enabled bool
 		if err := p.db.GetContext(ctx, &enabled, `SELECT COALESCE(p.automatic_summaries,true) FROM audio_transcriptions a LEFT JOIN api_keys k ON k.id=a.api_key_id LEFT JOIN processing_preferences p ON p.user_id=COALESCE(a.user_id,k.user_id) WHERE a.id=$1`, at.ID); err != nil {
@@ -1223,6 +1264,18 @@ func (p *Pool) processAudioSummary(job Job) error {
 			payload.TitleOnly = true
 			if err := p.db.SkipAudioSummary(ctx, job.summaryLease(), at.ID, "Automatic summaries are disabled"); err != nil {
 				return err
+			}
+			if recordTiming {
+				summaryStages.Summary = diagnostics.OmittedStage()
+				summaryOutcome = diagnostics.OutcomeSkipped
+				summaryErrCat = diagnostics.ErrorNone
+				p.timings.FinishAttempt(payload.AudioID, diagnostics.AttemptSummary, summaryAttempt, diagnostics.AttemptUpdate{
+					Stages:        summaryStages,
+					HasStages:     true,
+					Outcome:       summaryOutcome,
+					ErrorCategory: summaryErrCat,
+				})
+				summaryFinished = true
 			}
 		}
 
@@ -1241,6 +1294,7 @@ func (p *Pool) processAudioSummary(job Job) error {
 		payload.Length = "medium"
 	}
 	at.SummaryLength = payload.Length
+	summaryStarted = time.Now()
 	if err := p.db.StartAudioSummary(ctx, job.summaryLease(), at.ID); err != nil {
 		return fmt.Errorf("mark audio summary processing: %w", err)
 	}
@@ -1273,7 +1327,13 @@ func (p *Pool) processAudioSummary(job Job) error {
 	}
 	if err != nil {
 		if payload.Automatic && database.IsUsageCap(err) {
-			return p.db.SkipAudioSummary(ctx, job.summaryLease(), at.ID, aiCapSkipMessage)
+			if skipErr := p.db.SkipAudioSummary(ctx, job.summaryLease(), at.ID, aiCapSkipMessage); skipErr != nil {
+				return skipErr
+			}
+			summaryStages.Summary = diagnostics.ObservedDuration(time.Since(summaryStarted))
+			summaryOutcome = diagnostics.OutcomeSkipped
+			summaryErrCat = diagnostics.ErrorUsageCap
+			return nil
 		}
 		return fmt.Errorf("generate audio summary: %w", err)
 	}
@@ -1288,6 +1348,18 @@ func (p *Pool) processAudioSummary(job Job) error {
 	at.SummaryErrorMessage = ""
 	if err := p.db.UpdateAudioSummary(ctx, at, job.summaryLease()); err != nil {
 		return fmt.Errorf("save audio summary: %w", err)
+	}
+	summaryStages.Summary = diagnostics.ObservedDuration(time.Since(summaryStarted))
+	summaryOutcome = diagnostics.OutcomeSucceeded
+	summarySaved = true
+	if recordTiming {
+		p.timings.FinishAttempt(payload.AudioID, diagnostics.AttemptSummary, summaryAttempt, diagnostics.AttemptUpdate{
+			Stages:       summaryStages,
+			HasStages:    true,
+			Outcome:      summaryOutcome,
+			SummarySaved: summarySaved,
+		})
+		summaryFinished = true
 	}
 	if payload.Automatic {
 		// An optional title may use the remaining quota after the summary.
@@ -1347,7 +1419,7 @@ func (p *Pool) ensureMediaSegments(
 }
 
 // processAudioTranscription handles audio transcription jobs via Whisper API.
-func (p *Pool) processAudioTranscription(job Job) error {
+func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 	ctx := p.ctx
 
 	// Parse the job payload
@@ -1364,6 +1436,31 @@ func (p *Pool) processAudioTranscription(job Job) error {
 	if at.Status == "completed" || at.Status == "failed" {
 		return nil
 	}
+
+	attemptNum := p.timings.StartAttempt(at.ID, diagnostics.AttemptTranscription, job.CreatedAt)
+	stages := diagnostics.NewUnknownStageBreakdown()
+	metrics := diagnostics.AttemptMetrics{}
+	currentStage := "availability"
+	var prepStart time.Time
+	var saveStart time.Time
+	readable := false
+	defer func() {
+		if !prepStart.IsZero() && stages.Preparation.Status == diagnostics.StageUnknown {
+			stages.Preparation = diagnostics.ObservedDuration(time.Since(prepStart))
+		}
+		if !saveStart.IsZero() && stages.Save.Status == diagnostics.StageUnknown {
+			stages.Save = diagnostics.ObservedDuration(time.Since(saveStart))
+		}
+		outcome, errCat := classifyAudioTimingError(retErr, currentStage)
+		p.timings.FinishAttempt(at.ID, diagnostics.AttemptTranscription, attemptNum, diagnostics.AttemptUpdate{
+			Stages:        stages,
+			HasStages:     true,
+			Outcome:       outcome,
+			ErrorCategory: errCat,
+			Metrics:       metrics,
+			Readable:      readable,
+		})
+	}()
 
 	if err := p.audioTranscriber.CheckAvailability(); err != nil {
 		if payload.TempFilePath != "" {
@@ -1385,6 +1482,9 @@ func (p *Pool) processAudioTranscription(job Job) error {
 		log.Printf("⚠️  Failed to update audio status to processing: %v", err)
 	}
 
+	prepStart = time.Now()
+	currentStage = "preparation"
+
 	if payload.TempFilePath != "" {
 		if _, err := os.Stat(payload.TempFilePath); err != nil {
 			payload.TempFilePath = ""
@@ -1395,9 +1495,10 @@ func (p *Pool) processAudioTranscription(job Job) error {
 			payload.AudioS3Key = at.AudioS3Key
 		}
 		if p.audioStorage == nil || !p.audioStorage.IsConfigured() || payload.AudioS3Key == "" {
-
+			currentStage = "storage"
 			return fmt.Errorf("no local temp file or durable S3 key available")
 		}
+		currentStage = "storage"
 		_ = p.db.UpdateAudioProcessing(ctx, at.ID, "downloading", 10)
 		log.Printf("⬇️  Audio job %s downloading source from storage key %s", at.ID, payload.AudioS3Key)
 		ext := filepath.Ext(at.Filename)
@@ -1413,6 +1514,7 @@ func (p *Pool) processAudioTranscription(job Job) error {
 			return fmt.Errorf("failed to download source audio: %w", err)
 		}
 		log.Printf("✅ Audio job %s downloaded source to %s", at.ID, payload.TempFilePath)
+		currentStage = "preparation"
 	} else {
 		log.Printf("📁 Audio job %s using local upload file %s", at.ID, payload.TempFilePath)
 	}
@@ -1433,6 +1535,7 @@ func (p *Pool) processAudioTranscription(job Job) error {
 
 		return fmt.Errorf("failed to stat temp file: %w", err)
 	}
+	metrics.SourceBytes = diagnostics.Int64Ptr(fileInfo.Size())
 	log.Printf("📊 Audio job %s source ready: %s (%.1fMB)", at.ID, filepath.Ext(payload.TempFilePath), bytesToMB(fileInfo.Size()))
 	sourceDuration, probeErr := probeMediaDuration(ctx, payload.TempFilePath)
 	if probeErr != nil {
@@ -1442,6 +1545,7 @@ func (p *Pool) processAudioTranscription(job Job) error {
 		}
 		log.Printf("⚠️  Audio job %s could not probe source duration; using safe chunked recovery: %v", at.ID, probeErr)
 	} else {
+		metrics.SourceDurationMS = diagnostics.Int64Ptr(int64(sourceDuration * 1000))
 		log.Printf("⏱️  Audio job %s source duration: %.1fs", at.ID, sourceDuration)
 	}
 
@@ -1550,6 +1654,9 @@ func (p *Pool) processAudioTranscription(job Job) error {
 		log.Printf("🎙️  Audio job %s source can be sent directly to Whisper without transcoding", at.ID)
 	}
 
+	stages.Preparation = diagnostics.ObservedDuration(time.Since(prepStart))
+	metrics.ChunkCount = diagnostics.IntPtr(len(transcriptionParts))
+
 	var transcriptText string
 	var language string
 	var duration float64
@@ -1557,10 +1664,15 @@ func (p *Pool) processAudioTranscription(job Job) error {
 	var omittedRanges []omittedAudioRange
 
 	if len(transcriptionParts) == 0 {
+		currentStage = "provider"
+		stages.Checkpoint = diagnostics.OmittedStage()
 		_ = p.db.UpdateAudioProcessing(ctx, at.ID, "transcribing", 70)
 		log.Printf("📝 Audio job %s sending single file to Whisper: %s", at.ID, "[audio]")
 		// Single-file transcription
+		providerStart := time.Now()
 		result, err := p.transcribeFile(dispatchCtx, transcriptionPath, payload.OriginalName)
+		stages.Provider = diagnostics.ObservedDuration(time.Since(providerStart))
+		metrics.ProviderCalls = diagnostics.IntPtr(1)
 		if err != nil {
 			log.Printf("❌ Whisper transcription failed for %s: %v", "[recording]", err)
 			if isRetryableError(err) {
@@ -1578,11 +1690,24 @@ func (p *Pool) processAudioTranscription(job Job) error {
 		duration = result.Duration
 		transcriptionSegments = append(transcriptionSegments, cleanedSegments...)
 	} else {
+		currentStage = "provider"
 		partTexts := make([]string, 0, len(transcriptionParts))
 		languageCounts := map[string]int{}
-		chunkResults, chunkErr := p.transcribeChunks(
+		chunkResults, chunkStats, chunkErr := p.transcribeChunksWithTimings(
 			dispatchCtx, at.ID, payload.OriginalName, transcriptionParts, chunkSeconds, sourceDuration,
 		)
+		if chunkStats.checkpointObserved {
+			stages.Checkpoint = diagnostics.ObservedDuration(chunkStats.checkpointDuration)
+			metrics.CheckpointHits = diagnostics.IntPtr(chunkStats.checkpointHits)
+			metrics.CheckpointWrites = diagnostics.IntPtr(chunkStats.checkpointWrites)
+		}
+		if chunkStats.providerCalls > 0 {
+			stages.Provider = diagnostics.ObservedDuration(chunkStats.providerDuration)
+			metrics.ProviderCalls = diagnostics.IntPtr(chunkStats.providerCalls)
+		} else if chunkErr == nil && chunkStats.checkpointHits > 0 {
+			stages.Provider = diagnostics.OmittedStage()
+			metrics.ProviderCalls = diagnostics.IntPtr(0)
+		}
 		if chunkErr != nil {
 			log.Printf("❌ Whisper chunk transcription failed for %s: %v", "[recording]", chunkErr)
 			if isRetryableError(chunkErr) {
@@ -1611,6 +1736,8 @@ func (p *Pool) processAudioTranscription(job Job) error {
 	}
 
 	// Update the record with results
+	saveStart = time.Now()
+	currentStage = "save"
 	_ = p.db.UpdateAudioProcessing(ctx, at.ID, "stitching", 95)
 	log.Printf("🧵 Audio job %s stitching transcription result", at.ID)
 	latest, err := p.db.GetAudioTranscription(ctx, at.ID)
@@ -1628,6 +1755,7 @@ func (p *Pool) processAudioTranscription(job Job) error {
 	at.Language = language
 	at.Duration = duration
 	at.WordCount = audio.CountWords(transcriptText)
+	metrics.OmittedRanges = diagnostics.IntPtr(len(omittedRanges))
 	if err := applyOmittedAudioDiagnostics(at, omittedRanges); err != nil {
 		return err
 	}
@@ -1635,10 +1763,12 @@ func (p *Pool) processAudioTranscription(job Job) error {
 	// Treat empty transcripts as a processing failure so users can retry immediately
 	// instead of seeing a misleading "completed" state that cannot be chatted with.
 	if strings.TrimSpace(at.TranscriptText) == "" || at.WordCount == 0 {
+		currentStage = "quality"
 		return newPublicAudioError(emptyTranscriptionErrorMessage(len(omittedRanges)))
 	}
 
 	if qualityErr := validateTranscriptionQuality(at.TranscriptText, at.Duration, transcriptionSegments); qualityErr != nil {
+		currentStage = "quality"
 		return newPublicAudioError("Transcription quality check failed: " + qualityErr.Error() + ". The original recording was saved, so you can re-transcribe it from the same audio.")
 	}
 
@@ -1669,7 +1799,9 @@ func (p *Pool) processAudioTranscription(job Job) error {
 			Text:    text,
 		})
 	}
+	metrics.SegmentCount = diagnostics.IntPtr(len(segments))
 	updated, err := p.db.CompleteAudioTranscriptionWithSegments(ctx, at, segments)
+	stages.Save = diagnostics.ObservedDuration(time.Since(saveStart))
 	if err != nil {
 		log.Printf("⚠️  Failed to save audio transcription result and evidence: %v", err)
 		message := "Transcription finished, but Media Tools could not save the result. The original recording is safe. Please retry transcription."
@@ -1686,6 +1818,7 @@ func (p *Pool) processAudioTranscription(job Job) error {
 	if !updated {
 		return fmt.Errorf("audio transcription stopped before completion")
 	}
+	readable = true
 	if at.FormattingStatus == "pending" {
 		// Completion persisted the formatting job in the same transaction. Submit
 		// refreshes that idempotent row and, most importantly, wakes a worker.
@@ -1766,8 +1899,19 @@ func (p *Pool) transcribeChunks(
 	chunkSeconds int,
 	sourceDuration float64,
 ) ([]chunkTranscription, error) {
+	results, _, err := p.transcribeChunksWithTimings(ctx, audioID, originalName, paths, chunkSeconds, sourceDuration)
+	return results, err
+}
+
+func (p *Pool) transcribeChunksWithTimings(
+	ctx context.Context,
+	audioID, originalName string,
+	paths []string,
+	chunkSeconds int,
+	sourceDuration float64,
+) ([]chunkTranscription, chunkTimingStats, error) {
 	if len(paths) == 0 {
-		return nil, nil
+		return nil, chunkTimingStats{}, nil
 	}
 	concurrency := min(max(1, p.chunkConcurrency), len(paths))
 	chunkCtx, cancel := context.WithCancel(ctx)
@@ -1776,6 +1920,12 @@ func (p *Pool) transcribeChunks(
 	results := make([]chunkTranscription, len(paths))
 	indexes := make(chan int)
 	var completed atomic.Int64
+	var providerNanos atomic.Int64
+	var checkpointNanos atomic.Int64
+	var providerCalls atomic.Int64
+	var checkpointHits atomic.Int64
+	var checkpointWrites atomic.Int64
+	var checkpointObserved atomic.Bool
 	var wg sync.WaitGroup
 
 	for workerIndex := 0; workerIndex < concurrency; workerIndex++ {
@@ -1792,8 +1942,11 @@ func (p *Pool) transcribeChunks(
 				log.Printf("📝 Audio job %s sending chunk %d/%d to Whisper", audioID, index+1, len(paths))
 				var result *audio.TranscriptionResult
 				var err error
+				checkpointStart := time.Now()
 				hash, hashErr := audioChunkHash(partPath)
 				if hashErr != nil {
+					checkpointNanos.Add(time.Since(checkpointStart).Nanoseconds())
+					checkpointObserved.Store(true)
 					results[index].Err = hashErr
 					cancel()
 					continue
@@ -1803,19 +1956,33 @@ func (p *Pool) transcribeChunks(
 					loadErr := p.db.QueryRowContext(chunkCtx, `SELECT result FROM audio_chunk_checkpoints WHERE audio_id=$1 AND content_hash=$2`, audioID, hash).Scan(&saved)
 					if loadErr == nil {
 						err = json.Unmarshal(saved, &result)
+						if err == nil {
+							checkpointHits.Add(1)
+						}
 					} else if !errors.Is(loadErr, sql.ErrNoRows) {
 						err = loadErr
 					}
+					checkpointObserved.Store(true)
 				}
+				checkpointNanos.Add(time.Since(checkpointStart).Nanoseconds())
 				if result == nil && err == nil {
+					providerStart := time.Now()
+					providerCalls.Add(1)
 					result, err = p.transcribeFile(chunkCtx, partPath, partName)
+					providerNanos.Add(time.Since(providerStart).Nanoseconds())
 					if err == nil && p.db != nil {
+						writeStart := time.Now()
 						encoded, encodeErr := json.Marshal(result)
 						if encodeErr != nil {
 							err = encodeErr
 						} else {
 							_, err = p.db.ExecContext(ctx, `INSERT INTO audio_chunk_checkpoints(audio_id,content_hash,result) VALUES($1,$2,$3::jsonb) ON CONFLICT DO NOTHING`, audioID, hash, string(encoded))
+							if err == nil {
+								checkpointWrites.Add(1)
+							}
 						}
+						checkpointNanos.Add(time.Since(writeStart).Nanoseconds())
+						checkpointObserved.Store(true)
 					}
 				}
 				if err != nil {
@@ -1851,7 +2018,9 @@ func (p *Pool) transcribeChunks(
 				results[index] = chunkResult
 				done := completed.Add(1)
 				progress := 40 + int(float64(done)/float64(len(paths))*50)
-				_ = p.db.UpdateAudioProcessing(ctx, audioID, "transcribing", progress)
+				if p.db != nil {
+					_ = p.db.UpdateAudioProcessing(ctx, audioID, "transcribing", progress)
+				}
 			}
 		}()
 	}
@@ -1867,14 +2036,23 @@ sendLoop:
 	close(indexes)
 	wg.Wait()
 
+	stats := chunkTimingStats{
+		providerDuration:   time.Duration(providerNanos.Load()),
+		checkpointDuration: time.Duration(checkpointNanos.Load()),
+		providerCalls:      int(providerCalls.Load()),
+		checkpointHits:     int(checkpointHits.Load()),
+		checkpointWrites:   int(checkpointWrites.Load()),
+		checkpointObserved: checkpointObserved.Load(),
+	}
+
 	if err := chunkFailure(results); err != nil {
-		return nil, err
+		return nil, stats, err
 	}
 
 	if err := chunkCtx.Err(); err != nil && ctx.Err() == nil {
-		return nil, fmt.Errorf("chunk transcription canceled: %w", err)
+		return nil, stats, fmt.Errorf("chunk transcription canceled: %w", err)
 	}
-	return results, ctx.Err()
+	return results, stats, ctx.Err()
 }
 
 // chunkFailure picks the error that decides what happens to the whole job.

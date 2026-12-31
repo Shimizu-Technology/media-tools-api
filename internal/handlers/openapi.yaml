@@ -2431,6 +2431,36 @@ paths:
       tags: [Operations]
       summary: Get owner-only audio pipeline health
       responses: {"200": {description: Audio operations health}, "403": {description: Owner access required}}
+  /ops/audio/timings:
+    get:
+      tags: [Operations]
+      summary: Get owner-only bounded server timing diagnostics for recent audio recordings
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 256
+      responses:
+        "200": {description: Bounded privacy-safe server timing report}
+        "400": {description: Invalid limit parameter}
+        "403": {description: Owner access required}
+  /ops/audio/timings/{id}:
+    get:
+      tags: [Operations]
+      summary: Get owner-only server timing trace for one opaque recording or trace ID
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200": {description: Recording server timing trace}
+        "403": {description: Owner access required}
+        "404": {description: Timing trace not found or expired}
   /ops/ai-content-reports:
     get:
       tags: [Operations, Safety]

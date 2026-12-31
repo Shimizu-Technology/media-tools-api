@@ -26,6 +26,7 @@ import (
 	"github.com/Shimizu-Technology/media-tools-api/internal/database"
 	"github.com/Shimizu-Technology/media-tools-api/internal/middleware"
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/diagnostics"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/worker"
 )
 
@@ -279,11 +280,13 @@ func (h *Handler) TranscribeAudio(c *gin.Context) {
 	}
 
 	// Submit the job to the worker pool
+	acceptedAt := time.Now().UTC()
+	h.audioTimingTracker().RecordAccepted(at.ID, acceptedAt, diagnostics.Int64Ptr(header.Size))
 	job := worker.Job{
 		ID:        at.ID,
 		Type:      worker.JobAudioTranscription,
 		Payload:   payloadJSON,
-		CreatedAt: time.Now(),
+		CreatedAt: acceptedAt,
 	}
 
 	if err := h.Worker.Submit(job); err != nil {
@@ -570,11 +573,18 @@ func (h *Handler) CompleteAudioUpload(c *gin.Context) {
 		return
 	}
 
+	acceptedAt := time.Now().UTC()
+	var acceptedSize *int64
+	if at.AudioS3Size > 0 {
+		acceptedSize = diagnostics.Int64Ptr(at.AudioS3Size)
+	}
+	h.audioTimingTracker().RecordAccepted(at.ID, acceptedAt, acceptedSize)
+
 	job := worker.Job{
 		ID:        at.ID,
 		Type:      worker.JobAudioTranscription,
 		Payload:   payloadJSON,
-		CreatedAt: time.Now(),
+		CreatedAt: acceptedAt,
 	}
 
 	if err := h.Worker.Submit(job); err != nil {
@@ -783,6 +793,7 @@ func (h *Handler) RetryAudioTranscription(c *gin.Context) {
 		})
 		return
 	}
+	h.audioTimingTracker().RecordQueued(at.ID, diagnostics.AttemptTranscription, time.Now().UTC())
 	if err := h.Worker.Submit(job); err != nil {
 		// The pending state and an S3-backed recovery payload were committed by
 		// one UPDATE transaction. If the richer temporary-path refresh fails,
@@ -1084,6 +1095,7 @@ func (h *Handler) SummarizeAudio(c *gin.Context) {
 		})
 		return
 	}
+	h.audioTimingTracker().RecordQueued(at.ID, diagnostics.AttemptSummary, time.Now().UTC())
 	h.Worker.Wake()
 
 	c.JSON(http.StatusAccepted, at)
