@@ -1087,7 +1087,7 @@ def generate_pack(
     offline_dest_ids = [c["id"] for c in offline_controls]
     manifest_samples: list[dict[str, Any]] = []
 
-    out_dir.mkdir(parents=True, exist_ok=False)
+    out_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
 
     with tempfile.TemporaryDirectory(prefix="speech156-gen-") as tmp:
         tmp_path = Path(tmp)

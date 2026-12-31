@@ -46,6 +46,8 @@ jobs:
           cache: true
       - name: Check formatting
         run: test -z "$(gofmt -l $(find cmd internal -name '*.go' -type f))"
+      - name: Test offline speech fixture generation with stub audio
+        run: python3 -B -m unittest scripts/test_generate_speech156_fixtures.py
       - run: go vet ./...
       # Integration packages share TEST_DATABASE_URL and some migration tests
       # change the schema, so package-level parallelism would make CI racy.

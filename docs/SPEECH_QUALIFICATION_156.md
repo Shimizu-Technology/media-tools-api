@@ -8,9 +8,8 @@ comparisons.
 > **Status:** Offline preparation and scoped documentation verification only.
 > **No live provider calls, no paid spend, no private recordings, no human
 > reference sign-offs, no candidate rankings, and no production route changes
-> have been made.** A small live trial is conditionally approved for generated
-> fixtures only; account-level data controls, separate trial credentials/keys,
-> local alignment execution, and pre-dispatch validation remain open gates.
+> have been made.** The generated manifest permits only offline controls.
+> It grants no authorization to send audio to providers.
 
 ---
 
@@ -135,7 +134,7 @@ latencies.
 ### Reproducing the Offline Pack and Verification Locally
 
 ```bash
-# OUT must be a brand-new directory outside any Git checkout.
+# The generator creates a new owner-only directory outside any Git checkout.
 OUT="$(mktemp -d)/speech156-pack"
 python3 scripts/generate-speech156-fixtures.py --out "$OUT"
 
@@ -150,17 +149,18 @@ go run ./cmd/mtbench show   --manifest "$OUT/manifest.json" --pin "$PIN" --candi
 
 ## 4. Open Gates Before Any Live Trial (Phase 2 J1)
 
-A small live trial is conditionally approved for **generated fixtures only**;
-no live dispatch is permitted until every gate below is closed:
+Any live trial requires separate authorization and a new manifest.
+Limit initial trials to **generated fixtures only**.
 
 1. **Account-level data controls:** Verify OpenAI organization settings for
    `/v1/audio/transcriptions` (no training, no abuse-monitoring retention, no
    application-state retention) and verify current official pricing before
    dispatch.
 2. **Separate trial credentials & budget guard:** Provision separate trial API
-   credentials and ensure all live adapters execute strictly through
-   `Gate.Execute` (which wraps `GuardedTransport` for permit enforcement,
-   budget reservation, and settlement).
+   credentials. Use `Gate.Execute` to reserve and settle each attempt.
+   The adapter must pass the callback context to the HTTP request and
+   configure its client with `GuardedTransport` to enforce the permit.
+   `Execute` alone does not configure the HTTP client.
 3. **Local forced-alignment runner:** Implement and test the local forced
    alignment stage for `openai-gpt-transcribe-local-align`, measuring real
    wall-clock latency, memory, alignment accuracy, and word preservation.

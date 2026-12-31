@@ -200,6 +200,7 @@ class TestSpeech156GeneratorPackAndInvariants(unittest.TestCase):
             synth = StubSynthesizer()
             result = GEN.generate_pack(out_dir, synth=synth)
 
+            self.assertEqual(out_dir.stat().st_mode & 0o077, 0)
             self.assertEqual(result["sample_count"], 9)
             manifest_path = out_dir / "manifest.json"
             manifest_raw = manifest_path.read_bytes()
