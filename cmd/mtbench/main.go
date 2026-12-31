@@ -242,6 +242,11 @@ func cmdShow(args []string, out io.Writer) error {
 	if ins.Evidence == benchmark.EvidenceSynthetic {
 		fmt.Fprintln(out, benchmark.SyntheticLabel)
 	}
+	review := "unchecked"
+	if ins.ReferenceChecked {
+		review = "checked"
+	}
+	fmt.Fprintf(out, "reference review: %s\n", review)
 	r := ins.Run
 	fmt.Fprintf(out, "candidate %s  sample %s  repeat %d  status %s  attempts %d\n", ins.Candidate, r.Sample, *repeat, r.Status, r.Attempts)
 	fmt.Fprintf(out, "pinned model %s@%s  recorded model %s@%s\n", ins.PinnedModel, ins.PinnedVersion, orUnknown(r.ActualModel), orUnknown(r.ActualVersion))
@@ -251,9 +256,9 @@ func cmdShow(args []string, out io.Writer) error {
 	}
 	elapsed := "unknown"
 	if r.ElapsedSec != nil {
-		elapsed = fmt.Sprintf("%.1fs", *r.ElapsedSec)
+		elapsed = fmt.Sprintf("%.3fs", *r.ElapsedSec)
 	}
-	fmt.Fprintf(out, "elapsed %s  extra processing %.1fs  cost %s\n", elapsed, r.ExtraSec, cost)
+	fmt.Fprintf(out, "elapsed %s  extra processing %.3fs  cost %s\n", elapsed, r.ExtraSec, cost)
 	for _, f := range r.Failures {
 		fmt.Fprintf(out, "failed attempt %d: %s\n", f.Attempt, f.Category)
 	}
@@ -264,7 +269,7 @@ func cmdShow(args []string, out io.Writer) error {
 		fmt.Fprintf(out, "\n[%7.1f-%7.1f]", ex.Start, ex.End)
 		switch {
 		case ex.Inaudible:
-			fmt.Fprintf(out, " checked inaudible span; gap declared: %v\n", ex.GapDeclared)
+			fmt.Fprintf(out, " inaudible span (%s), gap declared: %v\n", review, ex.GapDeclared)
 			continue
 		case ex.GapDeclared:
 			fmt.Fprint(out, " (gap declared)")

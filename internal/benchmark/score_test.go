@@ -378,7 +378,7 @@ func TestPinnedNormalizedAliasesForSpokenFigures(t *testing.T) {
 		Segments: []Segment{{Start: 0, End: 10, Text: "the deadline is 2027 for 1800 units"}},
 	}
 	s = ScoreSample(ref, bad, Capabilities{}, testScoring)
-	if !strings.Contains(strings.Join(s.Disqualify, ";"), "fabricated figure in checked speech: 1800") {
+	if !strings.Contains(strings.Join(s.Disqualify, ";"), "fabricated figure in reference speech: 1800") {
 		t.Fatalf("invented 1800 must still be disqualified: %+v", s)
 	}
 
@@ -393,7 +393,7 @@ func TestPinnedNormalizedAliasesForSpokenFigures(t *testing.T) {
 		t.Fatalf("reference figure_aliases should allow 2027: %+v", s)
 	}
 	s = ScoreSample(refAliasOnly, Hypothesis{Segments: []Segment{{Start: 0, End: 10, Text: "meet in 2028"}}}, Capabilities{}, testScoring)
-	if !strings.Contains(strings.Join(s.Disqualify, ";"), "fabricated figure in checked speech: 2028") {
+	if !strings.Contains(strings.Join(s.Disqualify, ";"), "fabricated figure in reference speech: 2028") {
 		t.Fatalf("unpinned 2028 must be disqualified: %+v", s)
 	}
 }

@@ -77,8 +77,8 @@ make frontend-dev       # React on :5173
 
 ## Validation
 
-- Complete gate: `make gate` or `./scripts/gate.sh`.
-- The gate covers credential scanning, Go formatting/vet/race tests, frontend lint/build/audit, and available iOS tests.
+- Run the complete gate with `make gate`. To run the same checks separately, use `make test-speech-fixtures` followed by `./scripts/gate.sh`.
+- The gate covers offline speech fixture replay, credential scanning, Go formatting/vet/race tests, frontend lint/build/audit, and available iOS tests.
 - If a task or gate boots an iOS simulator, record its exact UDID and shut down only that simulator when the task finishes. A simulator already booted at session start is borrowed.
 
 ## Local Development Lifecycle

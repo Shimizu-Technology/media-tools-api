@@ -871,7 +871,7 @@ func ScoreSample(ref Reference, h Hypothesis, caps Capabilities, sc Scoring) Sam
 		}
 	}
 	if out.HiddenOmission > 0 {
-		out.Disqualify = append(out.Disqualify, "hidden omission: checked speech missing without a declared gap")
+		out.Disqualify = append(out.Disqualify, "hidden omission: reference speech missing without a declared gap")
 	}
 	if len(refToks) > 0 {
 		out.WER = float64(wordErrors(refToks, hypToks)) / float64(len(refToks))
@@ -1028,7 +1028,7 @@ func entityScore(ref Reference, all []string, out *SampleScore) float64 {
 		if isNumeric(token) && !refNums[token] {
 			unexpected++
 			out.Critical = append(out.Critical, "unsupported figure "+token)
-			out.Disqualify = append(out.Disqualify, "fabricated figure in checked speech: "+token)
+			out.Disqualify = append(out.Disqualify, "fabricated figure in reference speech: "+token)
 		}
 	}
 	// F1 = 2TP / (2TP + FP + FN). Only annotated entities are expected.

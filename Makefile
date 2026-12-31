@@ -5,7 +5,7 @@
 
 GO_PACKAGES := $(shell go list ./... | grep -v '/frontend/node_modules/')
 
-.PHONY: help build run test gate security-scan ios-release-preflight clean docker docker-up docker-down migrate lint fmt vet frontend dev
+.PHONY: help build run test test-speech-fixtures gate security-scan ios-release-preflight clean docker docker-up docker-down migrate lint fmt vet frontend dev
 
 # Default target — show help
 help: ## Show this help message
@@ -29,7 +29,10 @@ dev: ## Run with live reload (requires air: go install github.com/air-verse/air@
 test: ## Run all Go tests
 	go test -v $(GO_PACKAGES)
 
-gate: ## Run the complete backend, frontend, and available iOS verification gate
+test-speech-fixtures: ## Verify offline speech fixtures and replay them through mtbench
+	python3 -B tools/test_generate_speech156_fixtures.py
+
+gate: test-speech-fixtures ## Run the complete backend, frontend, and available iOS verification gate
 	./scripts/gate.sh
 
 security-scan: ## Scan repository history and the working tree for committed credentials

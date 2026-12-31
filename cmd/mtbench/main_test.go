@@ -82,7 +82,7 @@ func TestShowAndVerify(t *testing.T) {
 	if code != 0 {
 		t.Fatal(errOut)
 	}
-	for _, want := range []string{"recorded model synthetic-speech-small@2026-10-15", "reference : The second item is the 1,500", "hypothesis: The second item is the 1,800", "anchors:", "cost $"} {
+	for _, want := range []string{"reference review: checked", "recorded model synthetic-speech-small@2026-10-15", "reference : The second item is the 1,500", "hypothesis: The second item is the 1,800", "anchors:", "cost $"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("show missing %q:\n%s", want, out)
 		}
