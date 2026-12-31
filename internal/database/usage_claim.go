@@ -73,7 +73,7 @@ func (p usagePeriod) commit(ctx context.Context, tx *sqlx.Tx, month time.Time) e
 		if _, err := tx.ExecContext(ctx, `UPDATE background_jobs SET usage_months=
 			COALESCE(usage_months,'{}'::jsonb) || jsonb_build_object($2::text,$3::text)
 			WHERE id=$1`, p.jobID, p.operation, month.Format(time.DateOnly)); err != nil {
-			return err
+			return failureWriteError(err)
 		}
 	}
 	return commitUsage(ctx, tx)

@@ -844,3 +844,33 @@ func TestMonthEndUsageClockAfterPolicyLock(t *testing.T) {
 		t.Fatalf("reservation used the pre-lock transaction clock: %v", err)
 	}
 }
+
+func TestMonthEndFirstMarkerRecognizesExpiredLease(t *testing.T) {
+	db := openPostgresIntegrationDB(t)
+	ctx := t.Context()
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	lease := JobLease{Owner: "marker-worker"}
+	if err := tx.QueryRowContext(ctx, `INSERT INTO background_jobs
+		(job_type,resource_id,status,attempts,locked_by,lease_expires_at)
+		VALUES ('audio_transcription',$1,'running',1,$2,clock_timestamp()+INTERVAL '1 minute')
+		RETURNING id,lease_token`, uuid.NewString(), lease.Owner).Scan(&lease.JobID, &lease.Token); err != nil {
+		t.Fatal(err)
+	}
+	ctx = WithUsageClaimLease(ctx, lease)
+	period, err := lockUsagePeriod(ctx, tx, "speech")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Model expiry during a quota wait without sleeping. The trigger sees
+	// the expired lease on the marker write, before the final claim check.
+	if _, err := tx.ExecContext(ctx, `UPDATE background_jobs SET lease_expires_at=clock_timestamp()-INTERVAL '1 second' WHERE id=$1`, lease.JobID); err != nil {
+		t.Fatal(err)
+	}
+	if err := period.commit(ctx, tx, time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)); !errors.Is(err, ErrJobLeaseLost) {
+		t.Fatalf("expected lease loss on marker write, got %v", err)
+	}
+}
