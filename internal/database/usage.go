@@ -70,6 +70,10 @@ func (db *DB) ReserveAIRequest(ctx context.Context, userID string) (time.Time, e
 
 // Check once the billing writes hold their locks. The caller defers rollback.
 func commitUsage(ctx context.Context, tx *sqlx.Tx) error {
+	// Waiting on account or monthly quota locks may outlast the claim.
+	if err := lockUsageClaim(ctx, tx, false); err != nil {
+		return err
+	}
 	if err := modelpolicy.CheckDispatch(ctx); err != nil {
 		return err
 	}
@@ -142,6 +146,9 @@ func (db *DB) applyDuration(ctx context.Context, userID, apiKeyID *string, resou
 		return err
 	}
 	defer tx.Rollback()
+	if err := lockUsageClaim(ctx, tx, false); err != nil {
+		return err
+	}
 	var exempt bool
 	if err := tx.GetContext(ctx, &exempt, `SELECT exempt FROM account_usage_policies WHERE user_id=$1 FOR UPDATE`, account); err != nil {
 		return err
@@ -170,12 +177,11 @@ func (db *DB) applyDuration(ctx context.Context, userID, apiKeyID *string, resou
 	}
 	if !paid {
 		modelpolicy.OnRefusal(ctx, func(cleanup context.Context) error {
-			_, err := db.ExecContext(cleanup, `WITH released AS (
+			return db.refundClaimUsage(cleanup, `WITH released AS (
                 DELETE FROM account_transcription_usage WHERE user_id=$1 AND resource_id=$2 AND month=$3 AND seconds=$4 AND NOT provisional
                 RETURNING user_id,month,seconds)
                 UPDATE account_monthly_usage m SET transcription_seconds=m.transcription_seconds-r.seconds
                 FROM released r WHERE m.user_id=r.user_id AND m.month=r.month`, account, resourceID, month, amount)
-			return err
 		})
 	}
 	return commitUsage(ctx, tx)
@@ -243,6 +249,9 @@ func (db *DB) ReserveAutomaticAIRequest(ctx context.Context, userID, apiKeyID *s
 		return err
 	}
 	defer tx.Rollback()
+	if err := lockUsageClaim(ctx, tx, false); err != nil {
+		return err
+	}
 	var exempt bool
 	var limit int64
 	err = tx.QueryRowContext(ctx, `SELECT exempt,ai_request_limit FROM account_usage_policies WHERE user_id=$1 FOR UPDATE`, account).Scan(&exempt, &limit)
@@ -257,7 +266,8 @@ func (db *DB) ReserveAutomaticAIRequest(ctx context.Context, userID, apiKeyID *s
  VALUES($1,$2,date_trunc('month',NOW() AT TIME ZONE 'UTC')::date)
  ON CONFLICT DO NOTHING RETURNING month`, account, key).Scan(&month)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		// Reusing a prior charge also authorizes a provider attempt.
+		return lockUsageClaim(ctx, tx, false)
 	}
 	if err != nil {
 		return err
@@ -271,11 +281,10 @@ func (db *DB) ReserveAutomaticAIRequest(ctx context.Context, userID, apiKeyID *s
 		return err
 	}
 	modelpolicy.OnRefusal(ctx, func(cleanup context.Context) error {
-		_, err := db.ExecContext(cleanup, `WITH released AS (
+		return db.refundClaimUsage(cleanup, `WITH released AS (
             DELETE FROM account_ai_request_reservations WHERE user_id=$1 AND reservation_key=$2 AND month=$3 RETURNING user_id,month)
             UPDATE account_monthly_usage m SET ai_requests=ai_requests-1
             FROM released r WHERE m.user_id=r.user_id AND m.month=r.month`, account, key, month)
-		return err
 	})
 	return commitUsage(ctx, tx)
 }

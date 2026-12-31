@@ -408,11 +408,19 @@ func (s *Service) sendJSONCompletion(
 	if errors.As(err, &providerErr) {
 		fallbackStatus = providerErr.StatusCode
 	}
+	log.Printf("OpenRouter completion failed with status %d; retrying with direct OpenAI model %s", fallbackStatus, s.openAIFallbackModel)
+	fallback, code, body, fallbackErr := s.sendOpenAICompletion(ctx, reqBody)
+	// The cutoff can pass between the precheck and the dispatch guard.
+	// Only a refusal of the fallback itself leaves the primary retryable.
+	if refused, ok := fallbackErr.(*modelpolicy.Unavailable); ok && !refused.ExplicitSelection {
+		return completion, status, responseBody, err
+	}
+	// A refused fallback must not redirect subsequent retries to the
+	// very route that just expired.
 	if fallbackStatus == http.StatusPaymentRequired {
 		s.deferOpenRouterAfterPaymentFailure()
 	}
-	log.Printf("OpenRouter completion failed with status %d; retrying with direct OpenAI model %s", fallbackStatus, s.openAIFallbackModel)
-	return s.sendOpenAICompletion(ctx, reqBody)
+	return fallback, code, body, fallbackErr
 }
 
 func (s *Service) sendOpenAICompletion(

@@ -778,7 +778,7 @@ func (h *Handler) RetryAudioTranscription(c *gin.Context) {
 		os.Remove(tempFilePath)
 		c.JSON(http.StatusConflict, models.ErrorResponse{
 			Error:   "already_processing",
-			Message: "This recording is already being transcribed.",
+			Message: "A transcription or summary is in progress. Wait for it to finish before retrying.",
 			Code:    http.StatusConflict,
 		})
 		return

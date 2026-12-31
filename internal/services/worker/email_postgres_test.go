@@ -183,7 +183,15 @@ func TestFormattingJobsChargeCapAndCannotRequeueWhenCapped(t *testing.T) {
 			t.Fatal(err)
 		}
 		ids = append(ids, audioID)
-		if err = pool.processAudioTranscriptFormatting(Job{ID: audioID, QueueID: uuid.NewString()}); err != nil {
+		job := Job{ID: audioID, leaseOwner: uuid.NewString()}
+		if err = db.Get(&job.QueueID, `INSERT INTO background_jobs(job_type,resource_id,status,attempts,locked_by,lease_expires_at)
+			VALUES('audio_transcript_formatting',$1,'running',1,$2,NOW()+interval '1 minute') RETURNING id`, audioID, job.leaseOwner); err != nil {
+			t.Fatal(err)
+		}
+		if err = pool.processAudioTranscriptFormatting(job); err != nil {
+			t.Fatal(err)
+		}
+		if err = db.CompleteBackgroundJob(context.Background(), job.QueueID, job.leaseOwner); err != nil {
 			t.Fatal(err)
 		}
 	}

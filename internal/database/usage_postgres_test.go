@@ -373,3 +373,131 @@ func TestAutomaticRefundMonth(t *testing.T) {
 		t.Fatalf("current refund: %+v %v", u, err)
 	}
 }
+
+func TestRefusalCannotRefundReplacementDispatch(t *testing.T) {
+	for _, kind := range []string{"audio_transcription", "audio_summary"} {
+		t.Run(kind, func(t *testing.T) {
+			db := openPostgresIntegrationDB(t)
+			ctx := context.Background()
+			owner := createPasswordTestUser(t, db)
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			must(db.EnsureUsagePolicy(ctx, owner, 300, 10, "", ""))
+			id := insertTestAudio(t, db, "completed")
+			var job string
+			must(db.Get(&job, `INSERT INTO background_jobs(job_type,resource_id,status,attempts,locked_by,lease_expires_at)
+			VALUES($1,$2,'running',1,'pool/old',NOW()+interval '1 minute') RETURNING id`, kind, id))
+			reserve := func(c context.Context) error {
+				if kind == "audio_summary" {
+					return db.ReserveAutomaticAIRequest(c, &owner, nil, job+":summary")
+				}
+				return db.ReserveTranscriptionDuration(c, &owner, nil, id, 45)
+			}
+			old := WithUsageClaim(ctx, job, "pool/old")
+			// The original owner can still undo its own undispatched charge.
+			committed := false
+			control := modelpolicy.WithReservation(old, func(c context.Context) error {
+				must(reserve(c))
+				committed = true
+				return nil
+			})
+			err := modelpolicy.ReserveForDispatch(control, func() error {
+				if committed {
+					return &modelpolicy.Unavailable{Operation: modelpolicy.Text}
+				}
+				return nil
+			})
+			if !modelpolicy.Refused(err) {
+				t.Fatal(err)
+			}
+			before, err := db.AccountUsage(ctx, owner)
+			must(err)
+			if before.AIRequests != 0 || before.TranscriptionSeconds != 0 {
+				t.Fatalf("owner could not undo unused reservation: %+v", before)
+			}
+
+			replaced := false
+			attempt := modelpolicy.WithReservation(old, func(c context.Context) error {
+				must(reserve(c))
+				// Pause after commit. Reclaim and dispatch from a second attempt
+				// before allowing the first attempt's final policy check to run.
+				must(db.ExpireBackgroundJobLease(ctx, job, "pool/old"))
+				_, err := db.Exec(`UPDATE background_jobs SET locked_by='pool/new',attempts=2,lease_expires_at=NOW()+interval '1 minute' WHERE id=$1`, job)
+				must(err)
+				next := modelpolicy.WithReservation(WithUsageClaim(ctx, job, "pool/new"), reserve)
+				must(modelpolicy.ReserveForDispatch(next, func() error { return nil }))
+				replaced = true
+				return nil
+			})
+			err = modelpolicy.ReserveForDispatch(attempt, func() error {
+				if replaced {
+					return &modelpolicy.Unavailable{Operation: modelpolicy.Text}
+				}
+				return nil
+			})
+			if !modelpolicy.Refused(err) {
+				t.Fatal(err)
+			}
+			u, err := db.AccountUsage(ctx, owner)
+			must(err)
+			if (kind == "audio_summary" && u.AIRequests != 1) || (kind == "audio_transcription" && u.TranscriptionSeconds != 45) {
+				t.Fatalf("replacement lost charge: %+v", u)
+			}
+			if err := reserve(old); err == nil {
+				t.Fatal("stale claim reused the new worker's charge")
+			}
+		})
+	}
+}
+
+func TestRetranscriptionProtectsPendingSummarySlot(t *testing.T) {
+	db := openPostgresIntegrationDB(t)
+	ctx := context.Background()
+	owner := createPasswordTestUser(t, db)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(db.EnsureUsagePolicy(ctx, owner, 300, 2, "", ""))
+	id := insertTestAudio(t, db, "completed")
+	_, err := db.Exec(`UPDATE audio_transcriptions SET user_id=$2, transcript_text='hello' WHERE id=$1`, id, owner)
+	must(err)
+	at, err := db.GetAudioTranscription(ctx, id)
+	must(err)
+	retry := *at
+	retry.Status = "pending"
+	at.SummaryStatus = "pending"
+	must(db.QueueAudioSummary(ctx, at, []byte(`{"model":"fixture","length":"long"}`), owner))
+	for _, state := range []string{"pending", "none"} {
+		retry.SummaryStatus = state
+		_, prepared, err := db.PrepareAudioRetranscriptionForActor(ctx, &retry, &owner, nil)
+		must(err)
+		if prepared {
+			t.Error("retranscription displaced an admitted summary")
+		}
+	}
+	var job string
+	must(db.Get(&job, `UPDATE background_jobs SET status='running', locked_by='fixture',lease_expires_at=NOW()+interval '1 minute'
+	WHERE job_type='audio_summary' AND resource_id=$1 AND payload ? 'pending_usage' AND payload->>'model'='fixture' RETURNING id`, id))
+	must(db.StartAudioSummary(ctx, SummaryLease{JobID: job, Owner: "fixture"}, id))
+	if _, ok, err := db.PrepareAudioRetranscriptionForActor(ctx, &retry, &owner, nil); err != nil || ok {
+		t.Fatalf("retry during active summary: %t %v", ok, err)
+	}
+	must(db.FailBackgroundJob(ctx, job, "fixture", "refused"))
+	u, err := db.AccountUsage(ctx, owner)
+	must(err)
+	if u.AIRequests != 0 {
+		t.Fatal("refusal leaked summary charge")
+	}
+	_, ok, err := db.PrepareAudioRetranscriptionForActor(ctx, &retry, &owner, nil)
+	must(err)
+	if !ok {
+		t.Fatal("retry stayed blocked after summary failure")
+	}
+}

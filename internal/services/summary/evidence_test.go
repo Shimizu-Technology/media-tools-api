@@ -5,13 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
 	"io"
 	"net/http"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -574,4 +575,75 @@ func TestModelRetirementRechecksEveryTextRoute(t *testing.T) {
 			t.Fatalf("JSON retry error = %v, outbound calls = %d", err, calls)
 		}
 	})
+}
+
+func TestFallbackCutoffAtFinalDispatch(t *testing.T) {
+	cutoff := time.Date(2027, 1, 13, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []string{"expired fallback", "expired after payment error", "explicit selection", "cancelled", "available"} {
+		t.Run(tc, func(t *testing.T) {
+			service := New("fixture-key", "fixture/primary").WithOpenAIFallback("fixture-key", "gpt-4.1-mini")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc == "explicit selection" {
+				ctx = context.WithValue(ctx, selectedModelKey{}, "openai/gpt-4.1")
+			}
+			calls, charges, afterPrimary := 0, 0, 0
+			primaryStatus := http.StatusServiceUnavailable
+			if tc == "expired after payment error" {
+				primaryStatus = http.StatusPaymentRequired
+			}
+			ctx = modelpolicy.WithReservation(ctx, func(context.Context) error { charges++; return nil })
+			service.Policy.Now = func() time.Time {
+				if calls == 1 {
+					afterPrimary++
+					// The fallback passes its first policy check. Advance time
+					// only on entry to the dispatch guard.
+					if afterPrimary == 1 && tc == "cancelled" {
+						cancel()
+					}
+					if afterPrimary > 1 && tc != "available" {
+						return cutoff
+					}
+				}
+				return cutoff.Add(-time.Second)
+			}
+			service.httpClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					return &http.Response{StatusCode: primaryStatus, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("temporary outage"))}, nil
+				}
+				if tc != "available" {
+					t.Fatal("unexpected fallback request")
+				}
+				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":"ok"}}]}`))}, nil
+			})}
+			_, status, body, err := service.sendJSONCompletion(ctx, chatRequest{Model: "fixture/primary"})
+			if service.shouldBypassOpenRouter() {
+				t.Fatal("expired fallback was selected for future attempts")
+			}
+			var primary *ProviderError
+			var retired *modelpolicy.Unavailable
+			switch tc {
+			case "expired fallback", "expired after payment error":
+				if !errors.As(err, &primary) || status != primaryStatus || primary.StatusCode != primaryStatus || string(body) != "temporary outage" {
+					t.Fatalf("lost primary failure: %v %d %s", err, status, body)
+				}
+			case "explicit selection":
+				if !errors.As(err, &retired) || !retired.ExplicitSelection {
+					t.Fatalf("explicit selection: %v", err)
+				}
+			case "cancelled":
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("cancellation: %v", err)
+				}
+			case "available":
+				if err != nil || status != 200 || calls != 2 {
+					t.Fatalf("permitted fallback: %v %d %d", err, status, calls)
+				}
+			}
+			if charges != 1 || (tc != "available" && calls != 1) {
+				t.Fatalf("charges=%d calls=%d", charges, calls)
+			}
+		})
+	}
 }

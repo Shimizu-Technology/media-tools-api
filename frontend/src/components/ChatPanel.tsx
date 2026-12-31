@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent } from 'react';
 import { ArrowUp, Loader2 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -6,6 +6,7 @@ import rehypeSanitize from 'rehype-sanitize';
 import { useNavigate } from 'react-router-dom';
 import { CitationRow } from './CitationChip';
 import { getChat, getErrorMessage, sendChatMessage, type ChatItemType, type ChatMessage, type Citation } from '../lib/api';
+import { chatDraft } from '../lib/chatDraft';
 import { itemDetailPath } from '../lib/library';
 import { useAuthContext } from '../contexts/useAuthContext';
 import { useAIProcessingConsent } from '../contexts/useAIProcessingConsent';
@@ -30,32 +31,8 @@ export function ChatPanel({ itemId, itemType, placeholder, onCitationClick, auto
   const { requestConsent } = useAIProcessingConsent();
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const { user } = useAuthContext();
-  const draftKey = user?.id ? `media-tools:chat-draft:${user.id}:${itemType}:${itemId}` : '';
-  const [draft, setDraft] = useState(() => ({ key: draftKey, text: readDraft(draftKey) }));
-  const input = draft.key === draftKey ? draft.text : readDraft(draftKey);
-  // The mobile sheet and desktop panel can both be mounted in one tab.
-  // The browser's storage event only fires in other documents.
-  useEffect(() => {
-    if (!draftKey) return;
-    const sync = (event: Event) => {
-      const update = (event as CustomEvent<typeof draft>).detail;
-      if (update.key === draftKey) setDraft(update);
-    };
-    window.addEventListener('media-tools:chat-draft', sync);
-    return () => window.removeEventListener('media-tools:chat-draft', sync);
-  }, [draftKey]);
-
-  const setInput = (text: string) => {
-    const update = { key: draftKey, text };
-    setDraft(update);
-    if (draftKey) window.dispatchEvent(new CustomEvent('media-tools:chat-draft', { detail: update }));
-    try {
-      if (draftKey && text) sessionStorage.setItem(draftKey, text);
-      else if (draftKey) sessionStorage.removeItem(draftKey);
-    } catch {
-      // The current form remains usable when browser storage is unavailable.
-    }
-  };
+  const draft = useMemo(() => chatDraft(user?.id, itemType, itemId), [user?.id, itemType, itemId]);
+  const input = useSyncExternalStore(draft.subscribe, draft.read);
   const [isLoading, setIsLoading] = useState(true);
   const [isSending, setIsSending] = useState(false);
   const [error, setError] = useState('');
@@ -99,10 +76,7 @@ export function ChatPanel({ itemId, itemType, placeholder, onCitationClick, auto
     setIsSending(true);
     setError('');
     try {
-      const response = await sendChatMessage(itemType, itemId, text);
-      // A reopened sheet may already contain the user's next question.
-      if (!draftKey || readDraft(draftKey) === input) setInput('');
-      else setDraft({ key: draftKey, text: readDraft(draftKey) });
+      const response = await draft.send(input, () => sendChatMessage(itemType, itemId, text));
       setMessages((previous) => [...previous, ...response.messages]);
     } catch (err) {
       setError(getErrorMessage(err));
@@ -146,7 +120,7 @@ export function ChatPanel({ itemId, itemType, placeholder, onCitationClick, auto
           <textarea
             id={`ask-${itemType}-${itemId}`}
             value={input}
-            onChange={(event) => setInput(event.target.value)}
+            onChange={(event) => draft.write(event.target.value)}
             onKeyDown={(event) => {
               if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault();
@@ -167,12 +141,4 @@ export function ChatPanel({ itemId, itemType, placeholder, onCitationClick, auto
       )}
     </div>
   );
-}
-
-function readDraft(key: string) {
-  try {
-    return key ? sessionStorage.getItem(key) || '' : '';
-  } catch {
-    return '';
-  }
 }

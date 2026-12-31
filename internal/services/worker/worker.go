@@ -854,7 +854,7 @@ func (p *Pool) runClaimedJob(workerNumber int, claimed *models.BackgroundJob) {
 	err := p.dispatchJob(job)
 	close(heartbeatDone)
 	<-heartbeatStopped
-	if errors.Is(err, database.ErrSummaryLeaseLost) {
+	if errors.Is(err, database.ErrSummaryLeaseLost) || errors.Is(err, database.ErrUsageClaimLost) {
 		leaseRecovery.stopSignaling()
 		return
 	}
@@ -1009,7 +1009,7 @@ func (p *Pool) processTranscript(job Job) error {
 	}
 
 	durationReserved := false
-	ctx = transcript.WithDurationGuard(ctx, func(ctx context.Context, seconds float64, preview bool) error {
+	ctx = transcript.WithDurationGuard(job.usageContext(ctx), func(ctx context.Context, seconds float64, preview bool) error {
 		if preview {
 			return p.db.CheckTranscriptionDuration(ctx, t.UserID, t.APIKeyID, t.ID, seconds, p.usageDefaults)
 		}
@@ -1018,6 +1018,9 @@ func (p *Pool) processTranscript(job Job) error {
 	})
 	// Extract the transcript (supports YouTube, Vimeo, and other yt-dlp sites)
 	result, err := p.extractor.ExtractFromURL(ctx, t.YouTubeURL, t.YouTubeID)
+	if errors.Is(err, database.ErrUsageClaimLost) {
+		return err
+	}
 	if err != nil {
 		t.Status = models.StatusFailed
 		t.ErrorMessage = err.Error()
@@ -1037,6 +1040,9 @@ func (p *Pool) processTranscript(job Job) error {
 		}
 		return p.db.ReserveTranscriptionDuration(ctx, t.UserID, t.APIKeyID, t.ID, float64(result.Duration), p.usageDefaults)
 	}(); err != nil {
+		if errors.Is(err, database.ErrUsageClaimLost) {
+			return err
+		}
 		t.Status = models.StatusFailed
 		t.ErrorMessage = "Monthly transcription limit reached or duration unavailable"
 		_ = p.db.UpdateTranscript(ctx, t)
@@ -1439,7 +1445,7 @@ func (p *Pool) processAudioTranscription(job Job) error {
 		log.Printf("⏱️  Audio job %s source duration: %.1fs", at.ID, sourceDuration)
 	}
 
-	dispatchCtx := modelpolicy.WithReservation(ctx, func(ctx context.Context) error {
+	dispatchCtx := modelpolicy.WithReservation(job.usageContext(ctx), func(ctx context.Context) error {
 		err := p.db.ReserveTranscriptionDuration(ctx, at.UserID, at.APIKeyID, at.ID, sourceDuration, p.usageDefaults)
 		if database.IsUsageCap(err) {
 			if sourceDuration <= 0 {
@@ -1718,6 +1724,9 @@ func (p *Pool) processAudioTranscriptFormatting(job Job) error {
 	}
 	dispatchCtx := p.withJobUsage(ctx, job, at.UserID, at.APIKeyID, "format")
 	result, err := p.transcriptFormatter.Format(dispatchCtx, at.TranscriptText)
+	if errors.Is(err, database.ErrUsageClaimLost) {
+		return err
+	}
 	if err != nil {
 		message := "Readable formatting is temporarily unavailable. The original transcript is still available."
 		if database.IsUsageCap(err) {

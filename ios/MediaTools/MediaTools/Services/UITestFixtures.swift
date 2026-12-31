@@ -420,6 +420,10 @@ final class UITestAPIProtocol: URLProtocol {
             respond(transcript(status: "failed"))
         } else if path.hasSuffix("/chat"), request.httpMethod == "GET" {
             respond(["messages": []])
+        } else if path.hasSuffix("/chat"), request.httpMethod == "POST",
+                  ProcessInfo.processInfo.arguments.contains("-ui-test-stalled-chat") {
+            // Keep the request pending until the test closes the app.
+            return
         } else {
             fail()
         }

@@ -1,0 +1,56 @@
+package database
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+
+	"github.com/jmoiron/sqlx"
+)
+
+var ErrUsageClaimLost = errors.New("usage reservation no longer belongs to this worker")
+
+type usageClaimKey struct{}
+type usageClaim struct{ jobID, owner string }
+
+// WithUsageClaim identifies the specific attempt that owns a reservation.
+// Retries share a logical job ID and each receive a unique lease owner.
+func WithUsageClaim(ctx context.Context, jobID, owner string) context.Context {
+	return context.WithValue(ctx, usageClaimKey{}, usageClaim{jobID, owner})
+}
+
+// Lock the claim in the same transaction as the ledger mutation. A separate
+// ownership read would let the replacement consume the charge between the
+// read and DELETE. A refund is safe after expiry only while this exact claim
+// still owns the row. A new dispatch always needs a live lease.
+func lockUsageClaim(ctx context.Context, tx *sqlx.Tx, refund bool) error {
+	claim, ok := ctx.Value(usageClaimKey{}).(usageClaim)
+	if !ok {
+		return nil // No queue for a direct request.
+	}
+	if claim.jobID == "" || claim.owner == "" {
+		return ErrUsageClaimLost
+	}
+	var active bool
+	err := tx.GetContext(ctx, &active, `SELECT COALESCE(lease_expires_at>clock_timestamp(),false)
+		FROM background_jobs WHERE id=$1 AND status='running' AND locked_by=$2 FOR UPDATE`, claim.jobID, claim.owner)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && !active && !refund) {
+		return ErrUsageClaimLost
+	}
+	return err
+}
+
+func (db *DB) refundClaimUsage(ctx context.Context, query string, args ...any) error {
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := lockUsageClaim(ctx, tx, true); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+		return err
+	}
+	return tx.Commit()
+}

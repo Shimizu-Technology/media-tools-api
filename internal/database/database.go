@@ -850,23 +850,15 @@ func (db *DB) PrepareAudioRetranscriptionForActor(ctx context.Context, at *model
 	if at == nil {
 		return nil, false, fmt.Errorf("audio transcription is required")
 	}
-	if len(at.SummaryEvidence) == 0 {
-		at.SummaryEvidence = []byte(`{}`)
-	}
-
+	// Never write the caller's snapshot of the summary back. Even an
+	// unchanged pending status fires the enqueue trigger and can replace a
+	// manual model choice and its pending_usage marker. Serialize admission
+	// with QueueAudioSummary on this row until the summary is terminal.
 	const updateSQL = `
 		updated AS (
 			UPDATE audio_transcriptions AS a
-			SET duration = $3, language = $4, transcript_text = $5,
-				formatted_transcript_text = $6, formatting_status = $7,
-				formatting_model = $8, formatting_version = $9,
-				formatting_error_message = $10, word_count = $11,
-				status = $12, error_message = $13,
-				processing_stage = $14, processing_progress = $15, retry_count = $16,
-				content_type = $17, summary_text = $18, key_points = $19,
-				action_items = $20, decisions = $21, summary_model = $22,
-				summary_length = $23, summary_status = $24, summary_evidence = $25,
-				summary_error_message = $26, quality_warning = $27, omitted_ranges = $28
+			SET status = $3, error_message = $4,
+				processing_stage = $5, processing_progress = $6
 			FROM previous AS p
 			WHERE a.id = p.id
 			RETURNING a.id
@@ -883,6 +875,7 @@ func (db *DB) PrepareAudioRetranscriptionForActor(ctx context.Context, at *model
 				WHERE id = $1
 				  AND api_key_id = $2
 				  AND status IN ('completed', 'failed')
+				  AND summary_status NOT IN ('pending', 'processing')
 				FOR UPDATE
 			),
 			` + updateSQL
@@ -894,6 +887,7 @@ func (db *DB) PrepareAudioRetranscriptionForActor(ctx context.Context, at *model
 				WHERE id = $1
 				  AND user_id = $2
 				  AND status IN ('completed', 'failed')
+				  AND summary_status NOT IN ('pending', 'processing')
 				FOR UPDATE
 			),
 			` + updateSQL
@@ -904,11 +898,7 @@ func (db *DB) PrepareAudioRetranscriptionForActor(ctx context.Context, at *model
 
 	var previous models.AudioTranscription
 	err := db.GetContext(ctx, &previous, query,
-		at.ID, ownerArg, at.Duration, at.Language, at.TranscriptText,
-		at.FormattedTranscript, at.FormattingStatus, at.FormattingModel, at.FormattingVersion, at.FormattingError,
-		at.WordCount, at.Status, at.ErrorMessage, at.ProcessingStage, at.ProcessingProgress, at.RetryCount,
-		at.ContentType, at.SummaryText, at.KeyPoints, at.ActionItems, at.Decisions, at.SummaryModel, at.SummaryLength,
-		at.SummaryStatus, at.SummaryEvidence, at.SummaryErrorMessage, at.QualityWarning, at.OmittedRanges,
+		at.ID, ownerArg, at.Status, at.ErrorMessage, at.ProcessingStage, at.ProcessingProgress,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
