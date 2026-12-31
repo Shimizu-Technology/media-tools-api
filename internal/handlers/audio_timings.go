@@ -40,22 +40,23 @@ func (h *Handler) GetAudioOpsTimings(c *gin.Context) {
 		return
 	}
 
-	limit := defaultOpsTimingsLimit
-	if rawLimit := strings.TrimSpace(c.Query("limit")); rawLimit != "" {
-		parsed, err := strconv.Atoi(rawLimit)
-		if err != nil || parsed < 1 {
-			c.JSON(http.StatusBadRequest, models.ErrorResponse{
-				Error:   "invalid_limit",
-				Message: "limit must be a positive integer",
-				Code:    http.StatusBadRequest,
-			})
-			return
-		}
-		if parsed > diagnostics.DefaultMaxEntries {
-			parsed = diagnostics.DefaultMaxEntries
-		}
-		limit = parsed
+	var query struct {
+		Limit string `form:"limit"`
 	}
+	err := c.ShouldBindQuery(&query)
+	limit := defaultOpsTimingsLimit
+	if raw := strings.TrimSpace(query.Limit); err == nil && raw != "" {
+		limit, err = strconv.Atoi(raw)
+	}
+	if err != nil || limit < 1 {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse{
+			Error:   "invalid_limit",
+			Message: "limit must be a positive integer",
+			Code:    http.StatusBadRequest,
+		})
+		return
+	}
+	limit = min(limit, diagnostics.DefaultMaxEntries)
 
 	tracker := h.audioTimingTracker()
 	c.JSON(http.StatusOK, tracker.Report(limit))

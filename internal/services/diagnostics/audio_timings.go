@@ -700,35 +700,43 @@ func (a Attempt) Finish(u AttemptUpdate) {
 			rec.Stages = u.Stages.clone()
 		}
 		applyAttemptMetrics(rec, u.Metrics)
-		if !latest {
-			return true
-		}
+		// A replacement can start between a durable save and its timing callback.
+		// Publication belongs to the recording, but stage metrics and outcomes
+		// must still describe only the current attempt.
 		tr := &entry.trace
 		if a.kind == AttemptSummary {
-			tr.Stages.Summary = rec.Stages.Summary.clone()
+			if latest {
+				tr.Stages.Summary = rec.Stages.Summary.clone()
+			}
 			if tr.SummaryCompletedAt == nil {
-				tr.AcceptanceToSummary = UnknownStage()
-				if u.SummarySaved {
+				switch {
+				case u.SummarySaved:
 					tr.SummaryCompletedAt = &now
+					tr.AcceptanceToSummary = UnknownStage()
 					if tr.AcceptedAt != nil {
 						tr.AcceptanceToSummary = ObservedDuration(now.Sub(*tr.AcceptedAt))
 					}
-				} else if rec.Stages.Summary.Status == StageOmitted {
+				case latest && rec.Stages.Summary.Status == StageOmitted:
 					tr.AcceptanceToSummary = OmittedStage()
+				case latest:
+					tr.AcceptanceToSummary = UnknownStage()
 				}
 			}
 			return true
 		}
-		applyTraceMetrics(tr, u.Metrics)
-		summary := tr.Stages.Summary
-		tr.Stages = rec.Stages.clone()
-		tr.Stages.Summary = summary
 		if u.Readable && tr.ReadableAt == nil {
 			tr.ReadableAt = &now
 			if tr.AcceptedAt != nil {
 				tr.AcceptanceToReadable = ObservedDuration(now.Sub(*tr.AcceptedAt))
 			}
 		}
+		if !latest {
+			return true
+		}
+		applyTraceMetrics(tr, u.Metrics)
+		summary := tr.Stages.Summary
+		tr.Stages = rec.Stages.clone()
+		tr.Stages.Summary = summary
 		return true
 	})
 }

@@ -34,6 +34,20 @@ func TestClassifyAudioTimingError(t *testing.T) {
 		wantCat     diagnostics.ErrorCategory
 	}{
 		{
+			name:        "normalized invalid source after probe",
+			err:         fmt.Errorf("probe: %w", newPublicAudioError(InvalidAudioSourceMessage())),
+			stage:       "preparation",
+			wantOutcome: diagnostics.OutcomeFailed,
+			wantCat:     diagnostics.ErrorInvalidSource,
+		},
+		{
+			name:        "raw invalid source",
+			err:         errors.New("moov atom not found"),
+			stage:       "preparation",
+			wantOutcome: diagnostics.OutcomeFailed,
+			wantCat:     diagnostics.ErrorInvalidSource,
+		},
+		{
 			name:        "nil error",
 			err:         nil,
 			wantOutcome: diagnostics.OutcomeSucceeded,

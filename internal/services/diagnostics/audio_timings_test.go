@@ -618,3 +618,33 @@ func TestIgnoredCallbacksDoNotExtendRetention(t *testing.T) {
 		t.Error("ignored title and completion callbacks kept the trace alive")
 	}
 }
+
+func TestFirstPublicationSurvivesNewerClaim(t *testing.T) {
+	for _, kind := range []AttemptKind{AttemptTranscription, AttemptSummary} {
+		t.Run(string(kind), func(t *testing.T) {
+			clock := newFakeClock(time.Unix(100, 0))
+			tracker := NewAudioTimingTracker(AudioTimingOptions{Now: clock.Now})
+			id := uuid.NewString()
+			tracker.RecordAccepted(id, clock.Now(), nil)
+			first := tracker.StartAttempt(id, kind, clock.Now())
+			clock.Advance(time.Second)
+			next := tracker.StartAttempt(id, kind, clock.Now())
+			first.Finish(AttemptUpdate{Outcome: OutcomeSucceeded, Readable: kind == AttemptTranscription, SummarySaved: kind == AttemptSummary, Metrics: AttemptMetrics{ProviderCalls: IntPtr(4)}})
+			check := func(want Outcome) {
+				t.Helper()
+				tr, _ := tracker.Get(id)
+				elapsed, outcome := tr.AcceptanceToReadable, tr.EventualOutcome
+				if kind == AttemptSummary {
+					elapsed, outcome = tr.AcceptanceToSummary, tr.SummaryEventualOutcome
+				}
+				if elapsed.DurationMS == nil || *elapsed.DurationMS != 1000 || outcome != want || tr.ProviderCalls != nil {
+					t.Fatalf("first publication=%+v latest outcome=%v provider calls=%v", elapsed, outcome, tr.ProviderCalls)
+				}
+			}
+			check(OutcomeInProgress)
+			clock.Advance(time.Second)
+			next.Finish(AttemptUpdate{Outcome: OutcomeFailed})
+			check(OutcomeFailed)
+		})
+	}
+}

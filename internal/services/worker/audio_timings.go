@@ -65,7 +65,9 @@ func classifyAudioTimingError(err error, stage string) (diagnostics.Outcome, dia
 	if database.IsUsageCap(err) {
 		return diagnostics.OutcomeFailed, diagnostics.ErrorUsageCap
 	}
-	if IsInvalidAudioSourceError(err) {
+	// Probe and conversion replace low-level errors with this public message.
+	var public *publicAudioError
+	if IsInvalidAudioSourceError(err) || (errors.As(err, &public) && public.message == InvalidAudioSourceMessage()) {
 		return diagnostics.OutcomeFailed, diagnostics.ErrorInvalidSource
 	}
 
