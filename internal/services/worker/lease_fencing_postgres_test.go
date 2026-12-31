@@ -428,3 +428,50 @@ func checkReplacedAudioWorker(t *testing.T, waitHeartbeat bool) {
 		t.Fatalf("late failure emitted unexpected webhook events: %v", events)
 	}
 }
+
+// A failed retry can include the original words in its committed snapshot.
+// Delete after that commit but before the worker reaches the webhook service.
+func TestDeletedRecordingSuppressesCommittedFailureDelivery(t *testing.T) {
+	db := backfillDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	owner, id := uuid.NewString(), uuid.NewString()
+	if _, err := db.ExecContext(ctx, "INSERT INTO users(id,email,password_hash) VALUES($1,$2,'unused')", owner, owner+"@example.invalid"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		for _, q := range []string{"DELETE FROM background_jobs WHERE resource_id=$1", "DELETE FROM audio_transcriptions WHERE id=$1"} {
+			if _, err := db.ExecContext(cleanup, q, id); err != nil {
+				t.Error(err)
+			}
+		}
+		if _, err := db.ExecContext(cleanup, "DELETE FROM users WHERE id=$1", owner); err != nil {
+			t.Error(err)
+		}
+	})
+	wh := registerLeaseTestWebhook(t, db, owner)
+	if _, err := db.ExecContext(ctx, `INSERT INTO audio_transcriptions(id,user_id,filename,original_name,status,transcript_text,summary_text)
+		VALUES($1,$2,'memo.wav','Memo','pending','prior synthetic words','prior synthetic summary')`, id, owner); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := claimFixtureAudio(ctx, db, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := db.FailAudioTranscriptionAfterProcessingErrorWithLeaseSnapshot(ctx, lease, id, "retry failed")
+	if err != nil || snap == nil || snap.TranscriptText == "" || snap.SummaryText == "" {
+		t.Fatalf("failure snapshot missing prior content: %v", err)
+	}
+	if err := db.DeleteAudioTranscriptionForActor(ctx, id, &owner, nil); err != nil {
+		t.Fatal(err)
+	}
+	svc := webhook.New(db)
+	pool := NewPool(1, 1, db, nil, nil)
+	pool.SetWebhookService(svc)
+	pool.finishAudioFailure(snap)
+	if events := leaseTestEvents(t, db, wh, svc, pool); len(events) != 0 {
+		t.Fatalf("queued deleted recording content: %v", events)
+	}
+}

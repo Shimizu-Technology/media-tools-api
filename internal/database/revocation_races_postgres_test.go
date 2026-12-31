@@ -168,7 +168,7 @@ func TestLegacyTranscriptFailureCannotReplaceReclaimedResult(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO webhook_deliveries(webhook_id,event,payload) VALUES($1,'transcript.failed','{}')`, wh.ID); err == nil {
 		t.Error("accepted stale delivery")
 	}
-	if err := db.CreateWebhookDelivery(ctx, &models.WebhookDelivery{WebhookID: wh.ID, Event: "transcript.completed", Payload: "{}", Status: "pending"}); err != nil {
+	if err := db.CreateWebhookDelivery(ctx, &models.WebhookDelivery{WebhookID: wh.ID, Event: "transcript.completed", Payload: `{"data":{"id":"` + tr.ID + `"}}`, Status: "pending"}); err != nil {
 		t.Fatal(err)
 	}
 }

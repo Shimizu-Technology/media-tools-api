@@ -45,11 +45,10 @@ func strPtr(s string) *string { return &s }
 func TestAudioSaveFailureSnapshotSurvivesConcurrentRetryCompletionAndFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		mode string // "complete", "fail", "delete"
+		mode string // "complete" or "fail"
 	}{
 		{name: "worker_b_retries_and_completes", mode: "complete"},
 		{name: "worker_b_retries_and_fails", mode: "fail"},
-		{name: "row_deleted_after_commit", mode: "delete"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pool := NewPool(1, 1, nil, nil, nil)
@@ -71,7 +70,7 @@ func TestAudioSaveFailureSnapshotSurvivesConcurrentRetryCompletionAndFailure(t *
 
 			// Shared mutable store simulating the live audio_transcriptions row.
 			// If Worker A reloaded from DB post-commit instead of using its
-			// transactional snapshot, it would observe Worker B's state or deletion.
+			// transactional snapshot, it would observe Worker B's state.
 			var rowMu sync.Mutex
 			liveRow := &models.AudioTranscription{
 				ID:              "audio-race-1",
@@ -136,9 +135,6 @@ func TestAudioSaveFailureSnapshotSurvivesConcurrentRetryCompletionAndFailure(t *
 				failedSnapB := *liveRow
 				rowMu.Unlock()
 				pool.finishAudioFailure(&failedSnapB)
-			case "delete":
-				liveRow = nil
-				rowMu.Unlock()
 			}
 
 			close(resumeA)
@@ -198,13 +194,6 @@ func TestAudioSaveFailureSnapshotSurvivesConcurrentRetryCompletionAndFailure(t *
 				}
 				if msgs[durableAudioSaveFailureMessage] != 1 || msgs["Worker B distinct provider failure"] != 1 {
 					t.Fatalf("audio.failed error distribution = %v, want 1 for A and 1 for B (no duplicate B)", msgs)
-				}
-			case "delete":
-				if len(failedPayloads) != 1 {
-					t.Fatalf("audio.failed count = %d, want 1", len(failedPayloads))
-				}
-				if failedPayloads[0].Status != "failed" || failedPayloads[0].ErrorMessage != durableAudioSaveFailureMessage {
-					t.Fatalf("unexpected snapshot after delete: %+v", failedPayloads[0])
 				}
 			}
 		})
