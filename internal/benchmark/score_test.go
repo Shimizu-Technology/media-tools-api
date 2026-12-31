@@ -883,3 +883,20 @@ func TestMultiTokenAnchor(t *testing.T) {
 		}
 	}
 }
+
+func TestMixedLiteralAndAliasOmission(t *testing.T) {
+	const phrase = "twenty twenty seven"
+	for _, text := range []string{"2027 " + phrase, phrase + " 2027"} {
+		ref := Reference{DurationSec: 3, Excerpts: []Excerpt{{End: 3, Text: text}}, Entities: []Entity{{Text: phrase, Aliases: []string{"2027"}}}}
+		for _, heard := range []string{text, "2027 2027", "2027"} {
+			s := ScoreSample(ref, Hypothesis{Segments: []Segment{{End: 3, Text: heard}}}, Capabilities{}, testScoring)
+			if heard == "2027" {
+				if s.HiddenOmission == 0 || s.WER != 0.75 {
+					t.Errorf("%q -> %q: hidden=%d WER=%g", text, heard, s.HiddenOmission, s.WER)
+				}
+			} else if s.WER != 0 || s.HiddenOmission != 0 {
+				t.Errorf("%q -> %q: hidden=%d WER=%g", text, heard, s.HiddenOmission, s.WER)
+			}
+		}
+	}
+}

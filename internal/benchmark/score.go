@@ -701,36 +701,68 @@ func inaudibleOnlySpeech(excerpts []Excerpt, units []speechUnit) bool {
 	return false
 }
 
-// Match each spoken occurrence once, preferring the longest form when
-// an alias is a prefix of the original. Missing occurrences stay verbatim
-// so one recognized number cannot shorten a whole repeated reference.
-func applyAliases(words, heard, phrase []string, forms [][]string) []string {
-	var result []string
-	for len(words) >= len(phrase) {
-		if !slices.Equal(words[:len(phrase)], phrase) {
-			result = append(result, words[0])
-			words = words[1:]
+type aliasOccurrence struct {
+	start int
+	form  int // zero is the full phrase, positive indexes are approved shorter forms
+}
+
+// Match non-overlapping occurrences, preferring the full phrase when
+// a shorter alias is also its prefix.
+func aliasOccurrences(words []string, forms [][]string) []aliasOccurrence {
+	var matches []aliasOccurrence
+	for i := 0; i < len(words); {
+		best, width := -1, 0
+		for k, form := range forms {
+			if len(form) > width && len(words)-i >= len(form) && slices.Equal(words[i:i+len(form)], form) {
+				best, width = k, len(form)
+			}
+		}
+		if best < 0 {
+			i++
 			continue
 		}
-		form := phrase
-		for len(heard) > 0 {
-			var best []string
-			for _, candidate := range forms {
-				if len(candidate) > len(best) && len(heard) >= len(candidate) && slices.Equal(heard[:len(candidate)], candidate) {
-					best = candidate
-				}
-			}
-			if best != nil {
-				form = best
-				heard = heard[len(best):]
-				break
-			}
-			heard = heard[1:]
-		}
-		result = append(result, form...)
-		words = words[len(phrase):]
+		matches = append(matches, aliasOccurrence{i, best})
+		i += width
 	}
-	return append(result, words...)
+	return matches
+}
+
+// A literal "2027" in the reference has first claim on one spoken
+// "2027". Only extra occurrences can shorten "twenty twenty seven".
+// Otherwise an exact transcript can score poorly and a missing phrase
+// can be mistaken for a single missing word.
+func applyAliases(words, heard []string, forms [][]string) []string {
+	ref := aliasOccurrences(words, forms)
+	hyp := aliasOccurrences(heard, forms)
+	surplus := make([]int, len(forms))
+	for _, match := range hyp {
+		surplus[match.form]++
+	}
+	for _, match := range ref {
+		surplus[match.form]--
+	}
+
+	var result []string
+	start := 0
+	for _, match := range ref {
+		if len(hyp) == 0 {
+			break
+		}
+		next := hyp[0].form
+		if match.form == next {
+			hyp = hyp[1:]
+			continue
+		}
+		if match.form != 0 || surplus[next] <= 0 {
+			continue
+		}
+		result = append(result, words[start:match.start]...)
+		result = append(result, forms[next]...)
+		start = match.start + len(forms[0])
+		surplus[next]--
+		hyp = hyp[1:]
+	}
+	return append(result, words[start:]...)
 }
 
 // Keep the verbatim reference for inspection and entity checks.
@@ -756,7 +788,7 @@ func scoringExcerpts(ref Reference, h Hypothesis) []Excerpt {
 				continue
 			}
 			heard := normalize(excerptHypothesisText(h, ex))
-			exs[i].Text = strings.Join(applyAliases(words, heard, phrase, forms), " ")
+			exs[i].Text = strings.Join(applyAliases(words, heard, forms), " ")
 		}
 	}
 	return exs
@@ -801,8 +833,8 @@ func ScoreSample(ref Reference, h Hypothesis, caps Capabilities, sc Scoring) Sam
 		if hidden {
 			out.HiddenOmission++
 		} else if alt := overlapHints[i].alternative; len(alt) > 0 && covered+boundaryEpsilon < ex.End-ex.Start {
-			// A timing-only assignment must not borrow the edge tolerance
-			// of another speaker to turn an omission into a ranked result.
+			// A shared word or timing-only assignment could explain a
+			// competing speaker’s trimmed edge. Require manual review.
 			spans := append(slices.Clone(spansByEx[i]), h.Gaps...)
 			if unionDuration(ex, append(spans, alt...)) > covered+boundaryEpsilon {
 				out.OverlapUnclear = true

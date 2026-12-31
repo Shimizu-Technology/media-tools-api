@@ -86,7 +86,10 @@ starts at equal intervals between the recorded start and end.
 A reviewer can list a shorter equivalent on a reference entity. If the
 transcript uses that form in the checked excerpt, the word and coverage
 scores accept each occurrence separately. The inspection keeps the verbatim
-reference. One alias cannot replace multiple occurrences in an excerpt. A standalone
+reference. One alias cannot replace multiple occurrences in an excerpt.
+If the reference contains both “2027” and “twenty twenty seven”, the scorer
+reserves one “2027” for the literal before using any extra matches to shorten
+the spoken phrase. An isolated “2027” cannot cover both. A standalone
 `figure_aliases` entry only exempts that figure from the invented-number check.
 
 Each output word contributes once to WER/entity scoring when it falls inside
