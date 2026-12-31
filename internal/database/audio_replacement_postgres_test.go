@@ -2,9 +2,11 @@ package database
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -393,13 +395,24 @@ func runAudioReplacementCoverageSuite(t *testing.T, db *DB) {
 		must(db.QueryRowContext(ctx, `INSERT INTO background_jobs(job_type,resource_id,payload) VALUES ('audio_summary',$1,'{"title_source":"fixture"}') RETURNING id`, audioID).Scan(&titleJobID))
 		writer, err := db.BeginTxx(ctx, nil)
 		must(err)
-		defer writer.Rollback()
+		defer func() {
+			if err := writer.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+				t.Errorf("roll back title writer: %v", err)
+			}
+		}()
 		_, err = writer.ExecContext(ctx, `SELECT id FROM background_jobs WHERE id=$1 FOR UPDATE`, titleJobID)
 		must(err)
 
 		v2 := *v1
 		v2.TranscriptText = "Replacement transcript with every earlier word."
 		v2.WordCount = 6
+		// Wait until publication has met the locked title job and released
+		// its savepoint once, so the writer's request below runs while
+		// publication is retrying, not before it starts.
+		contended := make(chan struct{})
+		var contendedOnce sync.Once
+		testHookAfterRevokeContention = func() { contendedOnce.Do(func() { close(contended) }) }
+		defer func() { testHookAfterRevokeContention = nil }()
 		done := make(chan error, 1)
 		var published AudioCompletionOutcome
 		go func() {
@@ -410,9 +423,11 @@ func runAudioReplacementCoverageSuite(t *testing.T, db *DB) {
 			done <- err
 		}()
 		select {
-		case <-time.After(40 * time.Millisecond):
+		case <-contended:
 		case err := <-done:
 			t.Fatalf("publication finished before the title writer released its job: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
 		}
 		writerCtx, writerCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 		defer writerCancel()
@@ -431,6 +446,75 @@ func runAudioReplacementCoverageSuite(t *testing.T, db *DB) {
 		if titleStatus != "failed" {
 			t.Fatalf("stale title job status = %q, want retired", titleStatus)
 		}
+	})
+
+	// 5. A layout waiting when a retry starts cannot finish once the attempt
+	// fails, stops or is rejected, so each path settles it.
+	t.Run("failed_stopped_and_rejected_retries_settle_waiting_layout", func(t *testing.T) {
+		audioID := insertTestAudioCtx(ctx, t, db, "pending")
+		_, err := db.ExecContext(ctx, `UPDATE audio_transcriptions SET user_id=$2, audio_s3_key='recordings/layout.m4a', audio_s3_status='uploaded' WHERE id=$1`, audioID, userID)
+		must(err)
+		lease1 := claimAudioLeaseForTestCtx(ctx, t, db, audioID, "l1/"+uuid.NewString())
+		_, started, err := db.StartAudioTranscription(ctx, lease1, audioID)
+		must(err)
+		if !started {
+			t.Fatal("start l1")
+		}
+		s0, e0 := int64(0), int64(10000)
+		v1 := &models.AudioTranscription{
+			ID: audioID, Duration: 10, Language: "en",
+			TranscriptText: "Words waiting for paragraph layout.", WordCount: 5,
+			Status: "completed", ProcessingStage: "completed", ProcessingProgress: 100,
+			OmittedRanges: json.RawMessage(`[]`), FormattingStatus: "none",
+		}
+		out, err := db.CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome(ctx, lease1, v1, []models.MediaSegment{
+			{StartMS: &s0, EndMS: &e0, Text: v1.TranscriptText},
+		})
+		must(err)
+		if !out.Published {
+			t.Fatal("initial publish failed")
+		}
+		layoutAfter := func(step, status, formatted, want string, settle func(JobLease)) {
+			t.Helper()
+			_, err := db.ExecContext(ctx, `UPDATE audio_transcriptions SET formatting_status=$2, formatted_transcript_text=$3 WHERE id=$1`, audioID, status, formatted)
+			must(err)
+			settle(startRetry(audioID, step))
+			var got string
+			must(db.GetContext(ctx, &got, `SELECT formatting_status FROM audio_transcriptions WHERE id=$1`, audioID))
+			if got != want {
+				t.Fatalf("%s: formatting_status = %q, want %q", step, got, want)
+			}
+		}
+		layoutAfter("l2-rejected", "pending", "", "none", func(lease JobLease) {
+			rejected, err := db.RejectAudioReplacementWithLease(ctx, lease, audioID, models.EmptyReplacementReason)
+			must(err)
+			if !rejected.Rejected {
+				t.Fatal("expected rejection")
+			}
+		})
+		layoutAfter("l3-failed", "processing", "Words waiting\n\nfor paragraph layout.", "completed", func(lease JobLease) {
+			res, err := db.FailBackgroundJobWithLeaseSnapshot(ctx, lease, "Provider timed out.")
+			must(err)
+			if !res.Changed {
+				t.Fatal("expected failure to apply")
+			}
+		})
+		layoutAfter("l4-stopped", "pending", "", "none", func(JobLease) {
+			_, err := db.CancelAudioTranscriptionForActor(ctx, audioID, &userID, nil, "Processing was stopped by the user.")
+			must(err)
+		})
+		layoutAfter("l5-save-failed", "processing", "", "none", func(lease JobLease) {
+			changed, err := db.FailAudioTranscriptionAfterProcessingErrorWithLease(ctx, lease, audioID, "Could not save the transcript.")
+			must(err)
+			if !changed {
+				t.Fatal("expected save failure to apply")
+			}
+		})
+		// A settled layout is left alone.
+		layoutAfter("l6-skipped", "skipped", "", "skipped", func(lease JobLease) {
+			_, err := db.RejectAudioReplacementWithLease(ctx, lease, audioID, models.EmptyReplacementReason)
+			must(err)
+		})
 	})
 
 	t.Run("failure_cancel_stale_lease_and_deletion", func(t *testing.T) {

@@ -55,8 +55,14 @@ func TestWorkerRetryNotificationsFollowReplacementDecision(t *testing.T) {
 	t.Cleanup(func() {
 		cleanup, done := context.WithTimeout(context.Background(), 10*time.Second)
 		defer done()
-		_, _ = db.ExecContext(cleanup, `DELETE FROM background_jobs WHERE resource_id = $1`, audioID)
-		_, _ = db.ExecContext(cleanup, `DELETE FROM audio_transcriptions WHERE id = $1`, audioID)
+		for _, query := range []string{
+			`DELETE FROM background_jobs WHERE resource_id = $1`,
+			`DELETE FROM audio_transcriptions WHERE id = $1`,
+		} {
+			if _, err := db.ExecContext(cleanup, query, audioID); err != nil {
+				t.Errorf("clean up retry notification fixture (%s): %v", query, err)
+			}
+		}
 	})
 
 	// The stub answers with whatever the current step sets. A gated step

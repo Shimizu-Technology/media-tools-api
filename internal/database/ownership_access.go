@@ -224,7 +224,8 @@ func (db *DB) CancelAudioTranscriptionForActor(ctx context.Context, id string, u
 				ELSE $4
 			END,
 			processing_stage = 'failed',
-			processing_progress = 100
+			processing_progress = 100,
+			`+settleFormattingAfterFailedAttempt+`
 		WHERE id = $1
 		  AND status IN ('pending', 'processing')
 		  AND (($2::uuid IS NOT NULL AND user_id = $2)

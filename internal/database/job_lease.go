@@ -447,6 +447,17 @@ func (db *DB) CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome(
 	return AudioCompletionOutcome{Published: true, Audio: &committed}, nil
 }
 
+// settleFormattingAfterFailedAttempt ends a layout that was waiting when the
+// attempt began. The formatter only works on completed recordings, so after a
+// failed, stopped or rejected attempt nothing would finish it and the page
+// would keep showing formatting in progress. Keep an existing layout of the
+// kept transcript; otherwise offer layout again later.
+const settleFormattingAfterFailedAttempt = `formatting_status = CASE
+		WHEN formatting_status IN ('pending', 'processing') THEN
+			CASE WHEN btrim(COALESCE(formatted_transcript_text, ''), E' \t\n\r') <> '' THEN 'completed' ELSE 'none' END
+		ELSE formatting_status
+	END`
+
 // RejectAudioReplacementWithLease closes a retry whose candidate the worker
 // could not use (for example, no usable speech or a failed quality check)
 // while keeping the earlier transcript and its derivatives intact. It only
@@ -477,7 +488,8 @@ func rejectAudioReplacementTx(ctx context.Context, tx *sqlx.Tx, lease JobLease, 
 		SET status = 'failed',
 			processing_stage = 'failed',
 			processing_progress = 100,
-			error_message = $2
+			error_message = $2,
+			`+settleFormattingAfterFailedAttempt+`
 		WHERE id = $1 AND status IN ('pending', 'processing')
 		  AND btrim(transcript_text, E' \t\n\r') <> ''
 		RETURNING `+audioTranscriptionSelectColumns, audioID, reason)
@@ -550,7 +562,8 @@ func (db *DB) FailAudioTranscriptionAfterProcessingErrorWithLeaseSnapshot(
 					THEN TRIM($2) || ' Your earlier transcript was kept.'
 				ELSE $2
 			END,
-			processing_stage = 'failed', processing_progress = 100
+			processing_stage = 'failed', processing_progress = 100,
+			`+settleFormattingAfterFailedAttempt+`
 		WHERE id = $1
 		  AND status IN ('pending', 'processing')
 		RETURNING `+audioTranscriptionSelectColumns, id, message)
