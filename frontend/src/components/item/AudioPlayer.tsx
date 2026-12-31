@@ -12,9 +12,19 @@ export type AudioExpiredResult =
   | { status: 'refreshed'; url: string }
   | { status: 'failed' };
 
-// GetAudioPlaybackURL signs links for 60 minutes. Brief playback after a
-// refresh does not mean the same broken byte range is safe to fetch again.
-const PLAYBACK_LINK_LIFETIME_MS = 60 * 60 * 1000;
+// S3 signs for the configured duration. Measure from receipt so the device
+// clock need not agree with the server. Allow for signing and transfer time.
+function refreshDeadline(src: string) {
+  let seconds = 0;
+  try {
+    seconds = Number(new URL(src).searchParams.get('X-Amz-Expires'));
+  } catch {
+    // Relative and malformed sources use the default retry window.
+  }
+  const lifetime = Number.isInteger(seconds) && seconds >= 60 && seconds <= 604800 ? seconds : 3600;
+  return Date.now() + (lifetime - 5) * 1000;
+}
+
 const SPEEDS = [1, 1.25, 1.5, 2, 0.75];
 const BAR_SPACING_PX = 5;
 const TOUCH_SLOP_PX = 6;
@@ -37,7 +47,9 @@ export function AudioPlayer({ src, fallbackDuration, waveform, handleRef, onExpi
 }) {
   const audioRef = useRef<HTMLAudioElement>(null);
   const pendingSeekRef = useRef<PendingSeek | null>(null);
-  const nextRefreshAt = useRef(0);
+  const refreshed = useRef(false);
+  const expiresAt = useRef<number | null>(null);
+  useEffect(() => { expiresAt.current = refreshDeadline(src); }, [src]);
   const refreshInFlightRef = useRef(false);
   const surfaceRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{ startX: number; touch: boolean; moved: boolean } | null>(null);
@@ -78,12 +90,14 @@ export function AudioPlayer({ src, fallbackDuration, waveform, handleRef, onExpi
   async function handleAudioError() {
     const audio = audioRef.current;
     if (!audio || refreshInFlightRef.current) return;
-    // Aborts and decode errors cannot be fixed by signing another URL.
-    // Browsers report HTTP failures as network or unsupported source errors.
+    // A stale link can fail after metadata loads. At expiry, retry even a
+    // decode error. While fresh, allow just one network/source recovery,
+    // even if the replacement plays briefly before failing on the same bytes.
     const code = audio.error?.code;
-    const now = Date.now();
-    if (code !== 1 && code !== 3 && now >= nextRefreshAt.current) {
-      nextRefreshAt.current = now + PLAYBACK_LINK_LIFETIME_MS;
+    const stale = expiresAt.current !== null && Date.now() >= expiresAt.current;
+    if (code !== 1 && (stale || (code !== 3 && !refreshed.current))) {
+      refreshed.current = true;
+      expiresAt.current = refreshDeadline(src);
       refreshInFlightRef.current = true;
       // Save the seek before asking for a new source. Even a cached response
       // can deliver metadata before a React effect watching src would run.
@@ -94,7 +108,10 @@ export function AudioPlayer({ src, fallbackDuration, waveform, handleRef, onExpi
         if (result.status === 'refreshed' && result.url) {
           // S3 may sign the exact same URL twice in one second. A changed
           // src reloads automatically, an identical one needs an explicit load.
-          if (result.url === src) audio.load();
+          if (result.url === src) {
+            expiresAt.current = refreshDeadline(src);
+            audio.load();
+          }
           return;
         }
       } catch {

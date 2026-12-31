@@ -129,6 +129,49 @@ describe('AudioPlayer recovery and lifecycle regressions', () => {
     expect(onPlaybackError).toHaveBeenCalledOnce();
   });
 
+  it('recovers a decode error only after the signed link ages out, then bounds repeated errors', async () => {
+    dom = createTestDom();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    const src = 'https://example.test/audio.wav?X-Amz-Expires=120';
+    const renewed = 'https://example.test/audio.wav?X-Amz-Expires=300';
+    const onExpired = vi.fn(async (): Promise<AudioExpiredResult> => ({ status: 'refreshed', url: renewed }));
+    const onPlaybackError = vi.fn();
+    const props = { handleRef: { current: null }, onExpired, onPlaybackError };
+    await dom.render(createElement(AudioPlayer, { ...props, src }));
+    const audio = dom.container.querySelector('audio')!;
+    const error = { code: 3 };
+    Object.defineProperty(audio, 'error', { value: error });
+    const fail = () => act(async () => { audio.dispatchEvent(new Event('error')); });
+    now.mockReturnValue(121000);
+    await fail();
+    expect(onExpired).toHaveBeenCalledOnce();
+    expect(onPlaybackError).not.toHaveBeenCalled();
+    await dom.render(createElement(AudioPlayer, { ...props, src: renewed }));
+    now.mockReturnValue(241000);
+    error.code = 2;
+    await fail();
+    expect(onExpired).toHaveBeenCalledOnce();
+    expect(onPlaybackError).toHaveBeenCalledOnce();
+    now.mockReturnValue(421000);
+    await fail();
+    expect(onExpired).toHaveBeenCalledTimes(2);
+    await fail();
+    expect(onExpired).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not refresh an aborted request even after expiry', async () => {
+    dom = createTestDom();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    const src = 'https://example.test/audio.wav?X-Amz-Expires=60';
+    const onExpired = vi.fn(async (): Promise<AudioExpiredResult> => ({ status: 'refreshed', url: src }));
+    await dom.render(createElement(AudioPlayer, { src, handleRef: { current: null }, onExpired }));
+    const audio = dom.container.querySelector('audio')!;
+    Object.defineProperty(audio, 'error', { value: { code: 1 } });
+    now.mockReturnValue(61000);
+    await act(async () => { audio.dispatchEvent(new Event('error')); });
+    expect(onExpired).not.toHaveBeenCalled();
+  });
+
   it('allows one refresh per signed-link lifetime even if playing fires between errors', async () => {
     dom = createTestDom();
     const src = 'https://example.test/audio.wav';
