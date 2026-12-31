@@ -50,6 +50,14 @@ func revokeDeletedJobs(ctx context.Context, tx *sqlx.Tx, source, predicate strin
 	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.job_control','delete',true)`); err != nil {
 		return err
 	}
+	return revokeSourceJobs(ctx, tx, source, predicate, "Resource was deleted.", args...)
+}
+
+// Stop, Delete and transcript replacement all need the same lock sequence.
+// Callers set the transaction-local control action and bind the source ID first.
+func revokeSourceJobs(ctx context.Context, tx *sqlx.Tx, source, predicate, message string, args ...any) error {
+	messageArg := fmt.Sprintf("$%d", len(args)+1)
+	args = append(args, message)
 	// Lock the parent before taking the revocation snapshot. Admissions and
 	// publications that already hold it may add jobs while Delete is waiting.
 	// Workers lock their job first, so never wait on a job with the parent
@@ -70,7 +78,7 @@ func revokeDeletedJobs(ctx context.Context, tx *sqlx.Tx, source, predicate strin
   )
   UPDATE background_jobs
   SET status='failed',completed_at=NOW(),locked_by=NULL,locked_at=NULL,
-      lease_expires_at=NULL,lease_token=NULL,last_error='Resource was deleted.'
+      lease_expires_at=NULL,lease_token=NULL,last_error=`+messageArg+`
   WHERE id IN (SELECT id FROM targets)
   RETURNING job_type,payload`, args...)
 		if err == nil {

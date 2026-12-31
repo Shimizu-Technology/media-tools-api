@@ -69,14 +69,62 @@ func (db *DB) ListBackfillCandidates(ctx context.Context, kind, userID string) (
 	return rows, nil
 }
 
+// BackfillDispatch binds all scheduled child jobs to one dispatcher claim.
+type BackfillDispatch struct {
+	RunID string
+	Lease JobLease
+}
+
+func (db *DB) StartBackfillDispatch(ctx context.Context, d BackfillDispatch) (string, string, error) {
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		return "", "", err
+	}
+	defer tx.Rollback()
+	if _, err = lockJobLeaseTx(ctx, tx, d.Lease, "admin_backfill", d.RunID); err != nil {
+		return "", "", err
+	}
+	var kind, user string
+	if err = tx.QueryRowContext(ctx, `UPDATE backfill_runs SET dispatch_status='running' WHERE id=$1 RETURNING kind,COALESCE(user_id::text,'')`, d.RunID).Scan(&kind, &user); err != nil {
+		return "", "", err
+	}
+	if err = verifyJobLeaseActiveTx(ctx, tx, d.Lease); err != nil {
+		return "", "", err
+	}
+	return kind, user, tx.Commit()
+}
+
+func (db *DB) CompleteBackfillDispatch(ctx context.Context, d BackfillDispatch) error {
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = lockJobLeaseTx(ctx, tx, d.Lease, "admin_backfill", d.RunID); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE backfill_runs SET dispatch_status='completed' WHERE id=$1`, d.RunID); err != nil {
+		return err
+	}
+	if err = completeJobLeaseTx(ctx, tx, d.Lease); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // QueueBackfillCandidate rechecks under a row lock. The active-job unique index
 // and historical backfill key make concurrent requests/resumption idempotent.
-func (db *DB) QueueBackfillCandidate(ctx context.Context, kind, userID string, c BackfillCandidate, titleSource string, needsSummary bool, runIDs ...string) (bool, error) {
+func (db *DB) QueueBackfillCandidate(ctx context.Context, kind, userID string, c BackfillCandidate, titleSource string, needsSummary bool, dispatch *BackfillDispatch) (bool, error) {
 	tx, err := db.BeginTxx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
+	if dispatch != nil {
+		if _, err := lockJobLeaseTx(ctx, tx, dispatch.Lease, "admin_backfill", dispatch.RunID); err != nil {
+			return false, err
+		}
+	}
 	var ok bool
 	predicate := `status='completed' AND audio_s3_status='uploaded' AND audio_s3_key<>'' AND waveform IS NULL AND waveform_status IN ('','pending')`
 	args := []any{c.ID}
@@ -153,8 +201,11 @@ func (db *DB) QueueBackfillCandidate(ctx context.Context, kind, userID string, c
 	if err != nil {
 		return false, err
 	}
-	if len(runIDs) > 0 && runIDs[0] != "" {
-		if _, err = tx.ExecContext(ctx, `INSERT INTO backfill_run_jobs(run_id,job_id) VALUES($1::uuid,$2::uuid)`, runIDs[0], jobID); err != nil {
+	if dispatch != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO backfill_run_jobs(run_id,job_id) VALUES($1::uuid,$2::uuid)`, dispatch.RunID, jobID); err != nil {
+			return false, err
+		}
+		if err := verifyJobLeaseActiveTx(ctx, tx, dispatch.Lease); err != nil {
 			return false, err
 		}
 	}

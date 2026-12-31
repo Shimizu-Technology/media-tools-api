@@ -322,9 +322,9 @@ func TestStopProcessingKeepsAudioAndPriorResultsAndFencesLateWork(t *testing.T) 
 			summary_text = 'Earlier usable summary', summary_status = 'completed'
 		WHERE id = $1`, id, userID)))
 	startMS, endMS := int64(0), int64(2000)
-	must(db.ReplaceMediaSegments(ctx, "audio", id, []models.MediaSegment{
+	must(db.EnsureLegacyMediaSegments(ctx, "audio", id, "Earlier usable transcript", []models.MediaSegment{
 		{StartMS: &startMS, EndMS: &endMS, Text: "Earlier usable transcript"},
-	}))
+	}, nil))
 
 	// Start an explicit retry.
 	retryReq := &models.AudioTranscription{

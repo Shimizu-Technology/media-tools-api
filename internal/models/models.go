@@ -41,15 +41,16 @@ type Transcript struct {
 
 // Batch represents a group of transcript extraction requests.
 type Batch struct {
-	ID             string           `json:"id" db:"id"`
-	Status         TranscriptStatus `json:"status" db:"status"`
-	TotalCount     int              `json:"total_count" db:"total_count"`
-	CompletedCount int              `json:"completed_count" db:"completed_count"`
-	FailedCount    int              `json:"failed_count" db:"failed_count"`
-	UserID         *string          `json:"user_id,omitempty" db:"user_id"`
-	APIKeyID       *string          `json:"api_key_id,omitempty" db:"api_key_id"`
-	CreatedAt      time.Time        `json:"created_at" db:"created_at"`
-	UpdatedAt      time.Time        `json:"updated_at" db:"updated_at"`
+	CompletionClaimed bool             `json:"-" db:"completion_claimed"`
+	ID                string           `json:"id" db:"id"`
+	Status            TranscriptStatus `json:"status" db:"status"`
+	TotalCount        int              `json:"total_count" db:"total_count"`
+	CompletedCount    int              `json:"completed_count" db:"completed_count"`
+	FailedCount       int              `json:"failed_count" db:"failed_count"`
+	UserID            *string          `json:"user_id,omitempty" db:"user_id"`
+	APIKeyID          *string          `json:"api_key_id,omitempty" db:"api_key_id"`
+	CreatedAt         time.Time        `json:"created_at" db:"created_at"`
+	UpdatedAt         time.Time        `json:"updated_at" db:"updated_at"`
 }
 
 // Summary represents an AI-generated summary of a transcript.

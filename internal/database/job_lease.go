@@ -287,6 +287,21 @@ func (db *DB) CompleteAudioTranscriptionWithSegmentsWithLease(
 		return false, err
 	}
 
+	// A live formatter or automatic title job may still hold the previous
+	// words. Retire its claim before publishing the new source, so its late
+	// writes fail and the unique active-job index admits a fresh derivative.
+	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.job_control','cancel',true)`); err != nil {
+		return false, err
+	}
+	if err := revokeSourceJobs(ctx, tx, "audio_transcriptions",
+		`resource_id=$1 AND job_type IN ('audio_transcript_formatting','audio_summary')`,
+		"Transcript was replaced.", audio.ID); err != nil {
+		return false, fmt.Errorf("retire previous transcript jobs: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.job_control','',true)`); err != nil {
+		return false, err
+	}
+
 	result, err := tx.ExecContext(ctx, `
 		UPDATE audio_transcriptions
 		SET duration = $2, language = $3, transcript_text = $4, word_count = $5,

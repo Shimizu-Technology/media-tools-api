@@ -99,7 +99,7 @@ func TestReviewOrphanedWaveformPendingIsResumable(t *testing.T) {
 		t.Fatal("orphaned pending row not eligible")
 	}
 	for attempt := 0; attempt < 2; attempt++ {
-		queued, err := db.QueueBackfillCandidate(ctx, "waveforms", "", *candidate, "", false)
+		queued, err := db.QueueBackfillCandidate(ctx, "waveforms", "", *candidate, "", false, nil)
 		if err != nil || queued != (attempt == 0) {
 			t.Fatalf("resumption %v %v", queued, err)
 		}

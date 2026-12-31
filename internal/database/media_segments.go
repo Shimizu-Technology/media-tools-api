@@ -26,24 +26,65 @@ func validMediaItemType(itemType string) bool {
 	}
 }
 
-// ReplaceMediaSegments atomically replaces an item's source evidence.
-func (db *DB) ReplaceMediaSegments(ctx context.Context, itemType, itemID string, segments []models.MediaSegment) error {
-	if !validMediaItemType(itemType) {
-		return fmt.Errorf("unsupported media item type %q", itemType)
-	}
+// EnsureLegacyMediaSegments fills an empty legacy item only. Both a
+// foreground chat and a summary worker can observe the same missing evidence.
+// Serialize on the real parent, then check the text and existing segments
+// again so a late request cannot restore deleted or superseded content.
+func (db *DB) EnsureLegacyMediaSegments(ctx context.Context, itemType, itemID, text string, segments []models.MediaSegment, claim *JobLease) error {
 	tx, err := db.BeginTxx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("begin media segment replacement: %w", err)
+		return err
 	}
 	defer tx.Rollback()
 
-	if err := replaceMediaSegmentsTx(ctx, tx, itemType, itemID, segments); err != nil {
+	if claim != nil {
+		kind, id := "audio_summary", itemID
+		if itemType == "transcript" {
+			kind = "summary_generation"
+			err := tx.GetContext(ctx, &id, `SELECT s.id FROM summaries s JOIN background_jobs j ON j.resource_id=s.id WHERE j.id=$1 AND s.transcript_id=$2`, claim.JobID, itemID)
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrJobLeaseLost
+			}
+			if err != nil {
+				return err
+			}
+		} else if itemType != "audio" {
+			return ErrJobLeaseLost
+		}
+		if _, err := lockJobLeaseTx(ctx, tx, *claim, kind, id); err != nil {
+			return err
+		}
+	}
+	var query string
+	switch itemType {
+	case "audio":
+		query = `SELECT 1 FROM audio_transcriptions WHERE id=$1 AND transcript_text=$2 FOR UPDATE`
+	case "transcript":
+		query = `SELECT 1 FROM transcripts WHERE id=$1 AND transcript_text=$2 FOR UPDATE`
+	case "pdf":
+		query = `SELECT 1 FROM pdf_extractions WHERE id=$1 AND text_content=$2 FOR UPDATE`
+	default:
+		return fmt.Errorf("unsupported media item type %q", itemType)
+	}
+	var parent int
+	if err := tx.GetContext(ctx, &parent, query, itemID, text); err != nil {
+		return fmt.Errorf("legacy evidence source unavailable: %w", err)
+	}
+	var exists bool
+	if err := tx.GetContext(ctx, &exists, `SELECT EXISTS(SELECT FROM media_segments WHERE item_type=$1 AND item_id=$2)`, itemType, itemID); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit media segment replacement: %w", err)
+	if !exists {
+		if err := replaceMediaSegmentsTx(ctx, tx, itemType, itemID, segments); err != nil {
+			return err
+		}
 	}
-	return nil
+	if claim != nil {
+		if err := verifyJobLeaseActiveTx(ctx, tx, *claim); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func replaceMediaSegmentsTx(ctx context.Context, tx *sqlx.Tx, itemType, itemID string, segments []models.MediaSegment) error {

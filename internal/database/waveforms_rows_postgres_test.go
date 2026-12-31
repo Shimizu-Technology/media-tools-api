@@ -178,7 +178,7 @@ func TestBackfillStrictOwnershipAndIdempotency(t *testing.T) {
 		t.Fatalf("library ownership=%+v %d %v", rows, total, err)
 	}
 	for attempt := 0; attempt < 2; attempt++ {
-		queued, err := db.QueueBackfillCandidate(ctx, "enrichment", user, candidates[0], "", true)
+		queued, err := db.QueueBackfillCandidate(ctx, "enrichment", user, candidates[0], "", true, nil)
 		if err != nil || queued != (attempt == 0) {
 			t.Fatalf("attempt=%d queued=%v err=%v", attempt, queued, err)
 		}

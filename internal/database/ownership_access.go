@@ -188,28 +188,13 @@ func (db *DB) CancelAudioTranscriptionForActor(ctx context.Context, id string, u
 	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.job_control', 'cancel', true)`); err != nil {
 		return nil, fmt.Errorf("configure cancel control: %w", err)
 	}
-	// Revoke active audio_transcription job ownership FIRST (canonical lock order)
-	// so any running worker immediately loses its lease and cannot publish later.
-	// Accepted audio storage and prior usable transcript/summary/segments remain intact.
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE background_jobs
-		SET status = 'failed',
-			completed_at = NOW(),
-			locked_by = NULL,
-			locked_at = NULL,
-			lease_expires_at = NULL,
-			lease_token = NULL,
-			last_error = $4
-		WHERE resource_id = $1
-		  AND job_type = 'audio_transcription'
-		  AND status IN ('queued', 'running')
-		  AND EXISTS (
-			SELECT 1 FROM audio_transcriptions
-			WHERE id = $1
-			  AND status IN ('pending', 'processing')
-			  AND (($2::uuid IS NOT NULL AND user_id = $2)
-			    OR ($3::uuid IS NOT NULL AND api_key_id = $3))
-		  )`, id, userID, apiKeyID, message); err != nil {
+	// Take a fresh job snapshot after the source lock. Retry may have
+	// committed an outbox row while Stop was waiting for that lock.
+	if err := revokeSourceJobs(ctx, tx, "audio_transcriptions", `
+		resource_id=$1 AND job_type='audio_transcription' AND EXISTS (
+			SELECT 1 FROM audio_transcriptions WHERE id=$1 AND status IN ('pending','processing')
+			  AND (($2::uuid IS NOT NULL AND user_id=$2) OR ($3::uuid IS NOT NULL AND api_key_id=$3))
+		)`, message, id, userID, apiKeyID); err != nil {
 		return nil, fmt.Errorf("revoke audio transcription job on cancel: %w", err)
 	}
 

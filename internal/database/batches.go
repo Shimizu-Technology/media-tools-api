@@ -7,6 +7,8 @@ package database
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
@@ -65,36 +67,61 @@ func (db *DB) CreateTranscriptWithBatch(ctx context.Context, t *models.Transcrip
 	).Scan(&t.ID, &t.CreatedAt, &t.UpdatedAt)
 }
 
-// UpdateBatchCounts recalculates the batch's progress counters by querying
-// the actual transcript statuses. This is more reliable than incrementing
-// counters — if a worker crashes mid-update, the counts self-heal on the
-// next check.
-//
-// Go Pattern: Using a subquery to count statuses in one round-trip instead
-// of multiple queries. The CASE/WHEN pattern is PostgreSQL's equivalent of
-// a conditional count.
+// Reads refresh the counters but never consume the completion notification.
 func (db *DB) UpdateBatchCounts(ctx context.Context, batchID string) error {
-	query := `
-		UPDATE batches SET
-			completed_count = (SELECT COUNT(*) FROM transcripts WHERE batch_id = $1 AND status = 'completed'),
-			failed_count = (SELECT COUNT(*) FROM transcripts WHERE batch_id = $1 AND status = 'failed'),
-			status = CASE
-				WHEN (SELECT COUNT(*) FROM transcripts WHERE batch_id = $1 AND status IN ('pending', 'processing')) = 0
-					AND (SELECT COUNT(*) FROM transcripts WHERE batch_id = $1 AND status = 'failed') > 0
-					AND (SELECT COUNT(*) FROM transcripts WHERE batch_id = $1 AND status = 'completed') = 0
-				THEN 'failed'
-				WHEN (SELECT COUNT(*) FROM transcripts WHERE batch_id = $1 AND status IN ('pending', 'processing')) = 0
-				THEN 'completed'
-				ELSE 'processing'
-			END,
-			updated_at = NOW()
-		WHERE id = $1`
+	_, err := db.refreshBatch(ctx, batchID, false)
+	return err
+}
 
-	_, err := db.ExecContext(ctx, query, batchID)
+// ClaimBatchCompletion returns the payload to exactly one finishing worker.
+// Readers may already have advanced the status, so status alone cannot decide
+// which worker owns the notification.
+func (db *DB) ClaimBatchCompletion(ctx context.Context, batchID string) (*models.Batch, error) {
+	return db.refreshBatch(ctx, batchID, true)
+}
+
+func (db *DB) refreshBatch(ctx context.Context, batchID string, notify bool) (*models.Batch, error) {
+	tx, err := db.BeginTxx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("failed to update batch counts: %w", err)
+		return nil, err
 	}
-	return nil
+	defer tx.Rollback()
+	// Use a fresh snapshot after the lock, so a slower count cannot regress
+	// a completed batch to processing.
+	var id string
+	if err = tx.GetContext(ctx, &id, `SELECT id FROM batches WHERE id=$1 FOR UPDATE`, batchID); err != nil {
+		return nil, err
+	}
+	_, err = tx.ExecContext(ctx, `WITH totals AS (
+		SELECT count(*) FILTER (WHERE status='completed') AS done,
+		       count(*) FILTER (WHERE status='failed') AS failed,
+		       count(*) FILTER (WHERE status IN ('pending','processing')) AS active
+		FROM transcripts WHERE batch_id=$1
+	)
+	UPDATE batches SET completed_count=totals.done,failed_count=totals.failed,
+		status=CASE WHEN totals.active>0 THEN 'processing'
+		            WHEN totals.failed>0 AND totals.done=0 THEN 'failed'
+		            ELSE 'completed' END,
+		updated_at=NOW() FROM totals WHERE id=$1`, batchID)
+	if err != nil {
+		return nil, fmt.Errorf("update batch counts: %w", err)
+	}
+	var batch *models.Batch
+	if notify {
+		var b models.Batch
+		err = tx.GetContext(ctx, &b, `UPDATE batches SET completion_claimed=true
+			WHERE id=$1 AND status='completed' AND completed_count>0 AND NOT completion_claimed
+			RETURNING *`, batchID)
+		if err == nil {
+			batch = &b
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	return batch, nil
 }
 
 // GetBatchForActor retrieves a batch only when it belongs to the authenticated actor.

@@ -19,7 +19,9 @@ Media Tools enforces single-owner control for durable background processing atte
    - Heartbeat loss (`ErrJobLeaseLost`) cancels the in-flight request context. A request already sent may still be billed. A heartbeat that observes a completed job cannot cancel the remaining batch bookkeeping or failure notification.
    - `CompleteAudioTranscriptionWithSegmentsWithLease`, `CompleteTranscriptWithSegmentsWithLease`, and `CompleteAudioWaveformWithLease` publish results, swap evidence, schedule derivative jobs, and mark `background_jobs` `completed` in a single atomic transaction.
    - Each attempt downloads and transcodes in its own temporary directory. Losing a lease preserves any shared local input. A successful publication wakes consumers of jobs already queued in the transaction.
-   - Completion and failure webhooks fire only after commit by the caller that actually transitioned the row, preventing duplicate notifications.
+   - Completion and failure webhooks follow a committed transition. For a batch, a worker locks the batch, recounts after acquiring the lock, then claims the completion event with `batches.completion_claimed`. Concurrent status reads can refresh counts without consuming this claim. This prevents duplicate scheduling. A crash between the claim and webhook enqueue can still lose a notification.
+   - Summary workers check their claim before filling missing evidence. All legacy evidence writers lock the parent, compare the current text and insert only if the item still has no evidence. A late summary cannot repopulate a deleted item or replace timestamps.
+   - Backfill dispatchers check their claim when starting, when scheduling each child and when completing the run. Run completion and job completion share one commit.
 
 3. **Database-level fencing triggers (mixed-version protection)**:
    - `enforce_background_job_lease` (`BEFORE INSERT OR UPDATE ON background_jobs`): rejects heartbeats, completions, failures, or requeues against expired leases (`lease_expires_at <= clock_timestamp()`), rejects token mismatches, and ensures every claim/reclaim gets a fresh `lease_token`.
@@ -29,7 +31,7 @@ Media Tools enforces single-owner control for durable background processing atte
 
 4. **Cancellation & Deletion Precedence**:
    - `CancelAudioTranscriptionForActor` atomically revokes active `audio_transcription` `background_jobs` rows and marks the audio item `failed` while preserving accepted audio storage (`audio_s3_key`) and prior usable results (`transcript_text`, `summary_text`, `media_segments`, `transcript_chat_sessions`).
-   - Deletion locks the parent before reading the job list, so it sees work committed while waiting for that lock. If a worker holds a job, deletion releases the parent and retries for a bounded time. This prevents a lock cycle.
+   - Stop and Delete lock the parent before reading the job list, so they see work committed while waiting for that lock. Transcript publication uses the same sequence to retire earlier formatting and summary jobs before creating new ones. If a worker holds a target job, the transaction releases the parent and retries for a bounded time. This prevents a lock cycle.
    - `DeleteAudioTranscriptionForActor`, `DeleteAudioTranscription`, `DeleteTranscriptForActor`, and `DeleteTranscript` atomically revoke all active `background_jobs` rows for the resource before deleting segments and the resource row.
 
 ## Safe Deployment & Rollback Boundaries
@@ -57,5 +59,5 @@ Migration 061 requires a maintenance window and separate production schema appro
 The #176 binary declines to start against a newer schema. Never roll back only the binary while version 61 is active.
 
 1. Keep admission closed, stop automatic restarts of version 61, and drain or stop all consumers. Check for in-flight dispatch and reconcile uncertain charges before restarting.
-2. With schema rollback authorization, use the migration runner to step down exactly one migration to version 60. Verify the version is clean. This removes the processing triggers, lease tokens, usage reference counts and source revision counter. Retain the job history, audio, transcripts, and usage totals.
+2. With schema rollback authorization, use the migration runner to step down exactly one migration to version 60. Verify the version is clean. This removes the processing triggers, lease tokens, usage reference counts, batch notification claim and source revision counter. Retain the job history, audio, transcripts, and usage totals.
 3. Start the verified #176 build, confirm readiness and worker inventory, and reopen admission. Never roll back below the #174 cutoff protections.

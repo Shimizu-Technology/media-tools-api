@@ -25,3 +25,5 @@ ALTER TABLE account_transcription_usage
 
 ALTER TABLE background_jobs
     DROP COLUMN IF EXISTS lease_token;
+
+ALTER TABLE batches DROP COLUMN IF EXISTS completion_claimed;

@@ -239,7 +239,7 @@ func (h *Handler) postChatResponse(c *gin.Context, target *chatTarget, req model
 	if len(segments) == 0 {
 		legacy := evidenceservice.ChunkText(target.Text, 1_200)
 		if len(legacy) > 0 {
-			if err := h.DB.ReplaceMediaSegments(c.Request.Context(), target.ItemType, target.ItemID, legacy); err != nil {
+			if err := h.DB.EnsureLegacyMediaSegments(c.Request.Context(), target.ItemType, target.ItemID, target.Text, legacy, nil); err != nil {
 				log.Printf("Legacy evidence backfill failed (%s:%s): %v", target.ItemType, target.ItemID, err)
 			} else {
 				segments, _ = h.DB.SearchMediaSegments(

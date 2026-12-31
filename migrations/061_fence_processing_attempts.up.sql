@@ -3,6 +3,10 @@
 -- a running attempt and its retry delay. Drain every job type before upgrade.
 -- Older writers of other media and enrichment fields lack these checks.
 
+-- Several workers can finish a batch together. A status read may also
+-- refresh the counters, but only one worker can claim the completion event.
+ALTER TABLE batches ADD COLUMN IF NOT EXISTS completion_claimed BOOLEAN NOT NULL DEFAULT FALSE;
+
 ALTER TABLE background_jobs
     ADD COLUMN IF NOT EXISTS lease_token UUID;
 

@@ -10,7 +10,11 @@ import (
 
 // RunBackfill reuses AudioSummaryPayload/Automatic and the normal worker path.
 // Dry runs perform only SELECTs, including no job, usage or state writes.
-func (p *Pool) RunBackfill(ctx context.Context, kind, userID string, dryRun bool, runIDs ...string) (database.BackfillResult, error) {
+func (p *Pool) RunBackfill(ctx context.Context, kind, userID string, dryRun bool) (database.BackfillResult, error) {
+	return p.runBackfill(ctx, kind, userID, dryRun, nil)
+}
+
+func (p *Pool) runBackfill(ctx context.Context, kind, userID string, dryRun bool, dispatch *database.BackfillDispatch) (database.BackfillResult, error) {
 	result := database.BackfillResult{Kind: kind, DryRun: dryRun, TitleNames: []string{}}
 	candidates, err := p.db.ListBackfillCandidates(ctx, kind, userID)
 	if err != nil {
@@ -44,7 +48,7 @@ func (p *Pool) RunBackfill(ctx context.Context, kind, userID string, dryRun bool
 		if dryRun {
 			continue
 		}
-		queued, err := p.db.QueueBackfillCandidate(ctx, kind, userID, candidate, title, summary, runIDs...)
+		queued, err := p.db.QueueBackfillCandidate(ctx, kind, userID, candidate, title, summary, dispatch)
 		if err != nil {
 			p.Wake()
 			return result, err
@@ -60,16 +64,21 @@ func (p *Pool) RunBackfill(ctx context.Context, kind, userID string, dryRun bool
 }
 
 func (p *Pool) processBackfill(job Job) error {
-	var kind, user string
-	if err := p.db.QueryRowContext(p.ctx, `UPDATE backfill_runs SET dispatch_status='running' WHERE id=$1 RETURNING kind,COALESCE(user_id::text,'')`, job.ID).Scan(&kind, &user); err != nil {
+	ctx := job.context(p.ctx)
+	dispatch := database.BackfillDispatch{RunID: job.ID, Lease: job.lease()}
+	kind, user, err := p.db.StartBackfillDispatch(ctx, dispatch)
+	if err != nil {
 		return &retryableJobError{err: err, delay: 5 * time.Second}
 	}
 	if kind == "enrichment" && user == "" {
 		return fmt.Errorf("backfill account no longer exists")
 	}
-	if _, err := p.RunBackfill(p.ctx, kind, user, false, job.ID); err != nil {
+	if _, err := p.runBackfill(ctx, kind, user, false, &dispatch); err != nil {
 		return &retryableJobError{err: err, delay: 5 * time.Second}
 	}
-	_, err := p.db.ExecContext(p.ctx, `UPDATE backfill_runs SET dispatch_status='completed' WHERE id=$1`, job.ID)
-	return err
+	if err := p.db.CompleteBackfillDispatch(ctx, dispatch); err != nil {
+		return err
+	}
+	job.markClosed()
+	return nil
 }

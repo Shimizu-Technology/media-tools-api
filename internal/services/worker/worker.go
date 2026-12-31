@@ -1186,22 +1186,26 @@ func (p *Pool) processTranscript(job Job) error {
 
 	p.NotifyWebhook("transcript.completed", t.UserID, t.APIKeyID, t) // MTA-18
 
-	if t.BatchID != nil {
-		// A heartbeat can observe the committed job before markClosed.
-		// Finish the batch bookkeeping independently of that claim.
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		if err := p.db.UpdateBatchCounts(ctx, *t.BatchID); err != nil {
-			log.Printf("⚠️  Failed to update batch counts for %s: %v", *t.BatchID, err)
-		}
-		// Check if batch completed
-		batch, batchErr := p.db.GetBatch(ctx, *t.BatchID)
-		if batchErr == nil && batch.Status == models.StatusCompleted {
-			p.NotifyWebhook("batch.completed", batch.UserID, batch.APIKeyID, batch)
-		}
-	}
-
+	p.finishBatch(ctx, t.BatchID)
 	return nil
+}
+
+// Success and failure can both be the last member of a mixed batch. Claim
+// once, independently of any heartbeat that noticed the committed member.
+func (p *Pool) finishBatch(ctx context.Context, batchID *string) {
+	if batchID == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	batch, err := p.db.ClaimBatchCompletion(ctx, *batchID)
+	if err != nil {
+		log.Printf("Failed to update batch counts for %s: %v", *batchID, err)
+		return
+	}
+	if batch != nil {
+		p.NotifyWebhook("batch.completed", batch.UserID, batch.APIKeyID, batch)
+	}
 }
 
 func (p *Pool) notifyTranscriptFailure(ctx context.Context, id string) {
@@ -1211,11 +1215,7 @@ func (p *Pool) notifyTranscriptFailure(ctx context.Context, id string) {
 		return
 	}
 	p.NotifyWebhook("transcript.failed", t.UserID, t.APIKeyID, t)
-	if t.BatchID != nil {
-		if err := p.db.UpdateBatchCounts(ctx, *t.BatchID); err != nil {
-			log.Printf("⚠️  Failed to update batch counts for %s: %v", *t.BatchID, err)
-		}
-	}
+	p.finishBatch(ctx, t.BatchID)
 }
 
 // A worker may have saved a terminal result but exited before closing the
@@ -1288,7 +1288,7 @@ func (p *Pool) processSummary(job Job) error {
 		ContentType: payload.ContentType,
 	}
 
-	segments, err := p.ensureMediaSegments(ctx, "transcript", t.ID, t.Title, t.TranscriptText)
+	segments, err := p.ensureMediaSegments(ctx, job.lease(), "transcript", t.ID, t.Title, t.TranscriptText)
 	if err != nil {
 		return fmt.Errorf("load transcript evidence: %w", err)
 	}
@@ -1439,7 +1439,7 @@ func (p *Pool) processAudioSummary(job Job) (retErr error) {
 		return fmt.Errorf("mark audio summary processing: %w", err)
 	}
 
-	segments, err := p.ensureMediaSegments(ctx, "audio", at.ID, at.OriginalName, at.TranscriptText)
+	segments, err := p.ensureMediaSegments(ctx, job.lease(), "audio", at.ID, at.OriginalName, at.TranscriptText)
 	if err != nil {
 		return fmt.Errorf("load audio evidence: %w", err)
 	}
@@ -1538,7 +1538,7 @@ func (p *Pool) generateAudioTitle(ctx context.Context, job Job, at *models.Audio
 }
 
 func (p *Pool) ensureMediaSegments(
-	ctx context.Context,
+	ctx context.Context, lease database.JobLease,
 	itemType, itemID, itemTitle, text string,
 ) ([]models.MediaSegment, error) {
 	segments, err := p.db.ListMediaSegments(ctx, itemType, itemID)
@@ -1552,7 +1552,7 @@ func (p *Pool) ensureMediaSegments(
 	if len(legacy) == 0 {
 		return nil, fmt.Errorf("no evidence could be created for %s", itemTitle)
 	}
-	if err := p.db.ReplaceMediaSegments(ctx, itemType, itemID, legacy); err != nil {
+	if err := p.db.EnsureLegacyMediaSegments(ctx, itemType, itemID, text, legacy, &lease); err != nil {
 		return nil, err
 	}
 	return p.db.ListMediaSegments(ctx, itemType, itemID)
