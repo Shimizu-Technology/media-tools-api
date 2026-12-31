@@ -113,17 +113,29 @@ func DecoratePartialDisplayTitle(baseTitle string) string {
 	return partialDisplayTaggedLabel + " " + trimmed
 }
 
-// StripServerPartialDecoration removes at most one server-injected partial display
-// prefix. Plain user-typed text—even if visually identical to "[Partial transcript]"—
-// is never stripped. Works even after a partial recording has been repaired.
+// StripServerPartialDecoration removes one compatibility label even if an
+// older editor inserted text before it. Never strip plain user wording or
+// individual joiners, which can be meaningful in a person's language.
 func StripServerPartialDecoration(input string) (string, bool) {
 	trimmed := strings.TrimSpace(input)
-	if !strings.HasPrefix(trimmed, partialDisplayTaggedLabel) {
-		return trimmed, false
+	for _, label := range []string{
+		partialDisplayTaggedLabel,
+		partialDisplaySentinelStart + PartialDisplayVisibleLabel,
+		PartialDisplayVisibleLabel + partialDisplaySentinelEnd,
+		// Deleting the visible label can also remove its final grapheme's
+		// non-joiner. Match the longer sequences before their prefixes.
+		partialDisplaySentinelStart + partialDisplaySentinelEnd,
+		partialDisplaySentinelStart + "\u2060",
+	} {
+		if before, after, found := strings.Cut(trimmed, label); found {
+			// The display label includes one trailing separator.
+			return strings.TrimSpace(before + strings.TrimPrefix(after, " ")), true
+		}
 	}
-	rest := strings.TrimPrefix(trimmed, partialDisplayTaggedLabel)
-	rest = strings.TrimSpace(rest)
-	return rest, true
+	// If the user edited the words inside the markers, keep the edit.
+	cleaned := strings.Replace(trimmed, partialDisplaySentinelStart, "", 1)
+	cleaned = strings.Replace(cleaned, partialDisplaySentinelEnd, "", 1)
+	return strings.TrimSpace(cleaned), cleaned != trimmed
 }
 
 // FormatRangeClock formats seconds as M:SS or H:MM:SS for human-readable range notices.
@@ -149,10 +161,13 @@ func (a AudioTranscription) EffectiveCoverage() TranscriptCoverage {
 // CompatibilityDisplayTitle returns the decorated display title when the recording
 // is partial, or empty string otherwise so non-partial payloads stay unchanged.
 func (a AudioTranscription) CompatibilityDisplayTitle() string {
-	cov := a.EffectiveCoverage()
-	if !cov.IsPartial {
+	if !a.EffectiveCoverage().IsPartial {
 		return ""
 	}
+	return a.partialDisplayTitle()
+}
+
+func (a AudioTranscription) partialDisplayTitle() string {
 	base := strings.TrimSpace(a.OriginalName)
 	if base == "" {
 		base = strings.TrimSpace(a.Filename)
@@ -169,7 +184,7 @@ func (a AudioTranscription) MarshalJSON() ([]byte, error) {
 	cov := a.EffectiveCoverage()
 	out.Coverage = &cov
 	if cov.IsPartial {
-		out.Title = a.CompatibilityDisplayTitle()
+		out.Title = a.partialDisplayTitle()
 	} else {
 		out.Title = ""
 	}
@@ -185,7 +200,11 @@ func (li *LibraryItem) ApplyAudioCoverage() {
 	if li == nil || li.ItemType != "audio" {
 		return
 	}
-	cov := BuildTranscriptCoverage(li.ID, li.Status, li.QualityWarning, li.OmittedRanges)
+	status := li.AudioStatus
+	if status == "" {
+		status = li.Status
+	}
+	cov := BuildTranscriptCoverage(li.ID, status, li.QualityWarning, li.OmittedRanges)
 	li.Coverage = &cov
 	li.CanonicalTitle = li.Title
 	if cov.IsPartial {

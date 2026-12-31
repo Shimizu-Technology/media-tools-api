@@ -2241,16 +2241,19 @@ paths:
     patch:
       tags: [Audio]
       summary: Rename an audio transcription
-      description: Updates the canonical stored original_name. Updated clients should send canonical_name (in addition to or instead of name) to store the exact title verbatim. Legacy clients sending only name have at most one server-injected partial display decoration stripped while preserving plain user-typed lookalike text.
+      description: Updates the canonical stored original_name. Updated clients should send canonical_name (in addition to or instead of name) to store the title after trimming outer whitespace. Legacy clients sending only name have at most one server-injected partial display decoration stripped while preserving plain user-typed lookalike text.
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
+              anyOf:
+                - required: [name]
+                - required: [canonical_name]
               properties:
-                name: {type: string, minLength: 1, maxLength: 500}
-                canonical_name: {type: string, minLength: 1, maxLength: 500, description: Explicit canonical title from updated clients; stored verbatim without legacy decoration stripping.}
+                name: {type: string, minLength: 1, description: Legacy title. Maximum 500 characters after removing one tagged display label and trimming outer whitespace.}
+                canonical_name: {type: string, minLength: 1, maxLength: 500, description: Explicit title. Takes precedence over name and preserves the text inside outer whitespace.}
       responses:
         "200":
           description: Audio transcription updated

@@ -252,3 +252,30 @@ func TestPreviousClientSyntheticFixturesA3FFFC1(t *testing.T) {
 		})
 	}
 }
+
+// The previous iOS export sheet builds local files from displayTitle. Its
+// filenames and headings include the warning but the raw text does not.
+func TestLegacyIOSExportUsesDisplayTitle(t *testing.T) {
+	item := AudioTranscription{OriginalName: "Project/Review", QualityWarning: "Gap", TranscriptText: "Original words"}
+	raw, err := json.Marshal(item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var detail legacyIOSAudioDetail
+	if err := json.Unmarshal(raw, &detail); err != nil {
+		t.Fatal(err)
+	}
+	title := detail.displayTitle()
+	filename := strings.Map(func(r rune) rune {
+		if strings.ContainsRune("/\\:?%*|\"<>", r) {
+			return '-'
+		}
+		return r
+	}, title)
+	if filename != partialDisplayTaggedLabel+" Project-Review" || title != partialDisplayTaggedLabel+" Project/Review" {
+		t.Fatalf("unexpected legacy filename %q or export title %q", filename, title)
+	}
+	if detail.TranscriptText == nil || *detail.TranscriptText != item.TranscriptText || detail.OriginalName == nil || *detail.OriginalName != item.OriginalName {
+		t.Fatal("export changed canonical title or transcript")
+	}
+}

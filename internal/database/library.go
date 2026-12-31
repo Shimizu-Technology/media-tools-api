@@ -171,22 +171,25 @@ func libraryPageQuery(sortDir string) string {
  SELECT ` + libraryItemColumns + ` FROM filtered ORDER BY created_at ` + sortDir + `, id ` + sortDir + ` LIMIT $10 OFFSET $11
  ) SELECT page.*,
  CASE page.item_type
- WHEN 'audio' THEN (SELECT left(COALESCE(NULLIF(btrim(a.summary_text),''),a.transcript_text),4096) FROM audio_transcriptions a WHERE a.id=page.id)
+ WHEN 'audio' THEN left(COALESCE(NULLIF(btrim(a.summary_text),''),a.transcript_text),4096)
  WHEN 'pdf' THEN (SELECT left(p.text_content,4096) FROM pdf_extractions p WHERE p.id=page.id)
  ELSE (SELECT left(COALESCE(NULLIF(btrim((SELECT s.summary_text FROM summaries s WHERE s.transcript_id=t.id AND s.status='completed' ORDER BY s.created_at DESC LIMIT 1)),''),t.transcript_text),4096) FROM transcripts t WHERE t.id=page.id)
  END AS excerpt,
  CASE page.item_type
- WHEN 'audio' THEN (SELECT left(a.transcript_text,4096) FROM audio_transcriptions a WHERE a.id=page.id)
+ WHEN 'audio' THEN left(a.transcript_text,4096)
  WHEN 'youtube' THEN (SELECT left(t.transcript_text,4096) FROM transcripts t WHERE t.id=page.id)
  ELSE '' END AS excerpt_fallback,
- COALESCE((SELECT a.quality_warning FROM audio_transcriptions a WHERE page.item_type='audio' AND a.id=page.id),'') AS quality_warning,
- COALESCE((SELECT a.omitted_ranges FROM audio_transcriptions a WHERE page.item_type='audio' AND a.id=page.id),'[]'::jsonb) AS omitted_ranges,
- COALESCE((SELECT a.waveform::text FROM audio_transcriptions a WHERE page.item_type='audio' AND a.id=page.id),'')::bytea AS waveform,
+ COALESCE(a.status::text,'') AS audio_status,
+ COALESCE(a.quality_warning,'') AS quality_warning,
+ COALESCE(a.omitted_ranges,'[]'::jsonb) AS omitted_ranges,
+ COALESCE(a.waveform::text,'')::bytea AS waveform,
  COALESCE((SELECT jsonb_agg(jsonb_build_object('id',c.id,'name',c.name,'color',c.color) ORDER BY c.created_at,c.id)
  FROM collection_items ci JOIN collections c ON c.id=ci.collection_id
  WHERE ci.item_id=page.id AND ci.item_type=CASE WHEN page.item_type='youtube' THEN 'transcript' ELSE page.item_type END
  AND (($1::uuid IS NOT NULL AND c.user_id=$1) OR ($2::uuid IS NOT NULL AND c.api_key_id=$2))),'[]'::jsonb) AS collections
- FROM paged page ORDER BY page.created_at ` + sortDir + `,page.id ` + sortDir
+ FROM paged page
+ LEFT JOIN audio_transcriptions a ON page.item_type='audio' AND a.id=page.id
+ ORDER BY page.created_at ` + sortDir + `,page.id ` + sortDir
 
 }
 

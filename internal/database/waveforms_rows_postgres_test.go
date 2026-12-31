@@ -314,3 +314,20 @@ func TestQueueAudioSummaryPromotesQueuedBackfillJob(t *testing.T) {
 		t.Fatalf("priority = %d, want 0", priority)
 	}
 }
+
+func TestLibraryCoverageWhileSummarizing(t *testing.T) {
+	db := openPostgresIntegrationDB(t)
+	user := insertAIReportUser(t, db)
+	id := insertTestAudio(t, db, "completed")
+	if _, err := db.Exec("UPDATE audio_transcriptions SET user_id=$1, summary_status='processing' WHERE id=$2", user, id); err != nil {
+		t.Fatal(err)
+	}
+	items, _, err := db.ListLibraryItems(context.Background(), models.LibraryListParams{UserID: &user, Status: "active"})
+	if err != nil || len(items) != 1 {
+		t.Fatalf("active items=%d err=%v", len(items), err)
+	}
+	row := items[0]
+	if row.Status != "processing" || row.Coverage == nil || row.Coverage.Status != "complete" {
+		t.Fatalf("summary status=%s transcript coverage=%+v", row.Status, row.Coverage)
+	}
+}

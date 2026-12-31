@@ -23,6 +23,26 @@ func TestResolveAudioRenameName(t *testing.T) {
 		wantErrCode string
 	}{
 		{
+			name:     "legacy text before warning",
+			req:      models.RenameAudioTranscriptionRequest{Name: "Call with Bob " + decorated},
+			wantName: "Call with Bob Board meeting",
+		}, {
+			name:     "visible warning deleted",
+			req:      models.RenameAudioTranscriptionRequest{Name: "\u2060\u200C\u2060 Meeting"},
+			wantName: "Meeting",
+		}, {
+			name:     "legacy edited label retains typed words",
+			req:      models.RenameAudioTranscriptionRequest{Name: "\u2060\u200CNotes\u200C\u2060 Meeting"},
+			wantName: "Notes Meeting",
+		}, {
+			name:     "Unicode title at database character limit",
+			req:      models.RenameAudioTranscriptionRequest{CanonicalName: strPtr(strings.Repeat("会", 500))},
+			wantName: strings.Repeat("会", 500),
+		}, {
+			name:        "legacy title over database character limit",
+			req:         models.RenameAudioTranscriptionRequest{Name: models.DecoratePartialDisplayTitle(strings.Repeat("会", 501))},
+			wantErrCode: "invalid_name",
+		}, {
 			name:     "legacy echo strips server decoration",
 			req:      models.RenameAudioTranscriptionRequest{Name: decorated},
 			wantName: "Board meeting",
@@ -115,11 +135,11 @@ func TestMarkdownExportPartialCoverageNotices(t *testing.T) {
 			Status:         "completed",
 			TranscriptText: "Exact original spoken words.",
 			SummaryText:    "Summary of available speech.",
-			QualityWarning: "Recovered usable speech, omitted 2 sections.",
-			OmittedRanges:  json.RawMessage(`[{"start":12,"end":45,"reason":"silence"},{"start":130,"end":160,"reason":"low confidence"}]`),
+			QualityWarning: "Recovered usable speech.\r\nOmitted 2 sections.",
+			OmittedRanges:  json.RawMessage(`[{"start":12.5,"end":45,"reason":"silence"},{"start":130,"end":160,"reason":"low confidence"}]`),
 			CreatedAt:      createdAt,
 		}
-		md := buildMarkdownExportWithSource(item, "readable")
+		md := buildMarkdownExportWithSource(item, "readable", "https://web.example")
 
 		if !strings.HasPrefix(md, "# Weekly Sync.m4a\n") {
 			t.Fatalf("expected canonical heading without decoration, got prefix: %q", md[:min(60, len(md))])
@@ -133,7 +153,8 @@ func TestMarkdownExportPartialCoverageNotices(t *testing.T) {
 		if !strings.Contains(md, "0:12–0:45 (silence)") || !strings.Contains(md, "2:10–2:40 (low confidence)") {
 			t.Fatalf("expected formatted missing ranges in markdown export:\n%s", md)
 		}
-		if !strings.Contains(md, "/app/items/audio/77777777-7777-7777-7777-777777777777") {
+		const link = "https://web.example/app/items/audio/77777777-7777-7777-7777-777777777777"
+		if !strings.Contains(md, "\n> Omitted 2 sections.") || !strings.Contains(md, "]("+link+"?t=12.5)") || !strings.Contains(md, "]("+link+"?t=130)") || !strings.Contains(md, "]("+link+")") {
 			t.Fatalf("expected web detail path in markdown export:\n%s", md)
 		}
 		if !strings.Contains(md, "Exact original spoken words.") || !strings.Contains(md, "Summary of available speech.") {
@@ -155,7 +176,7 @@ func TestMarkdownExportPartialCoverageNotices(t *testing.T) {
 			OmittedRanges:  json.RawMessage(`[]`),
 			CreatedAt:      createdAt,
 		}
-		md := buildMarkdownExportWithSource(item, "readable")
+		md := buildMarkdownExportWithSource(item, "readable", "https://web.example")
 		if !strings.Contains(md, "Exact missing time ranges are not available") {
 			t.Fatalf("expected honest no-timecodes fallback:\n%s", md)
 		}
@@ -170,9 +191,21 @@ func TestMarkdownExportPartialCoverageNotices(t *testing.T) {
 			OmittedRanges:  json.RawMessage(`[]`),
 			CreatedAt:      createdAt,
 		}
-		md := buildMarkdownExportWithSource(item, "readable")
+		md := buildMarkdownExportWithSource(item, "readable", "https://web.example")
 		if strings.Contains(md, "Partial transcript warning") {
 			t.Fatalf("did not expect partial warning on complete export:\n%s", md)
 		}
 	})
+}
+
+func TestExportWebOrigin(t *testing.T) {
+	if got := ExportWebOrigin([]string{"*", "https://*.example", "http://localhost:5173", "https://web.example/", "https://other.example"}); got != "https://web.example" {
+		t.Fatal(got)
+	}
+	if got := ExportWebOrigin([]string{"http://localhost:5173"}); got != "http://localhost:5173" {
+		t.Fatal(got)
+	}
+	if got := ExportWebOrigin([]string{"invalid", "https://example.test/files"}); got != "" {
+		t.Fatal(got)
+	}
 }

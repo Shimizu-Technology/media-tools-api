@@ -547,6 +547,8 @@ type WorkspaceResponse struct {
 // LibraryItem is the common metadata shape used by the unified library. The
 // full transcript/text remains available from the item-specific detail route.
 type LibraryItem struct {
+	// Status includes summary progress. AudioStatus describes only the transcript.
+	AudioStatus     string              `json:"-" db:"audio_status"`
 	ExcerptFallback string              `json:"-" db:"excerpt_fallback"`
 	Excerpt         string              `json:"excerpt,omitempty" db:"excerpt"`
 	Waveform        json.RawMessage     `json:"waveform,omitempty" db:"waveform"`

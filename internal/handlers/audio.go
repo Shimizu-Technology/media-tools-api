@@ -15,10 +15,13 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -671,7 +674,7 @@ func (h *Handler) RenameAudioTranscription(c *gin.Context) {
 func resolveAudioRenameName(req models.RenameAudioTranscriptionRequest) (name, errCode, errMsg string) {
 	if req.CanonicalName != nil {
 		trimmed := strings.TrimSpace(*req.CanonicalName)
-		if trimmed == "" || len(trimmed) > 500 {
+		if trimmed == "" || utf8.RuneCountInString(trimmed) > 500 {
 			return "", "invalid_name", "name must be between 1 and 500 characters"
 		}
 		return trimmed, "", ""
@@ -680,7 +683,7 @@ func resolveAudioRenameName(req models.RenameAudioTranscriptionRequest) (name, e
 		return "", "invalid_request", "name is required"
 	}
 	cleaned, _ := models.StripServerPartialDecoration(req.Name)
-	if cleaned == "" || len(cleaned) > 500 {
+	if cleaned == "" || utf8.RuneCountInString(cleaned) > 500 {
 		return "", "invalid_name", "name must be between 1 and 500 characters"
 	}
 	return cleaned, "", ""
@@ -1194,7 +1197,7 @@ func (h *Handler) ExportAudioTranscription(c *gin.Context) {
 		c.Data(http.StatusOK, "text/plain", []byte(audioTranscriptText(at, source)))
 
 	case "md":
-		md := buildMarkdownExportWithSource(at, source)
+		md := buildMarkdownExportWithSource(at, source, h.WebAppOrigin)
 		c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s_summary.md"`, baseName))
 		c.Data(http.StatusOK, "text/markdown", []byte(md))
 
@@ -1211,12 +1214,27 @@ func (h *Handler) ExportAudioTranscription(c *gin.Context) {
 	}
 }
 
-// buildMarkdownExport creates a formatted markdown document from an audio transcription (MTA-26).
-func buildMarkdownExport(at *models.AudioTranscription) string {
-	return buildMarkdownExportWithSource(at, "readable")
+// ExportWebOrigin chooses a configured web origin, never a request header
+// or a temporary signed audio URL. Prefer HTTPS over local development URLs.
+func ExportWebOrigin(origins []string) string {
+	fallback := ""
+	for _, origin := range origins {
+		u, err := url.Parse(origin)
+		if err != nil || u.Hostname() == "" || u.User != nil || strings.Contains(u.Host, "*") ||
+			(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+			continue
+		}
+		if u.Scheme == "https" {
+			return "https://" + u.Host
+		}
+		if u.Scheme == "http" && fallback == "" {
+			fallback = "http://" + u.Host
+		}
+	}
+	return fallback
 }
 
-func buildMarkdownExportWithSource(at *models.AudioTranscription, source string) string {
+func buildMarkdownExportWithSource(at *models.AudioTranscription, source, origin string) string {
 	var sb strings.Builder
 
 	sb.WriteString(fmt.Sprintf("# %s\n\n", at.OriginalName))
@@ -1228,14 +1246,20 @@ func buildMarkdownExportWithSource(at *models.AudioTranscription, source string)
 	cov := at.EffectiveCoverage()
 	if cov.IsPartial {
 		sb.WriteString("> **Partial transcript warning:** ")
-		sb.WriteString(cov.Warning)
+		warning := strings.ReplaceAll(cov.Warning, "\r\n", "\n")
+		warning = strings.ReplaceAll(warning, "\r", "\n")
+		sb.WriteString(strings.ReplaceAll(warning, "\n", "\n> "))
 		sb.WriteString("\n>\n")
 		if len(cov.MissingRanges) > 0 {
 			formatted := make([]string, 0, len(cov.MissingRanges))
 			for _, r := range cov.MissingRanges {
 				label := fmt.Sprintf("%s–%s", models.FormatRangeClock(r.Start), models.FormatRangeClock(r.End))
 				if r.Reason != "" {
-					label = fmt.Sprintf("%s (%s)", label, r.Reason)
+					label = fmt.Sprintf("%s (%s)", label, strings.Join(strings.Fields(r.Reason), " "))
+				}
+				if cov.DetailPath != "" {
+					seconds := strconv.FormatFloat(r.Start, 'f', -1, 64)
+					label = fmt.Sprintf("[%s](%s%s?t=%s)", label, origin, cov.DetailPath, seconds)
 				}
 				formatted = append(formatted, label)
 			}
@@ -1243,10 +1267,10 @@ func buildMarkdownExportWithSource(at *models.AudioTranscription, source string)
 			sb.WriteString(strings.Join(formatted, ", "))
 			sb.WriteString("\n")
 		} else {
-			sb.WriteString("> **Missing ranges:** Exact missing time ranges are not available for this recording. Listen to the saved audio in the web detail view to check for gaps.\n")
+			sb.WriteString("> **Missing ranges:** Exact missing time ranges are not available for this recording.\n")
 		}
 		if cov.DetailPath != "" {
-			sb.WriteString(fmt.Sprintf("> **Web detail:** `%s`\n", cov.DetailPath))
+			sb.WriteString(fmt.Sprintf("> [Open recording](%s%s)\n", origin, cov.DetailPath))
 		}
 		sb.WriteString("\n")
 	}
