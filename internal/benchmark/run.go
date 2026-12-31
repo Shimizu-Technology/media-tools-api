@@ -322,7 +322,7 @@ func LoadReference(m *Manifest, s *Sample) (Reference, error) {
 		if ex.Inaudible {
 			continue
 		}
-		// Each speaker's checked speech is counted once. Simultaneous
+		// Each speaker's reference speech is counted once. Simultaneous
 		// speech by different speakers is a valid overlap control.
 		for _, other := range ref.Excerpts[:i] {
 			if !other.Inaudible && strings.TrimSpace(other.Speaker) == strings.TrimSpace(ex.Speaker) && overlaps(ex.Start, ex.End, other.Start, other.End) > 0 {
@@ -365,20 +365,21 @@ func LoadReference(m *Manifest, s *Sample) (Reference, error) {
 	return ref, nil
 }
 
-// Inspection is a checked sample opened side by side with one run's output,
+// Inspection is a reference sample opened side by side with one run's output,
 // for an operator to verify words, timing, recorded model and cost by eye.
 // It is printed locally and never written to the report.
 type Inspection struct {
-	Evidence      string
-	Candidate     string
-	PinnedModel   string
-	PinnedVersion string
-	Run           RunResult
-	Excerpts      []InspectedExcerpt
-	Anchors       []InspectedAnchor
+	ReferenceChecked bool
+	Evidence         string
+	Candidate        string
+	PinnedModel      string
+	PinnedVersion    string
+	Run              RunResult
+	Excerpts         []InspectedExcerpt
+	Anchors          []InspectedAnchor
 }
 
-// InspectedExcerpt pairs a checked excerpt with the hypothesis words in it.
+// InspectedExcerpt pairs a reference excerpt with the hypothesis words in it.
 type InspectedExcerpt struct {
 	Start, End  float64
 	Reference   string
@@ -387,7 +388,7 @@ type InspectedExcerpt struct {
 	Inaudible   bool
 }
 
-// InspectedAnchor shows where a checked word landed.
+// InspectedAnchor shows where a reference word landed.
 type InspectedAnchor struct {
 	Word      string
 	RefTime   float64
@@ -416,7 +417,7 @@ func Inspect(m *Manifest, candidate, sample string, repeat int, unseal bool) (*I
 	if err != nil {
 		return nil, err
 	}
-	ins := &Inspection{Evidence: m.Evidence, Candidate: c.ID, PinnedModel: c.Model, PinnedVersion: c.Version}
+	ins := &Inspection{ReferenceChecked: ref.Checked, Evidence: m.Evidence, Candidate: c.ID, PinnedModel: c.Model, PinnedVersion: c.Version}
 	if c.Adapter != AdapterFixture {
 		ins.Run = RunResult{Candidate: c.ID, Sample: sample, Status: RunAbsent, Flags: []string{"route unavailable: " + c.UnavailableReason}}
 		return ins, nil

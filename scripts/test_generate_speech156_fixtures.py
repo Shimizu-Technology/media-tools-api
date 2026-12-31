@@ -19,6 +19,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 
 SCRIPT_PATH = Path(__file__).resolve().parent / "generate-speech156-fixtures.py"
@@ -250,6 +251,83 @@ class TestSpeech156GeneratorPackAndInvariants(unittest.TestCase):
                     sample["sha256"],
                     hashlib.sha256(audio_path.read_bytes()).hexdigest(),
                 )
+
+    def test_scratch_audio_stays_in_private_pack_when_temp_is_in_git(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = Path(tmp) / "checkout"
+            (checkout / ".git").mkdir(parents=True)
+            out = Path(tmp) / "private"
+            synth = StubSynthesizer()
+            # tempfile caches its choice of TMPDIR. Override the cached
+            # directory too so a missing explicit dir cannot pass by chance.
+            with patch.dict(os.environ, TMPDIR=str(checkout)), patch.object(
+                tempfile, "tempdir", str(checkout)
+            ), patch.object(synth, "synthesize_turn", wraps=synth.synthesize_turn) as turn:
+                GEN.generate_pack(out, synth=synth, specs=GEN.SAMPLE_SPECS[:1])
+                self.assertTrue(turn.called)
+                for call in turn.call_args_list:
+                    scratch = call.args[3].parent
+                    self.assertEqual(scratch.parent, out)
+                    self.assertFalse(scratch.exists())
+
+    def test_generated_pack_replays_through_mtbench(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "pack"
+            result = GEN.generate_pack(out, synth=StubSynthesizer())
+            cli = Path(tmp) / "mtbench"
+            subprocess.run(
+                ["go", "build", "-o", cli, "./cmd/mtbench"],
+                cwd=SCRIPT_PATH.parent.parent, check=True,
+            )
+
+            def invoke(command: str, *args: str) -> str:
+                proc = subprocess.run(
+                    [cli, command, "--manifest", out / "manifest.json",
+                     "--pin", result["manifest_sha256"], *args],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                return proc.stdout
+
+            self.assertIn("9 samples fingerprinted", invoke("verify"))
+            shown = invoke("show", "--candidate", "control-exact", "--sample", "D1")
+            self.assertIn("reference review: unchecked", shown)
+            self.assertIn("inaudible span (unchecked)", shown)
+            retry_view = invoke("show", "--candidate", "control-exact", "--sample", "A2")
+            self.assertIn("elapsed 8.250s  extra processing 1.250s", retry_view)
+            report = out / "report.json"
+            invoke("run", "--split", "all", "--unseal-heldout", "--json", str(report))
+            data = json.loads(report.read_text())
+            self.assertEqual(len(data["runs"]), 36)
+            splits = {sp["split"]: sp for sp in data["splits"]}
+            self.assertEqual(set(splits), {"dev", "heldout"})
+            for sp in splits.values():
+                self.assertFalse(sp["ranking"])
+                candidates = {c["id"]: c for c in sp["candidates"]}
+                self.assertEqual(sum(c["available"] for c in candidates.values()), 4)
+                self.assertFalse(any(c["complete"] for c in candidates.values()))
+                self.assertTrue(candidates["control-exact"]["eligible"])
+                self.assertTrue(candidates["control-whisper-shape"]["eligible"])
+                self.assertTrue(candidates["control-gpt-no-align"]["disqualified"])
+                reasons = candidates["control-disq-checks"]["disqualified"]
+                self.assertNotIn("checked speech", " ".join(reasons))
+                expected = {"A1", "B1", "D1"} if sp["split"] == "dev" else {"B2", "D2"}
+                self.assertEqual({reason.split(":")[0] for reason in reasons}, expected)
+
+            exact = next(c for c in splits["dev"]["candidates"] if c["id"] == "control-exact")
+            self.assertEqual(exact["steps"], 2)
+            self.assertEqual(exact["first_pass_completed"], 4)
+            self.assertEqual(exact["eventual_completed"], 5)
+            runs = [r for r in data["runs"] if r["candidate"] == "control-exact" and r["split"] == "dev"]
+            self.assertEqual(exact["total_cost_micro_usd"], sum(r["cost_micro_usd"] for r in runs))
+            retry = next(r for r in runs if r["sample"] == "A2")
+            self.assertEqual(retry["status"], "completed")
+            self.assertFalse(retry["first_pass"])
+            self.assertEqual(retry["attempts"], 2)
+            self.assertEqual(retry["failures"][0]["category"], "simulated_transcription_failure")
+            self.assertEqual(retry["cost_micro_usd"], 4500 + 4500 + 500)
+            self.assertAlmostEqual(retry["elapsed_sec"], 1.25 + 6.5 + 0.5)
+            self.assertAlmostEqual(retry["extra_processing_sec"], 1.25)
 
     def test_group_c_requires_two_distinct_voices(self) -> None:
         c1 = next(s for s in GEN.SAMPLE_SPECS if s.code == "C1")

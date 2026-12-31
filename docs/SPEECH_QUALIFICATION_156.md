@@ -67,7 +67,8 @@ with cross-platform stub-synthesis regression tests in
 
 It synthesizes local audio offline using macOS `say` + `ffmpeg`/`ffprobe` with
 zero network calls and enforces strict path safety:
-- Requires a **brand-new output directory** outside any Git checkout.
+- Creates an owner-only directory outside Git. Intermediate audio stays
+  inside it even if the system temporary directory points into a checkout.
 - Rejects preexisting paths, symlinks (including symlinked parents), and any
   path inside any Git checkout before creating or modifying any files.
 - Never deletes caller paths (`shutil.rmtree` is not used) and has no in-repo
@@ -87,7 +88,7 @@ zero network calls and enforces strict path safety:
 - **Group C (Overlapping multi-speaker meetings with dates & assignments, `m4a`, 65–75s):**
   `C1` (dev), `C2` (heldout). Generator enforces two distinct local voices for
   `S1`/`S2` and verifies actual measured cross-speaker overlap after synthesis.
-- **Group D (Noisy speech with Guam place names & checked inaudible spans, `mp3`, 50–55s):**
+- **Group D (Noisy speech with Guam place names & marked inaudible spans, `mp3`, 50–55s):**
   `D1` (dev), `D2` (heldout) — deterministic seeded `anoisesrc` pink noise bed
   plus an 8s high-noise inaudible span.
 
@@ -108,8 +109,15 @@ zero network calls and enforces strict path safety:
 - **Reproducibility limits:** While script text, turn offsets, and `ffmpeg`
   `anoisesrc` seeds are deterministic, exact audio bytes and SHA-256 hashes can
   still vary across macOS releases, installed `say` voice versions, and
-  `ffmpeg`/codec builds. Reproducibility is established per generated pack by
-  pinning `manifest.json` with `manifest.sha256`.
+  `ffmpeg`/codec builds. The manifest pin covers sample and reference
+  digests. It **does not cover attempt JSON**. Keep a separate checksum
+  inventory of the outputs alongside the original report and compare it
+  before replay. A changed output can change a score under the same pin.
+- **Replay window** — The CLI rejects a pack at its manifest's UTC
+  `expires_at`. Revision 1 expires on February 26, 2027 at 00:00 UTC.
+  New revision 2 synthetic packs last 30 days from generation. After expiry,
+  generate a fresh pack with a new pin. This window applies only to offline
+  controls and has no effect on provider cutoffs or authorization.
 - **Held-out set is NOT a blind live set:** Because these synthetic fixtures
   are generated from committed scripts and unsealed (`--unseal-heldout`) during
   offline debugging and verification, they cannot serve as a blind held-out
@@ -126,10 +134,18 @@ latencies.
 
 | Control ID | Purpose (Offline Control Only — Not Provider Evidence) | Expected `mtbench` Behavior |
 | --- | --- | --- |
-| `control-exact` | Ideal upper-bound control (exact words, word timestamps, speakers, declared gaps) | Eligible; high category scores, but remains `complete=false` and `ranking=none` while `checked=false` |
+| `control-exact` | Exact words, simulated alignment, speakers, declared gaps and one billed retry on A2 | Eligible; high category scores, but remains `complete=false` and `ranking=none` while `checked=false` |
 | `control-whisper-shape` | Exercises single-speaker-output capability shape (timestamps yes, diarization no) | Eligible; `speakers` explicitly marked unsupported and scored `0.0` |
 | `control-gpt-no-align` | Exercises unaligned text-only output shape (no word timestamps, coarse span) | `timing` and `speakers` scored `0.0`; **DISQUALIFIED** on `B1`/`B2` (silence) and `D1`/`D2` (inaudible) because a coarse span straddles silence/inaudible windows |
 | `control-disq-checks` | Negative control with fabricated amount (`A1`), hidden omission (`B1`), inaudible speech (`D1`), silence hallucination (`B2`), and out-of-range citation (`D2`) | **DISQUALIFIED** on both `dev` and `heldout` splits |
+
+The exact control simulates transcription at 4,500 micro-USD per started
+minute and alignment at 500 micro-USD per started minute plus 500 ms per
+successful run. On A2 the first transcription fails after 1.25 s. The retry
+takes 6.5 s for speech and 0.5 s for alignment. The report must show 8.25 s,
+9,500 micro-USD and two attempts, with four first-pass and five eventual
+completions across the development split. The simulated alignment copies
+estimated reference times. It cannot establish playback accuracy.
 
 ### Reproducing the Offline Pack and Verification Locally
 
@@ -137,6 +153,10 @@ latencies.
 # The generator creates a new owner-only directory outside any Git checkout.
 OUT="$(mktemp -d)/speech156-pack"
 python3 scripts/generate-speech156-fixtures.py --out "$OUT"
+(cd "$OUT" && shasum -a 256 outputs/*/*/*.json > attempts.sha256)
+
+# Before later replays, compare against the saved inventory.
+(cd "$OUT" && shasum -a 256 -c attempts.sha256)
 
 PIN="$(cat "$OUT/manifest.sha256")"
 go run ./cmd/mtbench verify --manifest "$OUT/manifest.json" --pin "$PIN"

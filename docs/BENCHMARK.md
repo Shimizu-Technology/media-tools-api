@@ -56,7 +56,7 @@ split; the held-out split needs `--unseal-heldout`. For each candidate it shows:
   each group by secondary criteria: fewer critical mistakes, better timing,
   lower median wait, fewer steps, higher total, then candidate ID.
 - disqualifications for unmarked gaps, broken citations, speech in checked
-  silence or inaudible-only spans, or invented figures in checked speech.
+  silence or inaudible-only spans, or invented figures in reference speech.
   References may pin normalized aliases (`aliases` on an entity or
   `figure_aliases` on the reference) for spoken figures such as `"2027"` for
   `"twenty twenty seven"` so genuine normalized numbers are accepted while

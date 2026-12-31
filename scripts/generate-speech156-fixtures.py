@@ -19,8 +19,7 @@ Safety and honesty guarantees:
 - Uses deterministic seeds for `ffmpeg` `anoisesrc` noise synthesis, while
   noting that exact audio bytes/SHA-256 digests can still vary across macOS
   versions, installed `say` voice revisions, and `ffmpeg`/codec builds.
-  Reproducibility is anchored by pinning `manifest.json` + `manifest.sha256`
-  per generated pack.
+  The manifest pin covers audio and references, not recorded attempt files.
 """
 
 from __future__ import annotations
@@ -35,11 +34,14 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
 
 MANIFEST_SEED = 20270101
+SIMULATED_ALIGNMENT_PER_MIN_MICRO = 500
+SIMULATED_ALIGNMENT_MS = 500
 VOICE_FALLBACKS = ("Samantha", "Daniel", "Karen", "Moira", "Tessa", "Alex", "Fred", "Ralph")
 DARWIN_SYSTEM_ROOT_SYMLINKS = frozenset({Path("/tmp"), Path("/var"), Path("/etc")})
 
@@ -357,7 +359,7 @@ SAMPLE_SPECS: list[SampleSpec] = [
             EntitySpec("August 11", True),
         ],
     ),
-    # Group D: Noisy speech with Guam place names and checked inaudible span (50-55s)
+    # Group D: Noisy speech with Guam place names and marked inaudible span (50-55s)
     SampleSpec(
         code="D1",
         group="D",
@@ -888,7 +890,9 @@ def build_control_attempt(
     gaps: list[dict[str, Any]] = []
 
     if control_id == "control-exact":
-        elapsed_ms = int(round(target_sec * 0.65 * 1000))
+        # Use the reference timestamps as the simulated alignment output.
+        elapsed_ms = int(round(target_sec * 0.65 * 1000)) + SIMULATED_ALIGNMENT_MS
+        fabricated_cost += billable_mins * SIMULATED_ALIGNMENT_PER_MIN_MICRO
         for ex in excerpts:
             if ex["inaudible"]:
                 gaps.append({"start": ex["start"], "end": ex["end"], "reason": "inaudible noise control"})
@@ -1013,7 +1017,10 @@ def generate_pack(
             "speakers": True,
             "timestamps": True,
             "preprocess": "original",
-            "steps": [{"name": "offline_control", "host": ""}],
+            "steps": [
+                {"name": "offline_control_transcribe", "host": ""},
+                {"name": "simulated_alignment", "host": "", "per_min_micro": SIMULATED_ALIGNMENT_PER_MIN_MICRO},
+            ],
         },
         {
             "id": "control-whisper-shape",
@@ -1089,7 +1096,9 @@ def generate_pack(
 
     out_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
 
-    with tempfile.TemporaryDirectory(prefix="speech156-gen-") as tmp:
+    # Keep intermediate audio inside the private pack even when TMPDIR
+    # points into a checkout or the process is interrupted before cleanup.
+    with tempfile.TemporaryDirectory(dir=out_dir, prefix="speech156-gen-") as tmp:
         tmp_path = Path(tmp)
         for spec in active_specs:
             sample_workdir = tmp_path / spec.code
@@ -1166,8 +1175,21 @@ def generate_pack(
                     duration_sec,
                     measured_excerpts,
                 )
-                out_path_attempt = out_dir / "outputs" / ctrl["id"] / spec.code / "r1-a1.json"
-                write_json(out_path_attempt, attempt)
+                run_dir = out_dir / "outputs" / ctrl["id"] / spec.code
+                attempt_number = 1
+                if ctrl["id"] == "control-exact" and spec.code == "A2":
+                    # A known, billed transcription failure that never reached
+                    # alignment. Only the successful retry pays for both steps.
+                    write_json(run_dir / "r1-a1.json", {
+                        "status": "failed",
+                        "error_category": "simulated_transcription_failure",
+                        "actual_model": ctrl["model"],
+                        "actual_version": ctrl["version"],
+                        "elapsed_ms": 1250,
+                        "cost_micro_usd": math.ceil(duration_sec / 60.0) * ctrl["per_min_micro"],
+                    })
+                    attempt_number = 2
+                write_json(run_dir / f"r1-a{attempt_number}.json", attempt)
 
     def pricing_obj(per_min: int) -> dict[str, int]:
         return {
@@ -1190,7 +1212,11 @@ def generate_pack(
                 "preprocess": ctrl["preprocess"],
                 "capabilities": {"speakers": ctrl["speakers"], "timestamps": ctrl["timestamps"]},
                 "steps": [
-                    {"name": st["name"], "host": st["host"], "pricing": pricing_obj(ctrl["per_min_micro"])}
+                    {
+                        "name": st["name"],
+                        "host": st["host"],
+                        "pricing": pricing_obj(st.get("per_min_micro", ctrl["per_min_micro"])),
+                    }
                     for st in ctrl["steps"]
                 ],
                 "outputs": f"outputs/{ctrl['id']}",
@@ -1215,11 +1241,13 @@ def generate_pack(
     manifest = {
         "schema": 1,
         "trial_id": "speech156-offline-prep",
-        "revision": 1,
+        "revision": 2,
         "approval_ref": "issue-156-offline-prep-no-live-approval",
         "evidence": "synthetic",
         "mode": "offline",
-        "expires_at": "2027-02-26T00:00:00Z",
+        # A replay window for new, zero-budget offline controls only. Never
+        # extend an existing pin or tie CLI regression tests to a live model.
+        "expires_at": (datetime.now(timezone.utc) + timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "seed": MANIFEST_SEED,
         "repeats": 1,
         "max_attempts": 2,
