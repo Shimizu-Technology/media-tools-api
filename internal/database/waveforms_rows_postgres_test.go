@@ -303,7 +303,7 @@ func TestQueueAudioSummaryPromotesQueuedBackfillJob(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO background_jobs(job_type,resource_id,payload,priority) VALUES('audio_summary',$1,'{"backfill":true}'::jsonb,10)`, audio.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.QueueAudioSummary(ctx, audio, []byte(`{"audio_id":"person"}`)); err != nil {
+	if err := db.QueueAudioSummary(ctx, audio, []byte(`{"audio_id":"person"}`), ""); err != nil {
 		t.Fatal(err)
 	}
 	var priority int

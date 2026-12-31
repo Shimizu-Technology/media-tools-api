@@ -56,7 +56,7 @@ func writeModelUnavailable(c *gin.Context, err error) bool {
 	if !errors.As(err, &unavailable) {
 		return false
 	}
-	if unavailable.Selection {
+	if unavailable.ExplicitSelection {
 		authError(c, http.StatusBadRequest, "model_unavailable", unavailable.Error())
 	} else {
 		// Existing upload clients automatically retry 5xx responses. This
@@ -66,14 +66,6 @@ func writeModelUnavailable(c *gin.Context, err error) bool {
 	return true
 }
 
-func (h *Handler) allowTextProcessing(c *gin.Context, model string, chat bool) bool {
-	if h.Summarizer == nil {
-		writeModelUnavailable(c, &modelpolicy.Unavailable{Operation: modelpolicy.Text})
-		return false
-	}
-	check := h.Summarizer.CheckSummary
-	if chat {
-		check = h.Summarizer.CheckChat
-	}
+func (h *Handler) allowTextProcessing(c *gin.Context, model string, check func(string) error) bool {
 	return !writeModelUnavailable(c, check(model)) && h.allowAIModel(c, model)
 }

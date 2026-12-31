@@ -497,7 +497,7 @@ func TestModelRetirementRechecksEveryTextRoute(t *testing.T) {
 		service.Policy.Now = func() time.Time { return cutoff }
 		err := service.CheckSummary("openai/gpt-4.1-mini")
 		var unavailable *modelpolicy.Unavailable
-		if !errors.As(err, &unavailable) || !unavailable.Selection {
+		if !errors.As(err, &unavailable) || !unavailable.ExplicitSelection {
 			t.Fatalf("forced model error = %v", err)
 		}
 		if err := service.CheckSummary(""); err != nil {
@@ -535,8 +535,10 @@ func TestModelRetirementRechecksEveryTextRoute(t *testing.T) {
 			return &http.Response{StatusCode: 503, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`))}, nil
 		})}
 		ctx := modelpolicy.WithReservation(context.Background(), func() error { charges++; return nil })
-		if _, _, err := service.ChatTranscript(ctx, "recording", "Synthetic evidence.", nil, ""); !modelpolicy.Refused(err) {
-			t.Fatalf("fallback error = %v", err)
+		_, _, err := service.ChatTranscript(ctx, "recording", "Synthetic evidence.", nil, "")
+		var primary *ProviderError
+		if !errors.As(err, &primary) || primary.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("lost primary failure when fallback expired: %v", err)
 		}
 		if calls != 1 || charges != 1 {
 			t.Fatalf("got %d calls and %d charges, want one for the pre-cutoff attempt", calls, charges)

@@ -68,6 +68,15 @@ func (h *Handler) UsageGuard() gin.HandlerFunc {
 				return
 			}
 		}
+		// Preserve the monthly cap response even for an incomplete request.
+		// The queue transaction checks it again under lock before returning 202.
+		if route == "/api/v1/summaries" || strings.HasSuffix(route, "/summarize") ||
+			strings.HasSuffix(route, "/chat") || strings.HasSuffix(route, "/messages") {
+			if !h.allowQueuedAI(c) {
+				c.Abort()
+				return
+			}
+		}
 		userID := usageAccount(c)
 		if userID == "" || !transcription {
 			c.Next()
@@ -97,8 +106,7 @@ func (h *Handler) UsageGuard() gin.HandlerFunc {
 	}
 }
 
-// allowQueuedAI checks the cap at admission. The durable worker reserves the
-// request only if it can dispatch, including after a restart.
+// allowQueuedAI is a read-only early check. It cannot reserve a slot.
 func (h *Handler) allowQueuedAI(c *gin.Context) bool {
 	account := usageAccount(c)
 	if account == "" {
@@ -130,19 +138,16 @@ func writeAIUsageCap(c *gin.Context, err error) bool {
 
 // chatDispatch applies the same limit as queued work, immediately before the
 // first permitted provider request. An unavailable route never spends a unit.
-func (h *Handler) chatDispatch(c *gin.Context) (context.Context, bool) {
+func (h *Handler) chatDispatch(c *gin.Context) context.Context {
 	ctx := c.Request.Context()
 	account := usageAccount(c)
 	if account == "" {
-		return ctx, true
-	}
-	if !h.allowQueuedAI(c) {
-		return ctx, false
+		return ctx
 	}
 	return modelpolicy.WithReservation(ctx, func() error {
 		_, err := h.DB.ReserveAIRequest(ctx, account)
 		return err
-	}), true
+	})
 }
 
 // quotaCreationError converts the database's atomic admission rejection to the

@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
-
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/transcript"
 )
 

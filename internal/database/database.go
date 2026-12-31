@@ -287,7 +287,7 @@ func (db *DB) DeleteTranscript(ctx context.Context, id string) error {
 // --- Summary Operations ---
 
 // CreateSummary inserts a new summary record.
-func (db *DB) CreateSummary(ctx context.Context, s *models.Summary, payload []byte) error {
+func (db *DB) CreateSummary(ctx context.Context, s *models.Summary, payload []byte, account string) error {
 	tx, err := db.BeginTxx(ctx, nil)
 	if err != nil {
 		return err
@@ -311,12 +311,23 @@ func (db *DB) CreateSummary(ctx context.Context, s *models.Summary, payload []by
 	).Scan(&s.CreatedAt, &s.UpdatedAt); err != nil {
 		return err
 	}
-	// Replace the trigger's legacy payload before it can be claimed.
-	if _, err := tx.ExecContext(ctx, `
+	// Link a refundable slot to the exact job before a worker can claim it.
+	payload, err = reserveSummarySlot(ctx, tx, account, payload)
+	if err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `
 		UPDATE background_jobs SET payload = $2::jsonb
 		WHERE job_type = 'summary_generation' AND resource_id = $1 AND status = 'queued'`,
-		s.ID, string(payload)); err != nil {
+		s.ID, string(payload))
+	if err != nil {
 		return err
+	}
+	// Do not commit a reservation without a corresponding queued job.
+	if count, err := result.RowsAffected(); err != nil {
+		return err
+	} else if count != 1 {
+		return fmt.Errorf("expected one queued summary job, updated %d", count)
 	}
 	return tx.Commit()
 }

@@ -19,7 +19,7 @@ The API uses UTC and stops affected routes one day before the published shutdown
 4. If a later build needs rollback, restore the guarded revision or a later revision with the same cutoff protections. If none can run, stop affected API admission and workers until a guarded build is available.
 5. Restore features through separately approved routes. Leave failed work terminal and let owners explicitly retry against the current route. Verify the saved source, existing results and ownership before retrying.
 
-The new queued summary payload reserves usage at the first allowed provider attempt. An older worker would ignore that payload field. Keep new API writes behind the rollout check in step 2. Usage recorded by earlier releases lacks a per-job link for manual summaries. Keep historical ledger entries intact and avoid a second charge when the legacy payload resumes.
+Manual summaries reserve a usage slot atomically with the queue record. The guarded worker marks the slot spent before the first permitted attempt. Terminal failures before dispatch release the original month’s slot. An older worker cannot distinguish those two cases. Keep new API writes behind the rollout check in step 2. Usage recorded by earlier releases lacks a per-job link for manual summaries. Keep historical ledger entries intact and avoid a second charge when the legacy payload resumes.
 
 ## Rehearsal
 

@@ -215,3 +215,58 @@ func TestRetryKeepsTheChargedTranscriptionDuration(t *testing.T) {
 		}
 	}
 }
+
+func TestSummarySlotAtomicAdmissionAndDispatch(t *testing.T) {
+	db := openPostgresIntegrationDB(t)
+	ctx := context.Background()
+	owner := createPasswordTestUser(t, db)
+	if err := db.EnsureUsagePolicy(ctx, owner, 300, 1, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	video := &models.Transcript{YouTubeID: uuid.NewString()[:11], UserID: &owner, Status: models.StatusCompleted, TranscriptText: "Synthetic text"}
+	if err := db.CreateTranscript(ctx, video); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = db.ExecContext(ctx, `DELETE FROM background_jobs WHERE resource_id IN (SELECT id FROM summaries WHERE transcript_id=$1)`, video.ID)
+		_, _ = db.ExecContext(ctx, `DELETE FROM transcripts WHERE id=$1`, video.ID)
+	})
+	var wg sync.WaitGroup
+	var admitted atomic.Int32
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			record := &models.Summary{ID: uuid.NewString(), TranscriptID: video.ID, Status: models.StatusPending, KeyPoints: []byte("[]"), Length: "medium", Style: "bullet"}
+			err := db.CreateSummary(ctx, record, []byte(`{"length":"medium"}`), owner)
+			if err == nil {
+				admitted.Add(1)
+			} else if !IsUsageCap(err) {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	var count int
+	if err := db.GetContext(ctx, &count, `SELECT count(*) FROM summaries WHERE transcript_id=$1`, video.ID); err != nil || count != 1 || admitted.Load() != 1 {
+		t.Fatalf("expected one accepted summary, got %d accepted and %d stored: %v", admitted.Load(), count, err)
+	}
+	var job string
+	if err := db.GetContext(ctx, &job, `UPDATE background_jobs SET status='running',locked_by='current',lease_expires_at=NOW()+interval '1 minute'
+		WHERE resource_id IN (SELECT id FROM summaries WHERE transcript_id=$1) RETURNING id`, video.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ConsumeSummarySlot(ctx, job, "stale"); err == nil {
+		t.Fatal("stale worker consumed a reservation")
+	}
+	if err := db.ConsumeSummarySlot(ctx, job, "current"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.FailBackgroundJob(ctx, job, "current", "failure after dispatch"); err != nil {
+		t.Fatal(err)
+	}
+	usage, err := db.AccountUsage(ctx, owner)
+	if err != nil || usage.AIRequests != 1 {
+		t.Fatalf("dispatched request must stay charged: %+v %v", usage, err)
+	}
+}

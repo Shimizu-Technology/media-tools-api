@@ -101,7 +101,7 @@ export function ChatPanel({ itemId, itemType, placeholder, onCitationClick, auto
         {isLoading ? (
           <p className="flex min-h-11 items-center gap-2 text-callout text-text-secondary" role="status"><Loader2 className="h-4 w-4 animate-spin" />Loading the conversation…</p>
         ) : messages.length === 0 ? (
-          <p className="py-2 text-callout text-text-secondary">Ask anything about this. Answers cite where they came from.</p>
+          <p className="py-2 text-callout text-text-secondary">{readOnly ? 'No previous questions.' : 'Ask anything about this. Answers cite where they came from.'}</p>
         ) : (
           <ol className="space-y-5 pb-2">
             {messages.map((message) => message.role === 'user' ? (
@@ -122,29 +122,33 @@ export function ChatPanel({ itemId, itemType, placeholder, onCitationClick, auto
         )}
       </div>
       {error && <div className="mt-3"><Notice tone="error">{error}</Notice></div>}
-      <form onSubmit={(event) => void send(event)} className="mt-3 flex items-end gap-2 rounded-[24px] bg-surface-2 py-0.5 pl-4 pr-0.5">
-        <label className="sr-only" htmlFor={`ask-${itemType}-${itemId}`}>{placeholder}</label>
-        <textarea
-          id={`ask-${itemType}-${itemId}`}
-          value={input}
-          onChange={(event) => setInput(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-              event.preventDefault();
-              void send();
-            }
-          }}
-          placeholder={placeholder}
-          rows={1}
-          readOnly={readOnly || isSending}
-          autoFocus={autoFocus}
-          data-autofocus={autoFocus || undefined}
-          className="max-h-40 min-h-[42px] flex-1 resize-none bg-transparent py-2.5 leading-6 text-text outline-none placeholder:text-text-secondary [field-sizing:content]"
-        />
-        <button type="submit" aria-label="Send" disabled={readOnly || isSending || !input.trim()} className="pressable flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-accent-fill text-on-accent disabled:opacity-40">
-          {isSending ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowUp className="h-[18px] w-[18px]" />}
-        </button>
-      </form>
+      {readOnly ? (
+        <p className="mt-3 text-callout text-text-secondary" role="status">You can ask new questions once processing finishes successfully.</p>
+      ) : (
+        <form onSubmit={(event) => void send(event)} className="mt-3 flex items-end gap-2 rounded-[24px] bg-surface-2 py-0.5 pl-4 pr-0.5">
+          <label className="sr-only" htmlFor={`ask-${itemType}-${itemId}`}>{placeholder}</label>
+          <textarea
+            id={`ask-${itemType}-${itemId}`}
+            value={input}
+            onChange={(event) => setInput(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                void send();
+              }
+            }}
+            placeholder={placeholder}
+            rows={1}
+            readOnly={isSending}
+            autoFocus={autoFocus}
+            data-autofocus={autoFocus || undefined}
+            className="max-h-40 min-h-[42px] flex-1 resize-none bg-transparent py-2.5 leading-6 text-text outline-none placeholder:text-text-secondary [field-sizing:content]"
+          />
+          <button type="submit" aria-label="Send" disabled={isSending || !input.trim()} className="pressable flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-accent-fill text-on-accent disabled:opacity-40">
+            {isSending ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowUp className="h-[18px] w-[18px]" />}
+          </button>
+        </form>
+      )}
     </div>
   );
 }

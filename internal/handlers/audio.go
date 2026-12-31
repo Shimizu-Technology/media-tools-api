@@ -973,7 +973,7 @@ func (h *Handler) ListAudioTranscriptions(c *gin.Context) {
 //
 //	{
 //	  "content_type": "phone_call",  // phone_call, meeting, voice_memo, interview, lecture, general
-//	  "model": "openai/gpt-4o",     // override AI model
+//	  "model": "",     // override AI model
 //	  "length": "medium"             // short, medium, detailed
 //	}
 func (h *Handler) SummarizeAudio(c *gin.Context) {
@@ -1013,7 +1013,7 @@ func (h *Handler) SummarizeAudio(c *gin.Context) {
 	var req models.SummarizeAudioRequest
 	c.ShouldBindJSON(&req) // Optional body — ok if empty
 
-	if !h.allowTextProcessing(c, req.Model, false) {
+	if !h.allowTextProcessing(c, req.Model, h.Summarizer.CheckSummary) {
 		return
 	}
 
@@ -1045,16 +1045,11 @@ func (h *Handler) SummarizeAudio(c *gin.Context) {
 		return
 	}
 
-	if !h.allowQueuedAI(c) {
-		return
-	}
-
 	payload, err := json.Marshal(worker.AudioSummaryPayload{
-		MeterAtDispatch: true,
-		AudioID:         at.ID,
-		Model:           req.Model,
-		Length:          req.Length,
-		ContentType:     string(contentType),
+		AudioID:     at.ID,
+		Model:       req.Model,
+		Length:      req.Length,
+		ContentType: string(contentType),
 	})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
@@ -1064,14 +1059,16 @@ func (h *Handler) SummarizeAudio(c *gin.Context) {
 		})
 		return
 	}
-	// Persist the exact request and pending state atomically. Submit below is an
-	// idempotent payload refresh plus low-latency wake-up, not the durability
-	// boundary.
+	// The queue transaction preserves the request and its reservation.
+	// Wake only signals workers so it cannot replace the durable payload.
 	at.SummaryStatus = "pending"
 	at.SummaryErrorMessage = ""
 	at.SummaryLength = req.Length
 	at.ContentType = contentType
-	if err := h.DB.QueueAudioSummary(c.Request.Context(), at, payload); err != nil {
+	if err := h.DB.QueueAudioSummary(c.Request.Context(), at, payload, usageAccount(c)); err != nil {
+		if writeAIUsageCap(c, err) {
+			return
+		}
 		if !errors.Is(err, database.ErrAudioSummaryNotQueueable) {
 			log.Printf("Failed to queue audio summary %s: %v", at.ID, err)
 			c.JSON(http.StatusInternalServerError, models.ErrorResponse{

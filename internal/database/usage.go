@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jmoiron/sqlx"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
 )
@@ -56,6 +57,15 @@ func (db *DB) ReserveAIRequest(ctx context.Context, userID string) (time.Time, e
 		return time.Time{}, err
 	}
 	defer tx.Rollback()
+	month, err := reserveAIRequestTx(ctx, tx, userID)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return month, tx.Commit()
+}
+
+func reserveAIRequestTx(ctx context.Context, tx *sqlx.Tx, userID string) (time.Time, error) {
+	var err error
 	var exempt bool
 	var limit int64
 	if err = tx.QueryRowContext(ctx, `SELECT exempt,ai_request_limit FROM account_usage_policies WHERE user_id=$1 FOR UPDATE`, userID).Scan(&exempt, &limit); err != nil {
@@ -72,7 +82,7 @@ func (db *DB) ReserveAIRequest(ctx context.Context, userID string) (time.Time, e
 	if err != nil {
 		return time.Time{}, err
 	}
-	return month, tx.Commit()
+	return month, nil
 }
 func (db *DB) RefundAIRequest(ctx context.Context, userID string, month time.Time) error {
 	_, err := db.ExecContext(ctx, `UPDATE account_monthly_usage SET ai_requests=GREATEST(ai_requests-1,0) WHERE user_id=$1 AND month=$2`, userID, month)

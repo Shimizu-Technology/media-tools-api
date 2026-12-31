@@ -11,6 +11,7 @@ import (
 	"time"
 )
 
+// Operation distinguishes speech and text from the separately retired formatter.
 type Operation string
 
 const (
@@ -40,9 +41,11 @@ type Policy struct {
 	Now func() time.Time
 }
 
+// Unavailable is terminal for this attempt. A new request may succeed after
+// an explicit model change or restoration of an approved route.
 type Unavailable struct {
-	Operation Operation
-	Selection bool
+	Operation         Operation
+	ExplicitSelection bool
 }
 
 func (e *Unavailable) Error() string {
@@ -52,13 +55,14 @@ func (e *Unavailable) Error() string {
 	case Format:
 		return "Readable formatting is unavailable. You can still read the original transcript. Try formatting again when it is restored."
 	default:
-		if e.Selection {
+		if e.ExplicitSelection {
 			return "This AI model is unavailable. Choose an available model or use the default and try again."
 		}
 		return "AI summaries and answers are unavailable. You can still access saved work and try again when AI processing is restored."
 	}
 }
 
+// Refused uses errors.As so wrapping a refusal with context does not make it retryable.
 func Refused(err error) bool {
 	var unavailable *Unavailable
 	return errors.As(err, &unavailable)
@@ -83,8 +87,11 @@ func (p Policy) Check(operation Operation, model string) error {
 		return &Unavailable{Operation: operation}
 	}
 	base = strings.TrimPrefix(base, "openai/")
-	if snapshotSuffix.MatchString("-" + suffix) {
-		base += "-" + suffix
+	// A colon-dated snapshot can itself have routing modifiers. Compare
+	// only the date component so a modifier cannot hide an earlier cutoff.
+	snapshot, _, _ := strings.Cut(suffix, ":")
+	if len(snapshot) == len(time.DateOnly) && snapshotSuffix.MatchString("-"+snapshot) && !snapshotSuffix.MatchString(base) {
+		base += "-" + snapshot
 	}
 	model = base
 	shutdown := earlierShutdowns[model]
@@ -102,14 +109,17 @@ func (p Policy) Check(operation Operation, model string) error {
 	return nil
 }
 
+// The private empty type keeps this request-scoped key distinct from other packages.
 type reserveKey struct{}
 
 // WithReservation defers metering until the first permitted provider attempt.
 // Concurrent chunks share a reservation within each logical operation.
 func WithReservation(ctx context.Context, reserve func() error) context.Context {
+	// OnceValue shares both success and failure across all parallel chunks.
 	return context.WithValue(ctx, reserveKey{}, sync.OnceValue(reserve))
 }
 
+// ReserveForDispatch charges metered requests only after policy admission.
 func ReserveForDispatch(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err

@@ -16,11 +16,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-
-	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
 	"time"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
 )
 
 const (
@@ -82,7 +81,7 @@ func (s *Service) checkModel(defaultModel, override string) error {
 	model := strings.TrimSpace(override)
 	if model != "" {
 		if err := s.Policy.Check(modelpolicy.Text, model); err != nil {
-			return &modelpolicy.Unavailable{Operation: modelpolicy.Text, Selection: true}
+			return &modelpolicy.Unavailable{Operation: modelpolicy.Text, ExplicitSelection: true}
 		}
 	} else {
 		model = defaultModel

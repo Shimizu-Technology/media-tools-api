@@ -89,6 +89,7 @@ func (db *DB) QueueAudioSummary(
 	ctx context.Context,
 	audio *models.AudioTranscription,
 	payload []byte,
+	account string,
 ) error {
 	if len(payload) == 0 {
 		return fmt.Errorf("audio summary payload is required")
@@ -130,7 +131,11 @@ func (db *DB) QueueAudioSummary(
 		return ErrAudioSummaryNotQueueable
 	}
 
-	_, err = tx.ExecContext(ctx, `
+	payload, err = reserveSummarySlot(ctx, tx, account, payload)
+	if err != nil {
+		return err
+	}
+	result, err = tx.ExecContext(ctx, `
 		INSERT INTO background_jobs (job_type, resource_id, payload)
 		VALUES ('audio_summary', $1, $2::jsonb)
 		ON CONFLICT (job_type, resource_id)
@@ -141,6 +146,11 @@ func (db *DB) QueueAudioSummary(
 	)
 	if err != nil {
 		return fmt.Errorf("store audio summary job payload: %w", err)
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return ErrAudioSummaryNotQueueable
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit audio summary queue transaction: %w", err)
@@ -289,6 +299,9 @@ func (db *DB) ClaimBackgroundJob(ctx context.Context, workerID string, lease tim
 		return nil, err
 	}
 	for _, job := range exhausted {
+		if err := releaseSummarySlot(ctx, tx, job); err != nil {
+			return nil, err
+		}
 		if err := failJobResource(ctx, tx, job.JobType, job.ResourceID, job.LastError); err != nil {
 			return nil, err
 		}
@@ -450,6 +463,9 @@ func (db *DB) FailBackgroundJob(ctx context.Context, jobID, workerID, message st
 		return fmt.Errorf("background job failure lost its lease")
 	}
 	if err != nil {
+		return err
+	}
+	if err := releaseSummarySlot(ctx, tx, job); err != nil {
 		return err
 	}
 	if err := failJobResource(ctx, tx, job.JobType, job.ResourceID, message); err != nil {

@@ -216,7 +216,7 @@ func (h *Handler) ListTranscripts(c *gin.Context) {
 //	  "transcript_id": "uuid-here",
 //	  "length": "medium",      // optional: short, medium, detailed
 //	  "style": "bullet",       // optional: bullet, narrative, academic
-//	  "model": "openai/gpt-4o" // optional: override default model
+//	  "model": "" // optional: override default model
 //	}
 func (h *Handler) CreateSummary(c *gin.Context) {
 	var req models.CreateSummaryRequest
@@ -229,7 +229,7 @@ func (h *Handler) CreateSummary(c *gin.Context) {
 		return
 	}
 
-	if !h.allowTextProcessing(c, req.Model, false) {
+	if !h.allowTextProcessing(c, req.Model, h.Summarizer.CheckSummary) {
 		return
 	}
 
@@ -272,10 +272,6 @@ func (h *Handler) CreateSummary(c *gin.Context) {
 		return
 	}
 
-	if !h.allowQueuedAI(c) {
-		return
-	}
-
 	summaryRecord := &models.Summary{
 		ID:           uuid.NewString(),
 		TranscriptID: req.TranscriptID,
@@ -288,13 +284,12 @@ func (h *Handler) CreateSummary(c *gin.Context) {
 	}
 	// Submit summary generation job
 	payload, err := json.Marshal(worker.SummaryPayload{
-		MeterAtDispatch: true,
-		TranscriptID:    req.TranscriptID,
-		Model:           req.Model,
-		Length:          req.Length,
-		Style:           req.Style,
-		ContentType:     req.ContentType,
-		SummaryID:       summaryRecord.ID,
+		TranscriptID: req.TranscriptID,
+		Model:        req.Model,
+		Length:       req.Length,
+		Style:        req.Style,
+		ContentType:  req.ContentType,
+		SummaryID:    summaryRecord.ID,
 	})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
@@ -303,7 +298,10 @@ func (h *Handler) CreateSummary(c *gin.Context) {
 		return
 	}
 
-	if err := h.DB.CreateSummary(c.Request.Context(), summaryRecord, payload); err != nil {
+	if err := h.DB.CreateSummary(c.Request.Context(), summaryRecord, payload, usageAccount(c)); err != nil {
+		if writeAIUsageCap(c, err) {
+			return
+		}
 		log.Printf("failed to create summary job: %v", err)
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
 			Error: "database_error", Message: "Failed to create summary job", Code: http.StatusInternalServerError,

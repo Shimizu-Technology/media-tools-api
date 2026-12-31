@@ -13,9 +13,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
-
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
 )
 
 const evidenceBatchCharacterBudget = 42_000
@@ -400,7 +399,9 @@ func (s *Service) sendJSONCompletion(
 	}
 
 	if policyErr := s.Policy.Check(modelpolicy.Text, s.openAIFallbackModel); policyErr != nil {
-		return completionResult{}, 0, nil, policyErr
+		// The primary route may still recover. An expired fallback must
+		// not turn a retryable primary failure into a terminal refusal.
+		return completion, status, responseBody, err
 	}
 	fallbackStatus := status
 	var providerErr *ProviderError
@@ -457,7 +458,7 @@ func (s *Service) sendProviderCompletion(
 
 	if selected, _ := ctx.Value(selectedModelKey{}).(string); selected != "" {
 		if err := s.Policy.Check(modelpolicy.Text, selected); err != nil {
-			return completionResult{}, 0, nil, &modelpolicy.Unavailable{Operation: modelpolicy.Text, Selection: true}
+			return completionResult{}, 0, nil, &modelpolicy.Unavailable{Operation: modelpolicy.Text, ExplicitSelection: true}
 		}
 	}
 	if err := s.Policy.Check(modelpolicy.Text, reqBody.Model); err != nil {

@@ -15,6 +15,8 @@ func TestModelRetirementSchedule(t *testing.T) {
 		{"OPENAI/GPT-4.1-2025-04-14", "2027-01-13", Text},
 		{"openai/gpt-4.1-mini:nitro:exacto", "2027-01-13", Text},
 		{"openai/gpt-4o:2024-05-13", "2026-10-22", Text},
+		{"openai/gpt-4o:2024-05-13:nitro", "2026-10-22", Text},
+		{"openai/gpt-4o-mini-transcribe:2025-03-20:exacto", "2027-01-19", Speech},
 		{"openai/gpt-4o-2024-05-13:nitro", "2026-10-22", Text},
 		{"whisper-1", "2027-02-25", Speech},
 		{"openai/gpt-4o-transcribe-2025-03-20", "2027-02-25", Speech},

@@ -221,7 +221,7 @@ components:
           format: uuid
         model_used:
           type: string
-          example: "openai/gpt-4o-mini"
+          description: "Model that produced this saved result, including earlier models."
         summary_text:
           type: string
         key_points:
@@ -288,7 +288,7 @@ components:
           type: string
         model_used:
           type: string
-          example: "openai/gpt-4o-mini"
+          description: "Model that produced this saved result, including earlier models."
         citations:
           type: array
           items:

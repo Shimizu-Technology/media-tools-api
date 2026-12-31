@@ -166,7 +166,7 @@ func (h *Handler) getChatResponse(c *gin.Context, target *chatTarget) {
 
 func (h *Handler) postChatResponse(c *gin.Context, target *chatTarget, req models.CreateChatMessageRequest) {
 
-	if !h.allowTextProcessing(c, req.Model, true) {
+	if !h.allowTextProcessing(c, req.Model, h.Summarizer.CheckChat) {
 		return
 	}
 
@@ -180,10 +180,7 @@ func (h *Handler) postChatResponse(c *gin.Context, target *chatTarget, req model
 		return
 	}
 
-	dispatchContext, allowed := h.chatDispatch(c)
-	if !allowed {
-		return
-	}
+	dispatchContext := h.chatDispatch(c)
 
 	session, err := h.DB.GetOrCreateChatSession(c.Request.Context(), target.ItemType, target.ItemID, target.UserID, target.APIKeyID)
 	if err != nil {

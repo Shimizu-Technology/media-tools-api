@@ -286,7 +286,7 @@ func (h *Handler) PostCollectionChat(c *gin.Context) {
 		})
 		return
 	}
-	if !h.allowTextProcessing(c, req.Model, true) {
+	if !h.allowTextProcessing(c, req.Model, h.Summarizer.CheckChat) {
 		return
 	}
 
@@ -317,10 +317,7 @@ func (h *Handler) PostCollectionChat(c *gin.Context) {
 	contextLabel := fmt.Sprintf("collection '%s' containing %d items", col.Name, len(contents))
 
 	// Chat session
-	dispatchContext, allowed := h.chatDispatch(c)
-	if !allowed {
-		return
-	}
+	dispatchContext := h.chatDispatch(c)
 
 	session, err := h.DB.GetOrCreateChatSession(c.Request.Context(), "collection", id, userID, apiKeyID)
 	if err != nil {
