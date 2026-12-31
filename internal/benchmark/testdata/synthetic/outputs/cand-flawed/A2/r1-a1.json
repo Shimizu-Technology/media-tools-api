@@ -1,0 +1,16 @@
+{
+  "status": "completed",
+  "actual_model": "",
+  "actual_version": "",
+  "elapsed_ms": 16000,
+  "cost_micro_usd": 2500,
+  "segments": [
+    {
+      "start": 0,
+      "end": 24,
+      "text": "Note for the build: rotate the staging key before Friday and update the 3 dashboards.",
+      "speaker": "spk_0"
+    }
+  ],
+  "gaps": null
+}

@@ -1,0 +1,22 @@
+{
+  "status": "completed",
+  "actual_model": "synthetic-speech-legacy",
+  "actual_version": "2025-06-01",
+  "elapsed_ms": 84000,
+  "cost_micro_usd": 62500,
+  "segments": [
+    {
+      "start": 3,
+      "end": 28,
+      "text": "This is the second planning recording and it starts with the equipment budget.",
+      "speaker": "spk_0"
+    },
+    {
+      "start": 1450,
+      "end": 1480,
+      "text": "Final reminder, the equipment order closes on the 9th.",
+      "speaker": "spk_0"
+    }
+  ],
+  "gaps": null
+}

@@ -1,0 +1,93 @@
+{
+  "status": "completed",
+  "actual_model": "synthetic-speech-large",
+  "actual_version": "2026-11-01",
+  "elapsed_ms": 8000,
+  "cost_micro_usd": 6000,
+  "segments": [
+    {
+      "start": 0,
+      "end": 24,
+      "text": "Note for the build: rotate the staging key before Friday and update the 3 dashboards.",
+      "speaker": "spk_0",
+      "words": [
+        {
+          "w": "Note",
+          "start": 0,
+          "end": 1.6
+        },
+        {
+          "w": "for",
+          "start": 1.6,
+          "end": 3.2
+        },
+        {
+          "w": "the",
+          "start": 3.2,
+          "end": 4.8
+        },
+        {
+          "w": "build:",
+          "start": 4.8,
+          "end": 6.4
+        },
+        {
+          "w": "rotate",
+          "start": 6.4,
+          "end": 8
+        },
+        {
+          "w": "the",
+          "start": 8,
+          "end": 9.6
+        },
+        {
+          "w": "staging",
+          "start": 9.6,
+          "end": 11.2
+        },
+        {
+          "w": "key",
+          "start": 11.2,
+          "end": 12.8
+        },
+        {
+          "w": "before",
+          "start": 12.8,
+          "end": 14.4
+        },
+        {
+          "w": "Friday",
+          "start": 14.4,
+          "end": 16
+        },
+        {
+          "w": "and",
+          "start": 16,
+          "end": 17.6
+        },
+        {
+          "w": "update",
+          "start": 17.6,
+          "end": 19.2
+        },
+        {
+          "w": "the",
+          "start": 19.2,
+          "end": 20.8
+        },
+        {
+          "w": "3",
+          "start": 20.8,
+          "end": 22.4
+        },
+        {
+          "w": "dashboards.",
+          "start": 22.4,
+          "end": 24
+        }
+      ]
+    }
+  ],
+  "gaps": null
+}

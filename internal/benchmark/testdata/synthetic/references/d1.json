@@ -1,0 +1,53 @@
+{
+  "sample": "D1",
+  "checked": true,
+  "checked_by": "synthetic-fixture",
+  "duration_sec": 300,
+  "speakers": 1,
+  "excerpts": [
+    {
+      "start": 20,
+      "end": 45,
+      "text": "Recording from the market in Hagåtña, the fish delivery came at 6 this morning.",
+      "speaker": "S1"
+    },
+    {
+      "start": 120,
+      "end": 140,
+      "text": "",
+      "speaker": "S1",
+      "inaudible": true
+    },
+    {
+      "start": 200,
+      "end": 225,
+      "text": "We need 12 more coolers before the Saturday rush.",
+      "speaker": "S1"
+    }
+  ],
+  "entities": [
+    {
+      "text": "Hagåtña",
+      "critical": false
+    },
+    {
+      "text": "6",
+      "critical": true
+    },
+    {
+      "text": "12",
+      "critical": true
+    }
+  ],
+  "silence": null,
+  "anchors": [
+    {
+      "word": "fish",
+      "time": 32.5
+    },
+    {
+      "word": "coolers",
+      "time": 211.11
+    }
+  ]
+}

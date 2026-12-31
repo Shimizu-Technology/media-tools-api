@@ -314,6 +314,8 @@ func Setup(cfg RouterConfig) *gin.Engine {
 
 		// Ops
 		protected.GET("/ops/audio/health", h.GetAudioOpsHealth)
+		protected.GET("/ops/audio/timings", h.GetAudioOpsTimings)
+		protected.GET("/ops/audio/timings/:id", h.GetAudioOpsTimingByID)
 		protected.GET("/ops/ai-content-reports", h.ListAIContentReports)
 		protected.PATCH("/ops/ai-content-reports/:id", h.UpdateAIContentReport)
 	}

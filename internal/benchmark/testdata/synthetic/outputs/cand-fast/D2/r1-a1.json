@@ -1,0 +1,15 @@
+{
+  "status": "completed",
+  "actual_model": "synthetic-speech-small",
+  "actual_version": "2026-10-15",
+  "elapsed_ms": 6666,
+  "cost_micro_usd": 17200,
+  "segments": [
+    {
+      "start": 30,
+      "end": 55,
+      "text": "Windy outside the Yigo office, the generator test passed at 4 o'clock."
+    }
+  ],
+  "gaps": null
+}

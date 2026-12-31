@@ -1,0 +1,16 @@
+{
+  "status": "completed",
+  "actual_model": "synthetic-speech-legacy",
+  "actual_version": "2025-06-01",
+  "elapsed_ms": 26666,
+  "cost_micro_usd": 10000,
+  "segments": [
+    {
+      "start": 30,
+      "end": 55,
+      "text": "Windy outside the Yigo office, the generator test passed at 4 o'clock.",
+      "speaker": "spk_0"
+    }
+  ],
+  "gaps": null
+}

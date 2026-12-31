@@ -1,0 +1,151 @@
+{
+  "status": "completed",
+  "actual_model": "synthetic-speech-large",
+  "actual_version": "2026-11-01",
+  "elapsed_ms": 64000,
+  "cost_micro_usd": 240000,
+  "segments": [
+    {
+      "start": 12,
+      "end": 32,
+      "text": "Quick check in on the app release, Ken owns the store listing.",
+      "speaker": "spk_0",
+      "words": [
+        {
+          "w": "Quick",
+          "start": 12,
+          "end": 13.67
+        },
+        {
+          "w": "check",
+          "start": 13.67,
+          "end": 15.33
+        },
+        {
+          "w": "in",
+          "start": 15.33,
+          "end": 17
+        },
+        {
+          "w": "on",
+          "start": 17,
+          "end": 18.67
+        },
+        {
+          "w": "the",
+          "start": 18.67,
+          "end": 20.33
+        },
+        {
+          "w": "app",
+          "start": 20.33,
+          "end": 22
+        },
+        {
+          "w": "release,",
+          "start": 22,
+          "end": 23.67
+        },
+        {
+          "w": "Ken",
+          "start": 23.67,
+          "end": 25.33
+        },
+        {
+          "w": "owns",
+          "start": 25.33,
+          "end": 27
+        },
+        {
+          "w": "the",
+          "start": 27,
+          "end": 28.67
+        },
+        {
+          "w": "store",
+          "start": 28.67,
+          "end": 30.33
+        },
+        {
+          "w": "listing.",
+          "start": 30.33,
+          "end": 32
+        }
+      ]
+    },
+    {
+      "start": 32,
+      "end": 50,
+      "text": "I can finish the listing by the 21st if the screenshots are ready.",
+      "speaker": "spk_1",
+      "words": [
+        {
+          "w": "I",
+          "start": 32,
+          "end": 33.38
+        },
+        {
+          "w": "can",
+          "start": 33.38,
+          "end": 34.77
+        },
+        {
+          "w": "finish",
+          "start": 34.77,
+          "end": 36.15
+        },
+        {
+          "w": "the",
+          "start": 36.15,
+          "end": 37.54
+        },
+        {
+          "w": "listing",
+          "start": 37.54,
+          "end": 38.92
+        },
+        {
+          "w": "by",
+          "start": 38.92,
+          "end": 40.31
+        },
+        {
+          "w": "the",
+          "start": 40.31,
+          "end": 41.69
+        },
+        {
+          "w": "21st",
+          "start": 41.69,
+          "end": 43.08
+        },
+        {
+          "w": "if",
+          "start": 43.08,
+          "end": 44.46
+        },
+        {
+          "w": "the",
+          "start": 44.46,
+          "end": 45.85
+        },
+        {
+          "w": "screenshots",
+          "start": 45.85,
+          "end": 47.23
+        },
+        {
+          "w": "are",
+          "start": 47.23,
+          "end": 48.62
+        },
+        {
+          "w": "ready.",
+          "start": 48.62,
+          "end": 50
+        }
+      ]
+    }
+  ],
+  "gaps": null
+}

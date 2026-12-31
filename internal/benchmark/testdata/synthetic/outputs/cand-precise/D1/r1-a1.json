@@ -1,0 +1,147 @@
+{
+  "status": "completed",
+  "actual_model": "synthetic-speech-large",
+  "actual_version": "2026-11-01",
+  "elapsed_ms": 15111,
+  "cost_micro_usd": 30000,
+  "segments": [
+    {
+      "start": 20,
+      "end": 45,
+      "text": "Recording from the market in Hagåtña, the fish delivery came at 6 this morning.",
+      "speaker": "spk_0",
+      "words": [
+        {
+          "w": "Recording",
+          "start": 20,
+          "end": 21.79
+        },
+        {
+          "w": "from",
+          "start": 21.79,
+          "end": 23.57
+        },
+        {
+          "w": "the",
+          "start": 23.57,
+          "end": 25.36
+        },
+        {
+          "w": "market",
+          "start": 25.36,
+          "end": 27.14
+        },
+        {
+          "w": "in",
+          "start": 27.14,
+          "end": 28.93
+        },
+        {
+          "w": "Hagåtña,",
+          "start": 28.93,
+          "end": 30.71
+        },
+        {
+          "w": "the",
+          "start": 30.71,
+          "end": 32.5
+        },
+        {
+          "w": "fish",
+          "start": 32.5,
+          "end": 34.29
+        },
+        {
+          "w": "delivery",
+          "start": 34.29,
+          "end": 36.07
+        },
+        {
+          "w": "came",
+          "start": 36.07,
+          "end": 37.86
+        },
+        {
+          "w": "at",
+          "start": 37.86,
+          "end": 39.64
+        },
+        {
+          "w": "6",
+          "start": 39.64,
+          "end": 41.43
+        },
+        {
+          "w": "this",
+          "start": 41.43,
+          "end": 43.21
+        },
+        {
+          "w": "morning.",
+          "start": 43.21,
+          "end": 45
+        }
+      ]
+    },
+    {
+      "start": 200,
+      "end": 225,
+      "text": "We need 12 more coolers before the Saturday rush.",
+      "speaker": "spk_0",
+      "words": [
+        {
+          "w": "We",
+          "start": 200,
+          "end": 202.78
+        },
+        {
+          "w": "need",
+          "start": 202.78,
+          "end": 205.56
+        },
+        {
+          "w": "12",
+          "start": 205.56,
+          "end": 208.33
+        },
+        {
+          "w": "more",
+          "start": 208.33,
+          "end": 211.11
+        },
+        {
+          "w": "coolers",
+          "start": 211.11,
+          "end": 213.89
+        },
+        {
+          "w": "before",
+          "start": 213.89,
+          "end": 216.67
+        },
+        {
+          "w": "the",
+          "start": 216.67,
+          "end": 219.44
+        },
+        {
+          "w": "Saturday",
+          "start": 219.44,
+          "end": 222.22
+        },
+        {
+          "w": "rush.",
+          "start": 222.22,
+          "end": 225
+        }
+      ]
+    }
+  ],
+  "gaps": [
+    {
+      "start": 120,
+      "end": 140,
+      "reason": "uncertain speech"
+    }
+  ]
+}

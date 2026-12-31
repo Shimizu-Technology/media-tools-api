@@ -1,0 +1,78 @@
+{
+  "status": "completed",
+  "actual_model": "synthetic-speech-large",
+  "actual_version": "2026-11-01",
+  "elapsed_ms": 13333,
+  "cost_micro_usd": 24000,
+  "segments": [
+    {
+      "start": 30,
+      "end": 55,
+      "text": "Windy outside the Yigo office, the generator test passed at 4 o'clock.",
+      "speaker": "spk_0",
+      "words": [
+        {
+          "w": "Windy",
+          "start": 30,
+          "end": 32.08
+        },
+        {
+          "w": "outside",
+          "start": 32.08,
+          "end": 34.17
+        },
+        {
+          "w": "the",
+          "start": 34.17,
+          "end": 36.25
+        },
+        {
+          "w": "Yigo",
+          "start": 36.25,
+          "end": 38.33
+        },
+        {
+          "w": "office,",
+          "start": 38.33,
+          "end": 40.42
+        },
+        {
+          "w": "the",
+          "start": 40.42,
+          "end": 42.5
+        },
+        {
+          "w": "generator",
+          "start": 42.5,
+          "end": 44.58
+        },
+        {
+          "w": "test",
+          "start": 44.58,
+          "end": 46.67
+        },
+        {
+          "w": "passed",
+          "start": 46.67,
+          "end": 48.75
+        },
+        {
+          "w": "at",
+          "start": 48.75,
+          "end": 50.83
+        },
+        {
+          "w": "4",
+          "start": 50.83,
+          "end": 52.92
+        },
+        {
+          "w": "o'clock.",
+          "start": 52.92,
+          "end": 55
+        }
+      ]
+    }
+  ],
+  "gaps": null
+}

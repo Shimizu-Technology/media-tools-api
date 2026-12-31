@@ -1,0 +1,26 @@
+{
+  "status": "completed",
+  "actual_model": "synthetic-speech-small",
+  "actual_version": "2026-10-15",
+  "elapsed_ms": 7555,
+  "cost_micro_usd": 21500,
+  "segments": [
+    {
+      "start": 20,
+      "end": 45,
+      "text": "Recording from the market in Hagatna, the fish delivery came at 6 this morning."
+    },
+    {
+      "start": 200,
+      "end": 225,
+      "text": "We need 12 more coolers before the Saturday rush."
+    }
+  ],
+  "gaps": [
+    {
+      "start": 120,
+      "end": 140,
+      "reason": "uncertain speech"
+    }
+  ]
+}
