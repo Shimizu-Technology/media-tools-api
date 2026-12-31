@@ -1,13 +1,16 @@
 package transcriptformat
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -95,6 +98,7 @@ func TestNormalizeLayoutCollapsesExcessBlankLines(t *testing.T) {
 
 func TestFormatAcceptsSafeProviderOutput(t *testing.T) {
 	formatter := New("test-key", "gpt-test")
+	formatter.Policy.Now = func() time.Time { return time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC) }
 	formatter.httpClient = &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
 		if request.Header.Get("Authorization") != "Bearer test-key" {
 			t.Fatal("missing API authorization header")
@@ -113,6 +117,7 @@ func TestFormatAcceptsSafeProviderOutput(t *testing.T) {
 
 func TestFormatRejectsPlausibleWordCorrection(t *testing.T) {
 	formatter := New("test-key", "gpt-test")
+	formatter.Policy.Now = func() time.Time { return time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC) }
 	formatter.httpClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return formatterResponse(`{"text":"I am going to test this."}`), nil
 	})}
@@ -120,5 +125,25 @@ func TestFormatRejectsPlausibleWordCorrection(t *testing.T) {
 	_, err := formatter.Format(context.Background(), "i'm gonna test this")
 	if !errors.Is(err, ErrUnsafeRewrite) {
 		t.Fatalf("Format() error = %v, want ErrUnsafeRewrite", err)
+	}
+}
+
+func TestModelRetirementStopsRemainingFormattingChunks(t *testing.T) {
+	cutoff := time.Date(2027, 1, 13, 0, 0, 0, 0, time.UTC)
+	now := cutoff.Add(-time.Second)
+	formatter := New("synthetic-key", "fixture-formatter")
+	formatter.Policy.Now = func() time.Time { return now }
+	calls := 0
+	formatter.httpClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		calls++
+		now = cutoff
+		spoken := strings.TrimSpace(strings.Repeat("word ", maxChunkWords))
+		content, _ := json.Marshal(map[string]string{"text": spoken})
+		body, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"message": map[string]string{"content": string(content)}}}})
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(body))}, nil
+	})}
+	result, err := formatter.Format(context.Background(), strings.Repeat("word ", maxChunkWords+1))
+	if result != nil || !modelpolicy.Refused(err) || calls != 1 {
+		t.Fatalf("partial formatting was not refused: calls=%d, result=%v, error=%v", calls, result != nil, err)
 	}
 }

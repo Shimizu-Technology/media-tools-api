@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent } from 'react';
 import { ArrowUp, Loader2 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -6,7 +6,9 @@ import rehypeSanitize from 'rehype-sanitize';
 import { useNavigate } from 'react-router-dom';
 import { CitationRow } from './CitationChip';
 import { getChat, getErrorMessage, sendChatMessage, type ChatItemType, type ChatMessage, type Citation } from '../lib/api';
+import { chatDraft } from '../lib/chatDraft';
 import { itemDetailPath } from '../lib/library';
+import { useAuthContext } from '../contexts/useAuthContext';
 import { useAIProcessingConsent } from '../contexts/useAIProcessingConsent';
 import { AIContentReportButton } from './AIContentReportButton';
 import { Notice } from './ui/Field';
@@ -16,7 +18,7 @@ import { Notice } from './ui/Field';
  * scrolls inside its own box, and only when a new message arrives: opening an
  * item never moves the page.
  */
-export function ChatPanel({ itemId, itemType, placeholder, onCitationClick, autoFocus = false, fill = false }: {
+export function ChatPanel({ itemId, itemType, placeholder, onCitationClick, autoFocus = false, fill = false, readOnly = false }: {
   itemId: string;
   itemType: ChatItemType;
   placeholder: string;
@@ -24,10 +26,13 @@ export function ChatPanel({ itemId, itemType, placeholder, onCitationClick, auto
   autoFocus?: boolean;
   /** Grow to the container's height (sheet, side panel) instead of a fixed box. */
   fill?: boolean;
+  readOnly?: boolean;
 }) {
   const { requestConsent } = useAIProcessingConsent();
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [input, setInput] = useState('');
+  const { user } = useAuthContext();
+  const draft = useMemo(() => chatDraft(user?.id, itemType, itemId), [user?.id, itemType, itemId]);
+  const input = useSyncExternalStore(draft.subscribe, draft.read);
   const [isLoading, setIsLoading] = useState(true);
   const [isSending, setIsSending] = useState(false);
   const [error, setError] = useState('');
@@ -66,17 +71,15 @@ export function ChatPanel({ itemId, itemType, placeholder, onCitationClick, auto
   const send = async (event?: FormEvent) => {
     event?.preventDefault();
     const text = input.trim();
-    if (!text || isSending) return;
+    if (!text || isSending || readOnly) return;
     if (!(await requestConsent())) return;
     setIsSending(true);
     setError('');
-    setInput('');
     try {
-      const response = await sendChatMessage(itemType, itemId, text);
+      const response = await draft.send(input, () => sendChatMessage(itemType, itemId, text));
       setMessages((previous) => [...previous, ...response.messages]);
     } catch (err) {
       setError(getErrorMessage(err));
-      setInput(text);
     } finally {
       setIsSending(false);
     }
@@ -88,7 +91,7 @@ export function ChatPanel({ itemId, itemType, placeholder, onCitationClick, auto
         {isLoading ? (
           <p className="flex min-h-11 items-center gap-2 text-callout text-text-secondary" role="status"><Loader2 className="h-4 w-4 animate-spin" />Loading the conversation…</p>
         ) : messages.length === 0 ? (
-          <p className="py-2 text-callout text-text-secondary">Ask anything about this. Answers cite where they came from.</p>
+          <p className="py-2 text-callout text-text-secondary">{readOnly ? 'No previous questions.' : 'Ask anything about this. Answers cite where they came from.'}</p>
         ) : (
           <ol className="space-y-5 pb-2">
             {messages.map((message) => message.role === 'user' ? (
@@ -109,28 +112,33 @@ export function ChatPanel({ itemId, itemType, placeholder, onCitationClick, auto
         )}
       </div>
       {error && <div className="mt-3"><Notice tone="error">{error}</Notice></div>}
-      <form onSubmit={(event) => void send(event)} className="mt-3 flex items-end gap-2 rounded-[24px] bg-surface-2 py-0.5 pl-4 pr-0.5">
-        <label className="sr-only" htmlFor={`ask-${itemType}-${itemId}`}>{placeholder}</label>
-        <textarea
-          id={`ask-${itemType}-${itemId}`}
-          value={input}
-          onChange={(event) => setInput(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-              event.preventDefault();
-              void send();
-            }
-          }}
-          placeholder={placeholder}
-          rows={1}
-          autoFocus={autoFocus}
-          data-autofocus={autoFocus || undefined}
-          className="max-h-40 min-h-[42px] flex-1 resize-none bg-transparent py-2.5 leading-6 text-text outline-none placeholder:text-text-secondary [field-sizing:content]"
-        />
-        <button type="submit" aria-label="Send" disabled={isSending || !input.trim()} className="pressable flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-accent-fill text-on-accent disabled:opacity-40">
-          {isSending ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowUp className="h-[18px] w-[18px]" />}
-        </button>
-      </form>
+      {readOnly ? (
+        <p className="mt-3 text-callout text-text-secondary" role="status">You can ask new questions once processing finishes successfully.</p>
+      ) : (
+        <form onSubmit={(event) => void send(event)} className="mt-3 flex items-end gap-2 rounded-[24px] bg-surface-2 py-0.5 pl-4 pr-0.5">
+          <label className="sr-only" htmlFor={`ask-${itemType}-${itemId}`}>{placeholder}</label>
+          <textarea
+            id={`ask-${itemType}-${itemId}`}
+            value={input}
+            onChange={(event) => draft.write(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                void send();
+              }
+            }}
+            placeholder={placeholder}
+            rows={1}
+            readOnly={isSending}
+            autoFocus={autoFocus}
+            data-autofocus={autoFocus || undefined}
+            className="max-h-40 min-h-[42px] flex-1 resize-none bg-transparent py-2.5 leading-6 text-text outline-none placeholder:text-text-secondary [field-sizing:content]"
+          />
+          <button type="submit" aria-label="Send" disabled={isSending || !input.trim()} className="pressable flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-accent-fill text-on-accent disabled:opacity-40">
+            {isSending ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowUp className="h-[18px] w-[18px]" />}
+          </button>
+        </form>
+      )}
     </div>
   );
 }

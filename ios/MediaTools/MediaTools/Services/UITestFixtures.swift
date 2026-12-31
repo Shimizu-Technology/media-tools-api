@@ -268,6 +268,11 @@ final class UITestAPIProtocol: URLProtocol {
             return true
         }
         if method == "POST", path.hasSuffix("/retry") {
+            if itemID == Self.audioID, Self.isSpeechOutage {
+                Self.withEdits { $0.statuses[itemID] = "completed" }
+                respond(Self.richAudio)
+                return true
+            }
             Self.withEdits { $0.statuses[itemID] = "processing" }
             respond(["id": itemID, "title": "Retried", "status": "processing"])
             return true
@@ -415,6 +420,10 @@ final class UITestAPIProtocol: URLProtocol {
             respond(transcript(status: "failed"))
         } else if path.hasSuffix("/chat"), request.httpMethod == "GET" {
             respond(["messages": []])
+        } else if path.hasSuffix("/chat"), request.httpMethod == "POST",
+                  ProcessInfo.processInfo.arguments.contains("-ui-test-stalled-chat") {
+            // Keep the request pending until the test closes the app.
+            return
         } else {
             fail()
         }
@@ -619,11 +628,17 @@ final class UITestAPIProtocol: URLProtocol {
         After. It’s not worth holding anything for, and I’d rather not rush the copy. Send me the timeline when you have it and I’ll book the build for Friday.
         """
 
+    private static var isSpeechOutage: Bool {
+        ProcessInfo.processInfo.arguments.contains("-ui-test-speech-outage")
+    }
+
     private static var richAudio: [String: Any] {
-        [
+        let failed = isSpeechOutage && withEdits { $0.statuses[audioID] == nil }
+        var item: [String: Any] = [
             "id": audioID,
             "title": "Monday planning call",
-            "status": "completed",
+            "status": failed ? "failed" : "completed",
+            "audio_s3_status": "uploaded",
             "transcript_text": richTranscript,
             "formatted_transcript_text": richTranscript,
             "formatting_status": "completed",
@@ -644,6 +659,10 @@ final class UITestAPIProtocol: URLProtocol {
                 "Book the TestFlight build for Friday.",
             ],
         ]
+        if failed {
+            item["error_message"] = "Speech transcription is unavailable. Keep the original recording and try again when transcription is restored."
+        }
+        return item
     }
 
     private static var richSegments: [[String: Any]] {

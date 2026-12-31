@@ -118,7 +118,9 @@ export function ItemDetailPage() {
   // Segments and the playback address belong to one item: keyed by it, so a
   // late answer for the previous item never shows up on the next.
   const [segmentState, setSegmentState] = useState<{ key: string; list: MediaSegment[] } | null>(null);
-  const [videoSummary, setVideoSummary] = useState<Summary | null | undefined>(undefined);
+  const [videoSummaries, setVideoSummaries] = useState<Summary[] | undefined>(undefined);
+  const videoSummary = videoSummaries?.[0];
+  const savedVideoSummary = videoSummaries?.find((summary) => summary.status === 'completed');
   const [audioSource, setAudioSource] = useState<{ id: string; url: string } | null>(null);
   const [automaticSummaries, setAutomaticSummaries] = useState<boolean | undefined>(undefined);
   const [showVideo, setShowVideo] = useState(false);
@@ -144,14 +146,14 @@ export function ItemDetailPage() {
     if (type !== 'transcript' || !itemId) return;
     try {
       const summaries = await getSummaries(itemId);
-      setVideoSummary(summaries[0] ?? null);
+      setVideoSummaries(summaries);
     } catch {
-      setVideoSummary((current) => current ?? null);
+      setVideoSummaries((current) => current ?? []);
     }
   }, [itemId, type]);
 
   useEffect(() => {
-    queueMicrotask(() => { setItem(null); setLoadError(''); setVideoSummary(undefined); setShowVideo(false); setTab('summary'); setPlayback({ segment: null, playing: false }); });
+    queueMicrotask(() => { setItem(null); setLoadError(''); setVideoSummaries(undefined); setShowVideo(false); setTab('summary'); setPlayback({ segment: null, playing: false }); });
     void load();
     if (!itemId || !validType) return;
     getLibraryPreferences(type, itemId).then(setPreferences).catch(() => undefined);
@@ -161,19 +163,22 @@ export function ItemDetailPage() {
   const status = item?.status ?? '';
   const audio = type === 'audio' ? (item as AudioTranscription | null) : null;
   const complete = status === 'completed';
+  const canRead = complete || Boolean(audio?.transcript_text);
+  // A successful retry replaces the segments and removes the old chat.
+  const contentKey = `${type}:${itemId}:${complete}`;
 
   useEffect(() => {
     if (complete && type === 'transcript') void loadVideoSummary();
   }, [complete, loadVideoSummary, type]);
 
   useEffect(() => {
-    if (!itemId || !validType || !complete) return;
+    if (!itemId || !validType || !canRead) return;
     let current = true;
-    const key = `${type}:${itemId}`;
+    const key = contentKey;
     getMediaSegments(type, itemId).then((result) => { if (current) setSegmentState({ key, list: result }); }).catch(() => { if (current) setSegmentState({ key, list: [] }); });
     return () => { current = false; };
-  }, [complete, itemId, type, validType]);
-  const segmentsLoaded = segmentState?.key === `${type}:${itemId}`;
+  }, [canRead, contentKey, itemId, type, validType]);
+  const segmentsLoaded = segmentState?.key === contentKey;
   const segments = useMemo(() => (segmentsLoaded && segmentState ? segmentState.list : []), [segmentState, segmentsLoaded]);
   const timedSegments = useMemo(() => segments.filter((segment) => typeof segment.start_ms === 'number'), [segments]);
   // Fires a few times a second; state only changes when the line does.
@@ -238,7 +243,7 @@ export function ItemDetailPage() {
   useEffect(() => {
     const link = parseDeepLink(searchParams, type, itemId);
     if (!link) { consumedLink.current = ''; return; }
-    if (consumedLink.current === link.key || !item || !isCurrentItem || !complete) return;
+    if (consumedLink.current === link.key || !item || !isCurrentItem || !canRead) return;
     const action = deepLinkAction(link, {
       type,
       audioPlayerReady: playerRef.current !== null,
@@ -256,7 +261,7 @@ export function ItemDetailPage() {
         : { segment_id: 'link', item_type: type, item_id: item.id, page_number: link.target.page };
     }
     setSearchParams({}, { replace: true });
-  }, [audioURL, audioUnavailable, complete, hasVideo, isCurrentItem, item, itemId, searchParams, segmentsLoaded, setSearchParams, type]);
+  }, [audioURL, audioUnavailable, canRead, hasVideo, isCurrentItem, item, itemId, searchParams, segmentsLoaded, setSearchParams, type]);
 
   useEffect(() => {
     if (!landingRef.current || searchParams.has('t') || searchParams.has('page')) return;
@@ -321,18 +326,23 @@ export function ItemDetailPage() {
       errorMessage: audio.summary_error_message,
       reportTarget: { type: 'audio_summary', id: audio.id },
     }
-    : type === 'transcript' && videoSummary !== undefined
+    : type === 'transcript' && videoSummaries !== undefined
       ? {
         status: videoSummary ? videoSummary.status : 'none',
-        text: videoSummary?.summary_text || '',
-        keyPoints: parseKeyPoints(videoSummary?.key_points),
+        text: savedVideoSummary?.summary_text || '',
+        keyPoints: parseKeyPoints(savedVideoSummary?.key_points),
         actionItems: [],
         decisions: [],
-        evidence: videoSummary?.evidence,
+        evidence: savedVideoSummary?.evidence,
         errorMessage: videoSummary?.error_message,
-        reportTarget: videoSummary ? { type: 'transcript_summary', id: videoSummary.id } : undefined,
+        reportTarget: savedVideoSummary ? { type: 'transcript_summary', id: savedVideoSummary.id } : undefined,
       }
       : null;
+
+  const openSummaryOptions = () => {
+    setError('');
+    setDialog('summarize');
+  };
 
   const summarize = (contentType?: AudioContentType) => run('summary', async () => {
     if (type === 'audio' && audio) {
@@ -394,7 +404,7 @@ export function ItemDetailPage() {
     ...(type === 'audio' ? [{ label: 'Rename', icon: <Pencil />, onSelect: () => setDialog('rename') }] : []),
     ...(view.sourceURL ? [{ label: 'Open the source', icon: <ExternalLink />, onSelect: () => window.open(view.sourceURL, '_blank', 'noopener,noreferrer') }] : []),
     ...(complete && type !== 'pdf' && summary && !isActive(summary.status)
-      ? [{ label: summary.status === 'completed' ? 'Summarize again' : 'Summarize', icon: <RotateCcw />, onSelect: () => (type === 'audio' ? setDialog('summarize') : void summarize()) }]
+      ? [{ label: summary.status === 'completed' ? 'Summarize again' : 'Summarize', icon: <RotateCcw />, onSelect: () => (type === 'audio' ? openSummaryOptions() : void summarize()) }]
       : []),
     ...(audio && complete && (audio.formatting_status === 'none' || audio.formatting_status === 'failed')
       ? [{ label: 'Tidy into paragraphs', icon: <AlignLeft />, onSelect: formatTranscript }]
@@ -441,7 +451,7 @@ export function ItemDetailPage() {
         )}
 
         {message && <div className="mt-4"><Notice tone="success">{message}</Notice></div>}
-        {error && <div className="mt-4"><Notice tone="error">{error}</Notice></div>}
+        {error && dialog !== 'summarize' && <div className="mt-4"><Notice tone="error">{error}</Notice></div>}
 
         {isActive(status) && <ProgressNote label={view.progressLabel} progress={view.progress} onStop={audio ? stopProcessing : undefined} stopping={busy === 'cancel'} />}
 
@@ -470,25 +480,26 @@ export function ItemDetailPage() {
           </Notice></div>
         )}
 
-        {complete && type !== 'pdf' && (
+        {canRead && type !== 'pdf' && (
           <div className="mt-3">
             <Segmented block label="Show" value={tab} onChange={setTab} options={[{ value: 'summary', label: 'Summary' }, { value: 'transcript', label: 'Transcript' }]} />
           </div>
         )}
 
-        {complete && summary && type !== 'pdf' && (
+        {canRead && summary && type !== 'pdf' && (
           <div className="mt-4" hidden={tab !== 'summary'}>
             <SummarySection
               summary={summary}
-              onSummarize={() => (type === 'audio' && summary.status !== 'none' ? setDialog('summarize') : void summarize())}
+              onSummarize={() => (type === 'audio' && summary.status !== 'none' ? openSummaryOptions() : void summarize())}
               busy={busy === 'summary'}
               onCitationClick={openCitation}
               automaticSummaries={type === 'audio' ? automaticSummaries : undefined}
+              canSummarize={complete}
             />
           </div>
         )}
 
-        {complete && (
+        {canRead && (
           <div className="mt-4" hidden={type !== 'pdf' && tab !== 'transcript'}>
             <TranscriptSection
               title={type === 'pdf' ? 'Text' : 'Transcript'}
@@ -497,7 +508,7 @@ export function ItemDetailPage() {
               segments={segments}
               onCitationClick={openCitation}
               formatting={audio ? { status: audio.formatting_status, error: audio.formatting_error_message } : undefined}
-              onFormat={audio ? formatTranscript : undefined}
+              onFormat={audio && complete ? formatTranscript : undefined}
               formatBusy={busy === 'format'}
               preferTimestamps={type === 'audio'}
               activeSegment={playback.segment}
@@ -507,23 +518,23 @@ export function ItemDetailPage() {
         )}
       </article>
 
-      {complete && (
+      {canRead && (
         <>
           {/* Wide windows: the conversation sits beside the reading column. */}
           <aside className="hidden xl:block" aria-labelledby="ask-heading">
             <div className="sticky top-8 flex h-[calc(100dvh-4rem)] flex-col rounded-lg bg-surface p-4">
-              <h2 id="ask-heading" className="mb-3 text-heading">Ask</h2>
-              <ChatPanel itemId={item.id} itemType={type} placeholder={askPlaceholder} onCitationClick={openCitation} fill />
+              <h2 id="ask-heading" className="mb-3 text-heading">{complete ? 'Ask' : 'Conversation'}</h2>
+              <ChatPanel key={contentKey} itemId={item.id} itemType={type} placeholder={askPlaceholder} onCitationClick={openCitation} fill readOnly={!complete} />
             </div>
           </aside>
           {/* Otherwise one button at the thumb opens it. */}
           <div className="pointer-events-none fixed inset-x-0 bottom-0 z-20 px-4 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:left-[var(--sidebar-width)] md:px-8 xl:hidden" data-app-chrome>
             <button type="button" onClick={() => setDialog('ask')} className="pressable pointer-events-auto mx-auto flex min-h-[3.25rem] w-full max-w-3xl items-center justify-center gap-2 rounded-full bg-accent-fill text-body font-semibold text-on-accent shadow-overlay">
-              <Sparkles className="h-[18px] w-[18px]" aria-hidden="true" />Ask about this
+              <Sparkles className="h-[18px] w-[18px]" aria-hidden="true" />{complete ? 'Ask about this' : 'View conversation'}
             </button>
           </div>
-          <Dialog open={dialog === 'ask'} onClose={() => setDialog(null)} title="Ask" size="lg">
-            <div className="flex h-[min(70dvh,640px)] flex-col"><ChatPanel itemId={item.id} itemType={type} placeholder={askPlaceholder} onCitationClick={(citation) => { setDialog(null); openCitation(citation); }} autoFocus fill /></div>
+          <Dialog open={dialog === 'ask'} onClose={() => setDialog(null)} title={complete ? 'Ask' : 'Conversation'} size="lg">
+            <div className="flex h-[min(70dvh,640px)] flex-col"><ChatPanel key={contentKey} itemId={item.id} itemType={type} placeholder={askPlaceholder} onCitationClick={(citation) => { setDialog(null); openCitation(citation); }} autoFocus fill readOnly={!complete} /></div>
           </Dialog>
         </>
       )}
@@ -532,7 +543,7 @@ export function ItemDetailPage() {
       {audio && <RenameDialog open={dialog === 'rename'} name={audio.original_name} onClose={() => setDialog(null)} onSave={(name) => void run('rename', async () => { setItem(await renameAudioTranscription(audio.id, name)); setDialog(null); })} busy={busy === 'rename'} />}
       <ExportDialog open={dialog === 'export'} formats={exportFormats} onClose={() => setDialog(null)} onChoose={(format) => void exportItem(format)} busy={busy === 'export'} />
       <TagsDialog open={dialog === 'tags'} tags={preferences.tags} onClose={() => setDialog(null)} onSave={(tags) => void savePreferences({ tags })} busy={busy === 'preferences'} />
-      {audio && <SummarizeDialog open={dialog === 'summarize'} initial={audio.content_type || 'general'} onClose={() => setDialog(null)} onSubmit={(contentType) => void summarize(contentType)} busy={busy === 'summary'} />}
+      {audio && <SummarizeDialog open={dialog === 'summarize'} initial={audio.content_type || 'general'} error={error} onClose={() => setDialog(null)} onSubmit={(contentType) => void summarize(contentType)} busy={busy === 'summary'} />}
     </div>
   );
 }
@@ -647,7 +658,7 @@ function TagsDialog({ open, tags, onClose, onSave, busy }: { open: boolean; tags
   );
 }
 
-function SummarizeDialog({ open, initial, onClose, onSubmit, busy }: { open: boolean; initial: AudioContentType; onClose: () => void; onSubmit: (type: AudioContentType) => void; busy: boolean }) {
+function SummarizeDialog({ open, initial, error, onClose, onSubmit, busy }: { open: boolean; initial: AudioContentType; error: string; onClose: () => void; onSubmit: (type: AudioContentType) => void; busy: boolean }) {
   const [value, setValue] = useState<AudioContentType>(initial);
   return (
     <Dialog open={open} onClose={onClose} title="Summarize" footer={<div className="flex justify-end gap-2"><Button onClick={onClose}>Cancel</Button><Button variant="primary" busy={busy} onClick={() => onSubmit(value)}>Summarize</Button></div>}>
@@ -659,6 +670,7 @@ function SummarizeDialog({ open, initial, onClose, onSubmit, busy }: { open: boo
           </button>
         ))}
       </div>
+      {error && <div className="mt-3"><Notice tone="error">{error}</Notice></div>}
     </Dialog>
   );
 }

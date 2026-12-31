@@ -14,6 +14,7 @@ import (
 	"sync"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
 )
 
 const evidenceBatchCharacterBudget = 42_000
@@ -115,6 +116,10 @@ func (s *Service) SummarizeAudioEvidence(ctx context.Context, segments []Evidenc
 }
 
 func (s *Service) summarizeEvidence(ctx context.Context, segments []EvidenceSegment, opts Options, audio bool) (*citedPartial, error) {
+	if err := s.CheckSummary(opts.Model); err != nil {
+		return nil, err
+	}
+	ctx = withSelectedModel(ctx, opts.Model)
 	segments = usableEvidence(segments)
 	if len(segments) == 0 {
 		return nil, fmt.Errorf("no source evidence is available")
@@ -260,9 +265,10 @@ func (s *Service) ChatEvidence(
 	messages []ChatMessage,
 	modelOverride string,
 ) (*CitedChatResult, error) {
-	if !s.hasCompletionProvider() {
-		return nil, fmt.Errorf("AI provider key not configured; set OPENROUTER_API_KEY or OPENAI_API_KEY")
+	if err := s.CheckChat(modelOverride); err != nil {
+		return nil, err
 	}
+	ctx = withSelectedModel(ctx, modelOverride)
 	segments = usableEvidence(segments)
 	if len(segments) == 0 {
 		return nil, fmt.Errorf("no source evidence is available")
@@ -376,7 +382,7 @@ func (s *Service) sendJSONCompletion(
 	ctx context.Context,
 	reqBody chatRequest,
 ) (completion completionResult, status int, responseBody []byte, err error) {
-	if strings.TrimSpace(s.apiKey) == "" || s.shouldBypassOpenRouter() {
+	if s.useDirectRoute() {
 		return s.sendOpenAICompletion(ctx, reqBody)
 	}
 
@@ -392,16 +398,29 @@ func (s *Service) sendJSONCompletion(
 		return completion, status, responseBody, err
 	}
 
+	if policyErr := s.Policy.Check(modelpolicy.Text, s.openAIFallbackModel); policyErr != nil {
+		// The primary route may still recover. An expired fallback must
+		// not turn a retryable primary failure into a terminal refusal.
+		return completion, status, responseBody, err
+	}
 	fallbackStatus := status
 	var providerErr *ProviderError
 	if errors.As(err, &providerErr) {
 		fallbackStatus = providerErr.StatusCode
 	}
+	log.Printf("OpenRouter completion failed with status %d; retrying with direct OpenAI model %s", fallbackStatus, s.openAIFallbackModel)
+	fallback, code, body, fallbackErr := s.sendOpenAICompletion(ctx, reqBody)
+	// The cutoff can pass between the precheck and the dispatch guard.
+	// Only a refusal of the fallback itself leaves the primary retryable.
+	if refused, ok := fallbackErr.(*modelpolicy.Unavailable); ok && !refused.ExplicitSelection {
+		return completion, status, responseBody, err
+	}
+	// A refused fallback must not redirect subsequent retries to the
+	// very route that just expired.
 	if fallbackStatus == http.StatusPaymentRequired {
 		s.deferOpenRouterAfterPaymentFailure()
 	}
-	log.Printf("OpenRouter completion failed with status %d; retrying with direct OpenAI model %s", fallbackStatus, s.openAIFallbackModel)
-	return s.sendOpenAICompletion(ctx, reqBody)
+	return fallback, code, body, fallbackErr
 }
 
 func (s *Service) sendOpenAICompletion(
@@ -409,7 +428,7 @@ func (s *Service) sendOpenAICompletion(
 	reqBody chatRequest,
 ) (completion completionResult, status int, responseBody []byte, err error) {
 	if strings.TrimSpace(s.openAIAPIKey) == "" || strings.TrimSpace(s.openAIFallbackModel) == "" {
-		return completionResult{}, 0, nil, fmt.Errorf("OpenAI summary fallback not configured")
+		return completionResult{}, 0, nil, &modelpolicy.Unavailable{Operation: modelpolicy.Text}
 	}
 	reqBody.Model = s.openAIFallbackModel
 	reqBody.Provider = nil
@@ -445,6 +464,17 @@ func (s *Service) sendProviderCompletion(
 		req.Header.Set("X-Title", "Media Tools API")
 	}
 
+	check := func() error {
+		if selected, _ := ctx.Value(selectedModelKey{}).(string); selected != "" {
+			if err := s.Policy.Check(modelpolicy.Text, selected); err != nil {
+				return &modelpolicy.Unavailable{Operation: modelpolicy.Text, ExplicitSelection: true}
+			}
+		}
+		return s.Policy.Check(modelpolicy.Text, reqBody.Model)
+	}
+	if err := modelpolicy.ReserveForDispatch(ctx, check); err != nil {
+		return completionResult{}, 0, nil, err
+	}
 	markProviderCall(ctx)
 	resp, err := s.httpClient.Do(req)
 	if err != nil {

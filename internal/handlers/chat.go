@@ -65,7 +65,7 @@ func (h *Handler) loadAudioChatTarget(c *gin.Context) (*chatTarget, *models.Erro
 			Code:    http.StatusNotFound,
 		}, http.StatusNotFound
 	}
-	if at.Status != "completed" || at.TranscriptText == "" {
+	if at.TranscriptText == "" || (c.Request.Method != http.MethodGet && at.Status != "completed") {
 		return nil, &models.ErrorResponse{
 			Error:   "transcription_not_ready",
 			Message: "Audio transcription is not ready for chat",
@@ -165,16 +165,8 @@ func (h *Handler) getChatResponse(c *gin.Context, target *chatTarget) {
 }
 
 func (h *Handler) postChatResponse(c *gin.Context, target *chatTarget, req models.CreateChatMessageRequest) {
-	if h.Summarizer == nil {
-		c.JSON(http.StatusServiceUnavailable, models.ErrorResponse{
-			Error:   "service_unavailable",
-			Message: "AI chat is not configured. Set the OPENROUTER_API_KEY environment variable.",
-			Code:    http.StatusServiceUnavailable,
-		})
-		return
-	}
 
-	if !h.allowAIModel(c, req.Model) {
+	if !h.allowTextProcessing(c, req.Model, h.Summarizer.CheckChat) {
 		return
 	}
 
@@ -187,6 +179,8 @@ func (h *Handler) postChatResponse(c *gin.Context, target *chatTarget, req model
 		})
 		return
 	}
+
+	dispatchContext := h.chatDispatch(c)
 
 	session, err := h.DB.GetOrCreateChatSession(c.Request.Context(), target.ItemType, target.ItemID, target.UserID, target.APIKeyID)
 	if err != nil {
@@ -215,15 +209,6 @@ func (h *Handler) postChatResponse(c *gin.Context, target *chatTarget, req model
 		Role:      "user",
 		Content:   req.Message,
 		ModelUsed: "",
-	}
-	if err := h.DB.CreateChatMessage(c.Request.Context(), userMsg); err != nil {
-		log.Printf("Chat message save failed (session %s): %v", session.ID, err)
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
-			Error:   "database_error",
-			Message: "Failed to save message",
-			Code:    http.StatusInternalServerError,
-		})
-		return
 	}
 
 	chatHistory := make([]summary.ChatMessage, 0, len(history)+1)
@@ -271,16 +256,29 @@ func (h *Handler) postChatResponse(c *gin.Context, target *chatTarget, req model
 	}
 
 	answer, err := h.Summarizer.ChatEvidence(
-		c.Request.Context(),
+		dispatchContext,
 		target.ContextLabel,
 		evidenceservice.ToSummarySegments(segments, target.Title),
 		chatHistory,
 		req.Model,
 	)
+	if writeModelUnavailable(c, err) || writeAIUsageCap(c, err) {
+		return
+	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
 			Error:   "ai_error",
 			Message: summary.PublicChatErrorMessage(err),
+			Code:    http.StatusInternalServerError,
+		})
+		return
+	}
+
+	if err := h.DB.CreateChatMessage(c.Request.Context(), userMsg); err != nil {
+		log.Printf("Chat message save failed (session %s): %v", session.ID, err)
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
+			Error:   "database_error",
+			Message: "Failed to save message",
 			Code:    http.StatusInternalServerError,
 		})
 		return

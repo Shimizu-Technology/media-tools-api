@@ -66,6 +66,13 @@ struct AudioTranscription: Identifiable, Codable {
     /// Exactly 200 peaks from 0 to 100 for the player, computed by the server from the
     /// stored audio. Absent until the server has them, and then the player has no bars.
     var waveform: [Int]? = nil
+    var audioS3Status: String? = nil
+
+    // Transcription can fail or be retried while the saved recording stays playable.
+    // Completed items from older servers may omit their storage status.
+    var canPlayRecording: Bool {
+        isComplete || audioS3Status == "uploaded"
+    }
 
     var displayTitle: String {
         title ?? originalName ?? filename ?? "(Untitled Recording)"

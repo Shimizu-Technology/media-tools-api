@@ -216,7 +216,7 @@ func (h *Handler) ListTranscripts(c *gin.Context) {
 //	  "transcript_id": "uuid-here",
 //	  "length": "medium",      // optional: short, medium, detailed
 //	  "style": "bullet",       // optional: bullet, narrative, academic
-//	  "model": "openai/gpt-4o" // optional: override default model
+//	  "model": "" // optional: override default model
 //	}
 func (h *Handler) CreateSummary(c *gin.Context) {
 	var req models.CreateSummaryRequest
@@ -229,7 +229,7 @@ func (h *Handler) CreateSummary(c *gin.Context) {
 		return
 	}
 
-	if !h.allowAIModel(c, req.Model) {
+	if !h.allowTextProcessing(c, req.Model, h.Summarizer.CheckSummary) {
 		return
 	}
 
@@ -282,14 +282,6 @@ func (h *Handler) CreateSummary(c *gin.Context) {
 		ContentType:  req.ContentType,
 		Status:       models.StatusPending,
 	}
-	if err := h.DB.CreateSummary(c.Request.Context(), summaryRecord); err != nil {
-		log.Printf("failed to create summary job: %v", err)
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
-			Error: "database_error", Message: "Failed to create summary job", Code: http.StatusInternalServerError,
-		})
-		return
-	}
-
 	// Submit summary generation job
 	payload, err := json.Marshal(worker.SummaryPayload{
 		TranscriptID: req.TranscriptID,
@@ -300,27 +292,26 @@ func (h *Handler) CreateSummary(c *gin.Context) {
 		SummaryID:    summaryRecord.ID,
 	})
 	if err != nil {
-		summaryRecord.Status = models.StatusFailed
-		summaryRecord.ErrorMessage = "failed to prepare summary job"
-		_ = h.DB.UpdateSummary(c.Request.Context(), summaryRecord)
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
 			Error: "internal_error", Message: "Failed to prepare summary job", Code: http.StatusInternalServerError,
 		})
 		return
 	}
 
-	job := worker.Job{
-		ID:        summaryRecord.ID,
-		Type:      worker.JobSummaryGeneration,
-		Payload:   payload,
-		CreatedAt: time.Now(),
-	}
-
-	if err := h.Worker.Submit(job); err != nil {
-		log.Printf("Summary %s queued durably; payload refresh failed and recovery was signaled: %v", summaryRecord.ID, err)
+	if err := h.DB.CreateSummary(c.Request.Context(), summaryRecord, payload, usageAccount(c)); err != nil {
+		if writeAIUsageCap(c, err) {
+			return
+		}
+		log.Printf("failed to create summary job: %v", err)
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
+			Error: "database_error", Message: "Failed to create summary job", Code: http.StatusInternalServerError,
+		})
+		return
 	}
 
 	middleware.SetActivityItem(c, "transcript", req.TranscriptID)
+	h.Worker.Wake()
+
 	c.JSON(http.StatusAccepted, gin.H{
 		"message":       "Summary generation started",
 		"summary_id":    summaryRecord.ID,

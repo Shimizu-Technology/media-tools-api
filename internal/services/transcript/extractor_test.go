@@ -10,6 +10,12 @@ package transcript
 import (
 	"context"
 	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
 	"strings"
 	"testing"
 )
@@ -495,21 +501,114 @@ func TestBuildBaseArgs_IncludesCookiesAndProxy(t *testing.T) {
 	}
 }
 
+type fakeVideoSpeech struct {
+	availability func() error
+	calls        int
+}
+
+func (f *fakeVideoSpeech) CheckAvailability() error {
+	return f.availability()
+}
+
+func (f *fakeVideoSpeech) TranscribeForYouTube(ctx context.Context, _ io.Reader, _ string) (*WhisperResult, error) {
+	if err := f.CheckAvailability(); err != nil {
+		return nil, err
+	}
+	if err := modelpolicy.ReserveForDispatch(ctx, f.CheckAvailability); err != nil {
+		return nil, err
+	}
+	f.calls++
+	return &WhisperResult{Text: "Synthetic video speech", Duration: 5}, nil
+}
+
+func fakeVideoExtractor(t *testing.T, captions bool) *YtDlpExtractor {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "synthetic-yt-dlp")
+	script := `#!/bin/sh
+case "$1" in
+  --dump-json) printf '%s' '{"id":"synthetic","title":"Synthetic video","duration":5}'; exit 0 ;;
+esac
+for arg do
+    if [ "$previous" = --output ]; then
+        output="$arg"
+        break
+    fi
+    previous="$arg"
+done
+case "$1" in
+    --extract-audio) printf '%s' 'synthetic audio' > "$output" ;;
+esac
+`
+	if captions {
+		script += `
+case "$1" in
+    --skip-download) printf '%s\n' WEBVTT '' '00:00:00.000 --> 00:00:05.000' 'Synthetic captions' > "${output%/*}/fixture.en.vtt" ;;
+esac
+`
+	}
+	if err := os.WriteFile(path, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	return &YtDlpExtractor{ytDlpPath: path}
+}
+
 func TestDurationGuardRejectsBeforeWhisperFallback(t *testing.T) {
 	expected := errors.New("quota denied")
-	extractor := NewExtractor("/usr/bin/false")
+	extractor := fakeVideoExtractor(t, false)
+	speech := &fakeVideoSpeech{availability: func() error { return nil }}
+	extractor.SetWhisperFallback(speech)
 	calls := 0
-	ctx := WithDurationGuard(context.Background(), func(seconds float64) error {
+	ctx := WithDurationGuard(context.Background(), func(_ context.Context, seconds float64, preview bool) error {
+		if !preview {
+			t.Fatal("download reached dispatch before checking eligibility")
+		}
 		calls++
-		if seconds != 0 {
-			t.Fatal("unexpected metadata")
+		if seconds != 5 {
+			t.Fatalf("duration = %v, want 5", seconds)
 		}
 		return expected
 	})
 	if _, err := extractor.ExtractFromURL(ctx, "https://example.invalid/video", "test"); !errors.Is(err, expected) {
-		t.Fatal("duration guard did not stop extraction")
+		t.Fatal("duration guard did not stop fallback")
 	}
-	if calls != 1 {
-		t.Fatal("duration guard not called")
+	if calls != 1 || speech.calls != 0 {
+		t.Fatalf("guard calls=%d, speech calls=%d", calls, speech.calls)
+	}
+}
+
+func TestModelRetirementVideoKeepsCaptionsWithoutSpeech(t *testing.T) {
+	cutoff := time.Date(2027, 2, 25, 0, 0, 0, 0, time.UTC)
+	now := cutoff.Add(-time.Second)
+	policy := modelpolicy.Policy{Now: func() time.Time { return now }}
+	speech := &fakeVideoSpeech{availability: func() error { return policy.Check(modelpolicy.Speech, "whisper-1") }}
+	ctx := context.Background()
+	charges := 0
+	ctx = WithDurationGuard(ctx, func(_ context.Context, _ float64, preview bool) error {
+		if !preview {
+			charges++
+		}
+		return nil
+	})
+	captionless := fakeVideoExtractor(t, false)
+	captionless.SetWhisperFallback(speech)
+	if _, err := captionless.ExtractFromURL(ctx, "https://example.invalid/video", "test"); err != nil {
+		t.Fatal(err)
+	}
+	now = cutoff
+	for range 2 {
+		if _, err := captionless.ExtractFromURL(ctx, "https://example.invalid/video", "test"); !modelpolicy.Refused(err) {
+			t.Fatalf("captionless video error at cutoff = %v", err)
+		}
+	}
+	if charges != 1 || speech.calls != 1 {
+		t.Fatalf("refused video affected usage: charges=%d, speech calls=%d", charges, speech.calls)
+	}
+	captioned := fakeVideoExtractor(t, true)
+	captioned.SetWhisperFallback(speech)
+	if result, err := captioned.ExtractFromURL(ctx, "https://example.invalid/video", "test"); err != nil || result.Transcript != "Synthetic captions" {
+		t.Fatalf("captioned video result=%+v, error=%v", result, err)
+	}
+	if charges != 2 || speech.calls != 1 {
+		t.Fatalf("captioned video usage: charges=%d, speech calls=%d", charges, speech.calls)
 	}
 }

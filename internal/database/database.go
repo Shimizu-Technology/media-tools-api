@@ -287,7 +287,12 @@ func (db *DB) DeleteTranscript(ctx context.Context, id string) error {
 // --- Summary Operations ---
 
 // CreateSummary inserts a new summary record.
-func (db *DB) CreateSummary(ctx context.Context, s *models.Summary) error {
+func (db *DB) CreateSummary(ctx context.Context, s *models.Summary, payload []byte, account string) error {
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	if len(s.Evidence) == 0 {
 		s.Evidence = []byte(`{}`)
 	}
@@ -299,35 +304,48 @@ func (db *DB) CreateSummary(ctx context.Context, s *models.Summary) error {
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 		RETURNING created_at, updated_at`
 
-	return db.QueryRowContext(ctx, query,
+	if err := tx.QueryRowContext(ctx, query,
 		s.ID, s.TranscriptID, s.ModelUsed, s.PromptUsed,
 		s.SummaryText, s.KeyPoints, s.Evidence, s.Length, s.Style,
 		s.ContentType, s.Status, s.ErrorMessage,
-	).Scan(&s.CreatedAt, &s.UpdatedAt)
+	).Scan(&s.CreatedAt, &s.UpdatedAt); err != nil {
+		return err
+	}
+	// Link a refundable slot to the exact job before a worker can claim it.
+	payload, err = reserveSummarySlot(ctx, tx, account, payload)
+	if err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `
+		UPDATE background_jobs SET payload = $2::jsonb
+		WHERE job_type = 'summary_generation' AND resource_id = $1 AND status = 'queued'`,
+		s.ID, string(payload))
+	if err != nil {
+		return err
+	}
+	// Do not commit a reservation without a corresponding queued job.
+	if count, err := result.RowsAffected(); err != nil {
+		return err
+	} else if count != 1 {
+		return fmt.Errorf("expected one queued summary job, updated %d", count)
+	}
+	return tx.Commit()
 }
 
-// UpdateSummary persists the latest lifecycle state and generated content.
-func (db *DB) UpdateSummary(ctx context.Context, s *models.Summary) error {
+// UpdateSummary publishes the result only while this exact claim owns the job.
+func (db *DB) UpdateSummary(ctx context.Context, s *models.Summary, lease SummaryLease) error {
 	if len(s.Evidence) == 0 {
 		s.Evidence = []byte(`{}`)
 	}
-	result, err := db.ExecContext(ctx, `
+	return db.writeSummary(ctx, lease, "summary_generation", s.ID, true, `
 		UPDATE summaries
 		SET model_used = $2, prompt_used = $3, summary_text = $4,
 			key_points = $5, evidence = $6, length = $7, style = $8, content_type = $9,
 			status = $10, error_message = $11
-		WHERE id = $1`,
+		WHERE id = $1 AND status='processing'`,
 		s.ID, s.ModelUsed, s.PromptUsed, s.SummaryText, s.KeyPoints, s.Evidence,
 		s.Length, s.Style, s.ContentType, s.Status, s.ErrorMessage,
 	)
-	if err != nil {
-		return fmt.Errorf("failed to update summary: %w", err)
-	}
-	rows, _ := result.RowsAffected()
-	if rows == 0 {
-		return fmt.Errorf("summary not found")
-	}
-	return nil
 }
 
 // ListRecoverableSummaries returns jobs that were queued or interrupted.
@@ -832,23 +850,15 @@ func (db *DB) PrepareAudioRetranscriptionForActor(ctx context.Context, at *model
 	if at == nil {
 		return nil, false, fmt.Errorf("audio transcription is required")
 	}
-	if len(at.SummaryEvidence) == 0 {
-		at.SummaryEvidence = []byte(`{}`)
-	}
-
+	// Never write the caller's snapshot of the summary back. Even an
+	// unchanged pending status fires the enqueue trigger and can replace a
+	// manual model choice and its pending_usage marker. Serialize admission
+	// with QueueAudioSummary on this row until the summary is terminal.
 	const updateSQL = `
 		updated AS (
 			UPDATE audio_transcriptions AS a
-			SET duration = $3, language = $4, transcript_text = $5,
-				formatted_transcript_text = $6, formatting_status = $7,
-				formatting_model = $8, formatting_version = $9,
-				formatting_error_message = $10, word_count = $11,
-				status = $12, error_message = $13,
-				processing_stage = $14, processing_progress = $15, retry_count = $16,
-				content_type = $17, summary_text = $18, key_points = $19,
-				action_items = $20, decisions = $21, summary_model = $22,
-				summary_length = $23, summary_status = $24, summary_evidence = $25,
-				summary_error_message = $26, quality_warning = $27, omitted_ranges = $28
+			SET status = $3, error_message = $4,
+				processing_stage = $5, processing_progress = $6
 			FROM previous AS p
 			WHERE a.id = p.id
 			RETURNING a.id
@@ -865,6 +875,7 @@ func (db *DB) PrepareAudioRetranscriptionForActor(ctx context.Context, at *model
 				WHERE id = $1
 				  AND api_key_id = $2
 				  AND status IN ('completed', 'failed')
+				  AND summary_status NOT IN ('pending', 'processing')
 				FOR UPDATE
 			),
 			` + updateSQL
@@ -876,6 +887,7 @@ func (db *DB) PrepareAudioRetranscriptionForActor(ctx context.Context, at *model
 				WHERE id = $1
 				  AND user_id = $2
 				  AND status IN ('completed', 'failed')
+				  AND summary_status NOT IN ('pending', 'processing')
 				FOR UPDATE
 			),
 			` + updateSQL
@@ -886,11 +898,7 @@ func (db *DB) PrepareAudioRetranscriptionForActor(ctx context.Context, at *model
 
 	var previous models.AudioTranscription
 	err := db.GetContext(ctx, &previous, query,
-		at.ID, ownerArg, at.Duration, at.Language, at.TranscriptText,
-		at.FormattedTranscript, at.FormattingStatus, at.FormattingModel, at.FormattingVersion, at.FormattingError,
-		at.WordCount, at.Status, at.ErrorMessage, at.ProcessingStage, at.ProcessingProgress, at.RetryCount,
-		at.ContentType, at.SummaryText, at.KeyPoints, at.ActionItems, at.Decisions, at.SummaryModel, at.SummaryLength,
-		at.SummaryStatus, at.SummaryEvidence, at.SummaryErrorMessage, at.QualityWarning, at.OmittedRanges,
+		at.ID, ownerArg, at.Status, at.ErrorMessage, at.ProcessingStage, at.ProcessingProgress,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
@@ -1031,7 +1039,7 @@ func (db *DB) ListRecoverableAudioTranscriptions(ctx context.Context, limit int)
 }
 
 // UpdateAudioSummary updates the summary fields of an audio transcription (MTA-22).
-func (db *DB) UpdateAudioSummary(ctx context.Context, at *models.AudioTranscription) error {
+func (db *DB) UpdateAudioSummary(ctx context.Context, at *models.AudioTranscription, lease SummaryLease) error {
 	if len(at.SummaryEvidence) == 0 {
 		at.SummaryEvidence = []byte(`{}`)
 	}
@@ -1040,14 +1048,13 @@ func (db *DB) UpdateAudioSummary(ctx context.Context, at *models.AudioTranscript
 		SET content_type = $2, summary_text = $3, key_points = $4, action_items = $5,
 			decisions = $6, summary_model = $7, summary_length = $8,
 			summary_status = $9, summary_evidence = $10, summary_error_message = $11
-		WHERE id = $1`
+		WHERE id = $1 AND summary_status='processing'`
 
-	_, err := db.ExecContext(ctx, query,
+	return db.writeSummary(ctx, lease, "audio_summary", at.ID, true, query,
 		at.ID, at.ContentType, at.SummaryText, at.KeyPoints,
 		at.ActionItems, at.Decisions, at.SummaryModel, at.SummaryLength,
 		at.SummaryStatus, at.SummaryEvidence, at.SummaryErrorMessage,
 	)
-	return err
 }
 
 // ListRecoverableAudioSummaries returns summary jobs interrupted by a restart.

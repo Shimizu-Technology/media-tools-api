@@ -107,13 +107,7 @@ type AudioUploadCompleteRequest struct {
 // Frontend should poll GET /api/v1/audio/transcriptions/:id for completion.
 // This async pattern handles long audio files without timeout issues.
 func (h *Handler) TranscribeAudio(c *gin.Context) {
-	// Check if Whisper transcriber is configured
-	if h.AudioTranscriber == nil || !h.AudioTranscriber.IsConfigured() {
-		c.JSON(http.StatusServiceUnavailable, models.ErrorResponse{
-			Error:   "service_unavailable",
-			Message: "Audio transcription is not configured. Set the OPENAI_API_KEY environment variable to enable Whisper transcription.",
-			Code:    http.StatusServiceUnavailable,
-		})
+	if writeModelUnavailable(c, h.AudioTranscriber.CheckAvailability()) {
 		return
 	}
 
@@ -238,6 +232,17 @@ func (h *Handler) TranscribeAudio(c *gin.Context) {
 		APIKeyID:           actor.APIKeyID,
 	}
 
+	if err := h.AudioTranscriber.CheckAvailability(); err != nil {
+		_ = os.Remove(tempFilePath)
+		if audioS3Key != "" {
+			if deleteErr := h.AudioStorage.DeleteObject(c.Request.Context(), audioS3Key); deleteErr != nil {
+				log.Printf("Failed to clean up refused recording upload: %v", deleteErr)
+			}
+		}
+		writeModelUnavailable(c, err)
+		return
+	}
+
 	if err := h.DB.CreateAudioTranscriptionWithJob(c.Request.Context(), at, tempFilePath); err != nil {
 		os.Remove(tempFilePath)
 		if quotaCreationError(c, err) {
@@ -310,6 +315,10 @@ func (h *Handler) PresignAudioUpload(c *gin.Context) {
 			Message: "Authentication required",
 			Code:    http.StatusUnauthorized,
 		})
+		return
+	}
+
+	if writeModelUnavailable(c, h.AudioTranscriber.CheckAvailability()) {
 		return
 	}
 
@@ -481,6 +490,10 @@ func (h *Handler) CompleteAudioUpload(c *gin.Context) {
 		writeCompletedAudioUploadResponse(c, existing, findErr)
 		return
 	}
+	if writeModelUnavailable(c, h.AudioTranscriber.CheckAvailability()) {
+		return
+	}
+
 	objectInfo, err := h.AudioStorage.HeadObject(c.Request.Context(), req.ObjectKey)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, models.ErrorResponse{
@@ -515,6 +528,10 @@ func (h *Handler) CompleteAudioUpload(c *gin.Context) {
 		UserID:             session.UserID,
 		APIKeyID:           session.APIKeyID,
 	}
+	if writeModelUnavailable(c, h.AudioTranscriber.CheckAvailability()) {
+		return
+	}
+
 	if err := h.DB.CompleteAudioUploadAndCreateTranscription(c.Request.Context(), session.ID, at); err != nil {
 		if quotaCreationError(c, err) {
 			return
@@ -710,6 +727,10 @@ func (h *Handler) RetryAudioTranscription(c *gin.Context) {
 		return
 	}
 
+	if writeModelUnavailable(c, h.AudioTranscriber.CheckAvailability()) {
+		return
+	}
+
 	tempFilePath := "" // The durable worker downloads and retries storage failures.
 
 	payload := worker.AudioPayload{
@@ -757,7 +778,7 @@ func (h *Handler) RetryAudioTranscription(c *gin.Context) {
 		os.Remove(tempFilePath)
 		c.JSON(http.StatusConflict, models.ErrorResponse{
 			Error:   "already_processing",
-			Message: "This recording is already being transcribed.",
+			Message: "A transcription or summary is in progress. Wait for it to finish before retrying.",
 			Code:    http.StatusConflict,
 		})
 		return
@@ -798,6 +819,13 @@ func (h *Handler) FormatAudioTranscript(c *gin.Context) {
 		return
 	}
 
+	if writeModelUnavailable(c, h.TranscriptFormatter.CheckAvailability()) {
+		return
+	}
+
+	if account := usageAccount(c); account != "" && !h.ensureUsage(c, account) {
+		return
+	}
 	if err := h.DB.QueueAudioTranscriptFormatting(c.Request.Context(), at.ID); err != nil {
 		if database.IsUsageCap(err) {
 			authError(c, 402, "monthly_ai_cap", "Monthly AI limit reached; try again next month")
@@ -948,21 +976,11 @@ func (h *Handler) ListAudioTranscriptions(c *gin.Context) {
 //
 //	{
 //	  "content_type": "phone_call",  // phone_call, meeting, voice_memo, interview, lecture, general
-//	  "model": "openai/gpt-4o",     // override AI model
+//	  "model": "",     // override AI model
 //	  "length": "medium"             // short, medium, detailed
 //	}
 func (h *Handler) SummarizeAudio(c *gin.Context) {
 	id := c.Param("id")
-
-	// Check if summarizer is available
-	if h.Summarizer == nil {
-		c.JSON(http.StatusServiceUnavailable, models.ErrorResponse{
-			Error:   "service_unavailable",
-			Message: "AI summarization is not configured. Set the OPENROUTER_API_KEY environment variable.",
-			Code:    http.StatusServiceUnavailable,
-		})
-		return
-	}
 
 	// Get the transcription
 	actor := getActorOwnership(c)
@@ -998,7 +1016,7 @@ func (h *Handler) SummarizeAudio(c *gin.Context) {
 	var req models.SummarizeAudioRequest
 	c.ShouldBindJSON(&req) // Optional body — ok if empty
 
-	if !h.allowAIModel(c, req.Model) {
+	if !h.allowTextProcessing(c, req.Model, h.Summarizer.CheckSummary) {
 		return
 	}
 
@@ -1044,14 +1062,16 @@ func (h *Handler) SummarizeAudio(c *gin.Context) {
 		})
 		return
 	}
-	// Persist the exact request and pending state atomically. Submit below is an
-	// idempotent payload refresh plus low-latency wake-up, not the durability
-	// boundary.
+	// The queue transaction preserves the request and its reservation.
+	// Wake only signals workers so it cannot replace the durable payload.
 	at.SummaryStatus = "pending"
 	at.SummaryErrorMessage = ""
 	at.SummaryLength = req.Length
 	at.ContentType = contentType
-	if err := h.DB.QueueAudioSummary(c.Request.Context(), at, payload); err != nil {
+	if err := h.DB.QueueAudioSummary(c.Request.Context(), at, payload, usageAccount(c)); err != nil {
+		if writeAIUsageCap(c, err) {
+			return
+		}
 		if !errors.Is(err, database.ErrAudioSummaryNotQueueable) {
 			log.Printf("Failed to queue audio summary %s: %v", at.ID, err)
 			c.JSON(http.StatusInternalServerError, models.ErrorResponse{
@@ -1064,14 +1084,7 @@ func (h *Handler) SummarizeAudio(c *gin.Context) {
 		})
 		return
 	}
-	if err := h.Worker.Submit(worker.Job{
-		ID: at.ID, Type: worker.JobAudioSummary, Payload: payload, CreatedAt: time.Now(),
-	}); err != nil {
-		// The queue row committed with the audio state. Submit still emits a local
-		// wake signal after this refresh error, so the event-driven worker can
-		// recover the durable row without idle database polling.
-		log.Printf("Audio summary %s queued durably; payload refresh failed and recovery was signaled: %v", at.ID, err)
-	}
+	h.Worker.Wake()
 
 	c.JSON(http.StatusAccepted, at)
 }

@@ -8,8 +8,10 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jmoiron/sqlx"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
 )
 
 var ErrMonthlyUsageCap = errors.New("monthly usage cap reached")
@@ -56,6 +58,30 @@ func (db *DB) ReserveAIRequest(ctx context.Context, userID string) (time.Time, e
 		return time.Time{}, err
 	}
 	defer tx.Rollback()
+	month, err := reserveAIRequestTx(ctx, tx, userID)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if !month.IsZero() {
+		modelpolicy.OnRefusal(ctx, func(cleanup context.Context) error { return db.RefundAIRequest(cleanup, userID, month) })
+	}
+	return month, commitUsage(ctx, tx)
+}
+
+// Check once the billing writes hold their locks. The caller defers rollback.
+func commitUsage(ctx context.Context, tx *sqlx.Tx) error {
+	// Waiting on account or monthly quota locks may outlast the claim.
+	if err := lockUsageClaim(ctx, tx, false); err != nil {
+		return err
+	}
+	if err := modelpolicy.CheckDispatch(ctx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func reserveAIRequestTx(ctx context.Context, tx *sqlx.Tx, userID string) (time.Time, error) {
+	var err error
 	var exempt bool
 	var limit int64
 	if err = tx.QueryRowContext(ctx, `SELECT exempt,ai_request_limit FROM account_usage_policies WHERE user_id=$1 FOR UPDATE`, userID).Scan(&exempt, &limit); err != nil {
@@ -72,17 +98,28 @@ func (db *DB) ReserveAIRequest(ctx context.Context, userID string) (time.Time, e
 	if err != nil {
 		return time.Time{}, err
 	}
-	return month, tx.Commit()
+	return month, nil
 }
 func (db *DB) RefundAIRequest(ctx context.Context, userID string, month time.Time) error {
 	_, err := db.ExecContext(ctx, `UPDATE account_monthly_usage SET ai_requests=GREATEST(ai_requests-1,0) WHERE user_id=$1 AND month=$2`, userID, month)
 	return err
 }
 
+// CheckTranscriptionDuration uses the exact cap and retry arithmetic in the
+// database, then rolls back. Downloading a video can take minutes, so only a
+// later dispatch may commit the duration.
+func (db *DB) CheckTranscriptionDuration(ctx context.Context, userID, apiKeyID *string, resourceID string, seconds float64, defaults UsageDefaults) error {
+	return db.applyDuration(ctx, userID, apiKeyID, resourceID, seconds, true, defaults)
+}
+
 // ReserveTranscriptionDuration must precede paid transcription. Unknown or
 // invalid duration fails closed for capped accounts; owner/legacy work keeps
 // its existing recovery path. Each resource is charged once per UTC month.
 func (db *DB) ReserveTranscriptionDuration(ctx context.Context, userID *string, apiKeyID *string, resourceID string, seconds float64, defaults ...UsageDefaults) error {
+	return db.applyDuration(ctx, userID, apiKeyID, resourceID, seconds, false, defaults...)
+}
+
+func (db *DB) applyDuration(ctx context.Context, userID, apiKeyID *string, resourceID string, seconds float64, preview bool, defaults ...UsageDefaults) error {
 	var account string
 	if userID != nil {
 		account = *userID
@@ -104,18 +141,50 @@ func (db *DB) ReserveTranscriptionDuration(ctx context.Context, userID *string, 
 			return err
 		}
 	}
-	var capped bool
-	if err := db.GetContext(ctx, &capped, `SELECT EXISTS(SELECT 1 FROM account_usage_policies WHERE user_id=$1 AND NOT exempt)`, account); err != nil {
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
 		return err
 	}
-	if !capped {
+	defer tx.Rollback()
+	if err := lockUsageClaim(ctx, tx, false); err != nil {
+		return err
+	}
+	var exempt bool
+	if err := tx.GetContext(ctx, &exempt, `SELECT exempt FROM account_usage_policies WHERE user_id=$1 FOR UPDATE`, account); err != nil {
+		return err
+	}
+	if exempt {
 		return nil
 	}
 	if seconds <= 0 || math.IsNaN(seconds) || math.IsInf(seconds, 0) {
 		return ErrMonthlyUsageCap
 	}
-	_, err := db.ExecContext(ctx, `SELECT reserve_transcription_usage($1,$2,$3,FALSE)`, account, resourceID, int64(math.Ceil(seconds)))
-	return err
+	// Save whether this resource was already metered. A refusal on a retry
+	// must not refund a previous provider call, even at a month boundary.
+	var month time.Time
+	var paid bool
+	amount := int64(math.Ceil(seconds))
+	if err := tx.QueryRowContext(ctx, `WITH prior AS MATERIALIZED (
+        SELECT date_trunc('month',NOW() AT TIME ZONE 'UTC')::date AS period,
+          EXISTS(SELECT 1 FROM account_transcription_usage WHERE user_id=$1 AND resource_id=$2
+            AND month=date_trunc('month',NOW() AT TIME ZONE 'UTC')::date AND NOT provisional) AS paid
+        )
+        SELECT period, paid, reserve_transcription_usage($1,$2,$3,FALSE) FROM prior`, account, resourceID, amount).Scan(&month, &paid, new(any)); err != nil {
+		return err
+	}
+	if preview {
+		return tx.Rollback()
+	}
+	if !paid {
+		modelpolicy.OnRefusal(ctx, func(cleanup context.Context) error {
+			return db.refundClaimUsage(cleanup, `WITH released AS (
+                DELETE FROM account_transcription_usage WHERE user_id=$1 AND resource_id=$2 AND month=$3 AND seconds=$4 AND NOT provisional
+                RETURNING user_id,month,seconds)
+                UPDATE account_monthly_usage m SET transcription_seconds=m.transcription_seconds-r.seconds
+                FROM released r WHERE m.user_id=r.user_id AND m.month=r.month`, account, resourceID, month, amount)
+		})
+	}
+	return commitUsage(ctx, tx)
 }
 
 // CreateBatchWithTranscripts makes the whole admission atomic. A quota failure
@@ -180,6 +249,9 @@ func (db *DB) ReserveAutomaticAIRequest(ctx context.Context, userID, apiKeyID *s
 		return err
 	}
 	defer tx.Rollback()
+	if err := lockUsageClaim(ctx, tx, false); err != nil {
+		return err
+	}
 	var exempt bool
 	var limit int64
 	err = tx.QueryRowContext(ctx, `SELECT exempt,ai_request_limit FROM account_usage_policies WHERE user_id=$1 FOR UPDATE`, account).Scan(&exempt, &limit)
@@ -189,17 +261,18 @@ func (db *DB) ReserveAutomaticAIRequest(ctx context.Context, userID, apiKeyID *s
 	if exempt {
 		return nil
 	}
-	result, err := tx.ExecContext(ctx, `INSERT INTO account_ai_request_reservations(user_id,reservation_key,month) VALUES($1,$2,date_trunc('month',NOW() AT TIME ZONE 'UTC')::date) ON CONFLICT DO NOTHING`, account, key)
+	var month time.Time
+	err = tx.QueryRowContext(ctx, `INSERT INTO account_ai_request_reservations(user_id,reservation_key,month)
+ VALUES($1,$2,date_trunc('month',NOW() AT TIME ZONE 'UTC')::date)
+ ON CONFLICT DO NOTHING RETURNING month`, account, key).Scan(&month)
+	if errors.Is(err, sql.ErrNoRows) {
+		// Reusing a prior charge also authorizes a provider attempt.
+		return lockUsageClaim(ctx, tx, false)
+	}
 	if err != nil {
 		return err
 	}
-	count, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if count == 0 {
-		return nil
-	}
+	var count int64
 	err = tx.QueryRowContext(ctx, `INSERT INTO account_monthly_usage(user_id,month,ai_requests) VALUES($1,date_trunc('month',NOW() AT TIME ZONE 'UTC')::date,1) ON CONFLICT(user_id,month) DO UPDATE SET ai_requests=account_monthly_usage.ai_requests+1 WHERE account_monthly_usage.ai_requests<$2 RETURNING ai_requests`, account, limit).Scan(&count)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrMonthlyUsageCap
@@ -207,5 +280,11 @@ func (db *DB) ReserveAutomaticAIRequest(ctx context.Context, userID, apiKeyID *s
 	if err != nil {
 		return err
 	}
-	return tx.Commit()
+	modelpolicy.OnRefusal(ctx, func(cleanup context.Context) error {
+		return db.refundClaimUsage(cleanup, `WITH released AS (
+            DELETE FROM account_ai_request_reservations WHERE user_id=$1 AND reservation_key=$2 AND month=$3 RETURNING user_id,month)
+            UPDATE account_monthly_usage m SET ai_requests=ai_requests-1
+            FROM released r WHERE m.user_id=r.user_id AND m.month=r.month`, account, key, month)
+	})
+	return commitUsage(ctx, tx)
 }

@@ -24,6 +24,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
 )
 
 // Extractor defines the interface for transcript extraction.
@@ -67,7 +69,7 @@ type WhisperResult struct {
 // The TranscribeForYouTube method is used as a fallback when subtitles are unavailable.
 type WhisperTranscriber interface {
 	TranscribeForYouTube(ctx context.Context, audioData io.Reader, filename string) (*WhisperResult, error)
-	IsConfigured() bool
+	CheckAvailability() error
 }
 
 // YtDlpExtractor uses the yt-dlp CLI tool to extract transcripts.
@@ -145,10 +147,9 @@ type subtitle struct {
 
 type durationGuardKey struct{}
 
-// WithDurationGuard lets the account layer reserve actual video minutes before
-// a subtitle download or paid Whisper fallback. Keeping it in context preserves
-// the small Extractor interface used by existing implementations and tests.
-func WithDurationGuard(ctx context.Context, guard func(float64) error) context.Context {
+// WithDurationGuard separates early eligibility from actual billing. The
+// extractor never downloads fallback audio for an already over-limit account.
+func WithDurationGuard(ctx context.Context, guard func(context.Context, float64, bool) error) context.Context {
 	return context.WithValue(ctx, durationGuardKey{}, guard)
 }
 
@@ -158,14 +159,15 @@ func (e *YtDlpExtractor) ExtractFromURL(ctx context.Context, videoURL, videoID s
 	// Step 1: Get video metadata (title, channel, duration, available subtitles)
 	log.Printf("🎬 Extracting metadata for video: %s", videoURL)
 	metadata, metadataErr := e.getMetadata(ctx, videoURL)
-	if guard, ok := ctx.Value(durationGuardKey{}).(func(float64) error); ok {
-		duration := 0.0
-		if metadata != nil {
-			duration = metadata.Duration
+	durationGuard := func(ctx context.Context, preview bool) error {
+		if guard, ok := ctx.Value(durationGuardKey{}).(func(context.Context, float64, bool) error); ok {
+			duration := 0.0
+			if metadata != nil {
+				duration = metadata.Duration
+			}
+			return guard(ctx, duration, preview)
 		}
-		if err := guard(duration); err != nil {
-			return nil, err
-		}
+		return nil
 	}
 
 	// Step 2: Try subtitle extraction first
@@ -173,6 +175,9 @@ func (e *YtDlpExtractor) ExtractFromURL(ctx context.Context, videoURL, videoID s
 		log.Printf("📝 Extracting transcript for: %s", metadata.Title)
 		segments, lang, err := e.getTranscript(ctx, videoURL)
 		if err == nil {
+			if err := durationGuard(ctx, false); err != nil {
+				return nil, err
+			}
 			cleaned := transcriptFromSegments(segments)
 			wordCount := countWords(cleaned)
 			return &Result{
@@ -192,9 +197,16 @@ func (e *YtDlpExtractor) ExtractFromURL(ctx context.Context, videoURL, videoID s
 	}
 
 	// Step 3: Fallback to Whisper if configured
-	if e.whisper != nil && e.whisper.IsConfigured() {
+	if e.whisper != nil {
+		if err := e.whisper.CheckAvailability(); err != nil {
+			return nil, err
+		}
+		if err := durationGuard(ctx, true); err != nil {
+			return nil, err
+		}
+		reserveDuration := func(ctx context.Context) error { return durationGuard(ctx, false) }
 		log.Printf("🎤 Falling back to Whisper transcription for: %s", videoURL)
-		return e.extractWithWhisper(ctx, videoURL, videoID, metadata)
+		return e.extractWithWhisper(modelpolicy.WithReservation(ctx, reserveDuration), videoURL, videoID, metadata)
 	}
 
 	if metadataErr != nil {

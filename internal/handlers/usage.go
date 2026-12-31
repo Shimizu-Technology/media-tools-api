@@ -5,11 +5,10 @@ import (
 	"log"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/database"
 	"github.com/Shimizu-Technology/media-tools-api/internal/middleware"
-	"github.com/Shimizu-Technology/media-tools-api/internal/services/summary"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
 	"github.com/gin-gonic/gin"
 )
 
@@ -53,7 +52,7 @@ func (h *Handler) GetUsage(c *gin.Context) {
 // UsageGuard checks before accepting work. Database admission triggers reserve
 // one minute per new resource in the creation transaction, closing the race
 // between simultaneous API processes. Workers replace it with actual duration
-// before Whisper. Summary/chat calls reserve a request atomically here.
+// before speech dispatch. Text handlers check their route before usage.
 func (h *Handler) UsageGuard() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if c.Request.Method != "POST" {
@@ -62,10 +61,24 @@ func (h *Handler) UsageGuard() gin.HandlerFunc {
 		}
 		route := c.FullPath()
 		transcription := route == "/api/v1/transcripts" || route == "/api/v1/transcripts/batch" || route == "/api/v1/audio/transcribe" || route == "/api/v1/audio/uploads/presign" || route == "/api/v1/audio/uploads/complete" || strings.HasSuffix(route, "/retry")
-		formatting := route == "/api/v1/audio/transcriptions/:id/format"
-		ai := formatting || route == "/api/v1/summaries" || strings.HasSuffix(route, "/summarize") || strings.HasSuffix(route, "/chat") || strings.HasSuffix(route, "/messages")
+		switch route {
+		case "/api/v1/audio/transcribe", "/api/v1/audio/uploads/presign", "/api/v1/audio/transcriptions/:id/retry":
+			if writeModelUnavailable(c, h.AudioTranscriber.CheckAvailability()) {
+				c.Abort()
+				return
+			}
+		}
+		// Preserve the monthly cap response even for an incomplete request.
+		// The queue transaction checks it again under lock before returning 202.
+		if route == "/api/v1/summaries" || strings.HasSuffix(route, "/summarize") ||
+			strings.HasSuffix(route, "/chat") || strings.HasSuffix(route, "/messages") {
+			if !h.allowQueuedAI(c) {
+				c.Abort()
+				return
+			}
+		}
 		userID := usageAccount(c)
-		if userID == "" || (!transcription && !ai) {
+		if userID == "" || !transcription {
 			c.Next()
 			return
 		}
@@ -89,41 +102,52 @@ func (h *Handler) UsageGuard() gin.HandlerFunc {
 			c.Abort()
 			return
 		}
-		if formatting {
-			// Formatting is charged by its durable worker, for both manual and
-			// automatic jobs. Do not double-charge the HTTP enqueue operation.
-			if usage.AIRequests >= usage.AIRequestLimit {
-				authError(c, 402, "monthly_ai_cap", "Monthly AI limit reached; try again next month")
-				c.Abort()
-				return
-			}
-		} else if ai {
-			reservedMonth, reserveErr := h.DB.ReserveAIRequest(c.Request.Context(), userID)
-			err = reserveErr
-			if err != nil {
-				if database.IsUsageCap(err) {
-					authError(c, 402, "monthly_ai_cap", "Monthly summary and chat limit reached; try again next month")
-				} else {
-					log.Printf("AI usage reservation failed: %v", err)
-					authError(c, 503, "usage_unavailable", "Could not check account usage; retry")
-				}
-				c.Abort()
-				return
-			}
-			ctx, providerCalled := summary.TrackProviderCall(c.Request.Context())
-			c.Request = c.Request.WithContext(ctx)
-			defer func() {
-				if c.Writer.Status() >= 400 && !providerCalled.Load() {
-					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-					defer cancel()
-					if err := h.DB.RefundAIRequest(ctx, userID, reservedMonth); err != nil {
-						log.Printf("AI usage refund failed; manual reconciliation may be needed: %v", err)
-					}
-				}
-			}()
-		}
 		c.Next()
 	}
+}
+
+// allowQueuedAI is a read-only early check. It cannot reserve a slot.
+func (h *Handler) allowQueuedAI(c *gin.Context) bool {
+	account := usageAccount(c)
+	if account == "" {
+		return true
+	}
+	if !h.ensureUsage(c, account) {
+		return false
+	}
+	usage, err := h.DB.AccountUsage(c.Request.Context(), account)
+	if err != nil {
+		log.Printf("AI usage lookup failed: %v", err)
+		authError(c, http.StatusServiceUnavailable, "usage_unavailable", "Could not check account usage. Try again.")
+		return false
+	}
+	if !usage.Exempt && usage.AIRequests >= usage.AIRequestLimit {
+		writeAIUsageCap(c, database.ErrMonthlyUsageCap)
+		return false
+	}
+	return true
+}
+
+func writeAIUsageCap(c *gin.Context, err error) bool {
+	if !database.IsUsageCap(err) {
+		return false
+	}
+	authError(c, http.StatusPaymentRequired, "monthly_ai_cap", "Monthly summary and chat limit reached. Try again next month.")
+	return true
+}
+
+// chatDispatch applies the same limit as queued work, immediately before the
+// first permitted provider request. An unavailable route never spends a unit.
+func (h *Handler) chatDispatch(c *gin.Context) context.Context {
+	ctx := c.Request.Context()
+	account := usageAccount(c)
+	if account == "" {
+		return ctx
+	}
+	return modelpolicy.WithReservation(ctx, func(ctx context.Context) error {
+		_, err := h.DB.ReserveAIRequest(ctx, account)
+		return err
+	})
 }
 
 // quotaCreationError converts the database's atomic admission rejection to the

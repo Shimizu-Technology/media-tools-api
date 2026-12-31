@@ -627,7 +627,7 @@ struct ItemDetailView: View {
 
     @ViewBuilder
     private var audioPlayerSection: some View {
-        if let audio, audio.isComplete {
+        if let audio, audio.canPlayRecording {
             AudioPlayerView(
                 player: player,
                 audioId: audio.id,

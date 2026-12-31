@@ -25,6 +25,7 @@ import (
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/audio"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/storage"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/summary"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/transcriptformat"
 	webhookservice "github.com/Shimizu-Technology/media-tools-api/internal/services/webhook"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/worker"
 )
@@ -47,9 +48,10 @@ type Handler struct {
 	lastAuthPurge          atomic.Int64
 	DB                     *database.DB
 	Worker                 *worker.Pool
-	AudioTranscriber       *audio.Transcriber             // MTA-16: Whisper API transcriber
-	AudioStorage           *storage.S3                    // Raw audio storage + playback URLs
-	WebhookService         *webhookservice.Service        // MTA-18: Webhook notifications
+	AudioTranscriber       *audio.Transcriber      // MTA-16: Whisper API transcriber
+	AudioStorage           *storage.S3             // Raw audio storage + playback URLs
+	WebhookService         *webhookservice.Service // MTA-18: Webhook notifications
+	TranscriptFormatter    *transcriptformat.Formatter
 	Summarizer             *summary.Service               // MTA-22: AI summary service
 	JWTSecret              string                         // MTA-20: JWT signing secret
 	AdminAPIKey            string                         // Admin key for protected bootstrap operations

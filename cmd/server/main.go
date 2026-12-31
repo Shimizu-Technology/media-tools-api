@@ -247,6 +247,7 @@ func main() {
 		AudioTranscriber:                   audioTranscriber,
 		AudioStorage:                       audioStorage,
 		Webhooks:                           webhookService,
+		TranscriptFormatter:                transcriptFormatter,
 		Summarizer:                         summarizer,
 		JWTSecret:                          cfg.JWTSecret,
 		FirstPartyAuthEnabled:              cfg.FirstPartyAuthEnabled,

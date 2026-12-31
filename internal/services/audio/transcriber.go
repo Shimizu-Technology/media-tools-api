@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/transcript"
 )
 
@@ -96,6 +97,7 @@ type TranscriberOptions struct {
 
 // Transcriber handles media transcription via OpenAI's transcription API.
 type Transcriber struct {
+	Policy     modelpolicy.Policy
 	apiKey     string
 	model      string
 	language   string
@@ -144,7 +146,14 @@ func NewTranscriberWithOptions(apiKey string, opts TranscriberOptions) *Transcri
 
 // IsConfigured returns true if the OpenAI API key is set.
 func (t *Transcriber) IsConfigured() bool {
-	return t.apiKey != ""
+	return t != nil && t.apiKey != ""
+}
+
+func (t *Transcriber) CheckAvailability() error {
+	if !t.IsConfigured() {
+		return &modelpolicy.Unavailable{Operation: modelpolicy.Speech}
+	}
+	return t.Policy.Check(modelpolicy.Speech, t.model)
 }
 
 // Transcribe sends a media file containing audio to the transcription API and
@@ -153,8 +162,8 @@ func (t *Transcriber) IsConfigured() bool {
 // Go Pattern: We build a multipart form body manually. In Go, multipart.Writer
 // handles the boundary generation and MIME encoding — similar to FormData in JS.
 func (t *Transcriber) Transcribe(ctx context.Context, audioData io.Reader, filename string) (*TranscriptionResult, error) {
-	if !t.IsConfigured() {
-		return nil, fmt.Errorf("OpenAI API key not configured; set OPENAI_API_KEY environment variable")
+	if err := t.CheckAvailability(); err != nil {
+		return nil, err
 	}
 
 	// Stream multipart data through a pipe instead of copying files up to 24MB
@@ -183,7 +192,13 @@ func (t *Transcriber) Transcribe(ctx context.Context, audioData io.Reader, filen
 	req.Header.Set("Authorization", "Bearer "+t.apiKey)
 	req.Header.Set("Content-Type", contentType)
 
-	// Send the request
+	// The admission decision can change while queued work prepares its file.
+	dispatchErr := modelpolicy.ReserveForDispatch(ctx, t.CheckAvailability)
+	if dispatchErr != nil {
+		_ = bodyReader.CloseWithError(dispatchErr)
+		<-writeDone
+		return nil, dispatchErr
+	}
 	resp, err := t.httpClient.Do(req)
 	if err != nil {
 		// Unblock the multipart writer if the transport failed before consuming

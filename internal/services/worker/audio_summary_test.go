@@ -16,6 +16,10 @@ func TestAudioSummaryRecoveryPayloadPreservesRequestedLength(t *testing.T) {
 
 	payload := audioSummaryRecoveryPayload(at)
 
+	if payload.Model != "" {
+		t.Fatalf("recovery used old output attribution as a new model choice: %q", payload.Model)
+	}
+
 	if payload.Length != "detailed" {
 		t.Fatalf("Length = %q, want detailed", payload.Length)
 	}

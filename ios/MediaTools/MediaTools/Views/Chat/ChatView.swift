@@ -60,6 +60,8 @@ struct ChatView: View {
                 TextField("Ask about this", text: $input, axis: .vertical)
                     .lineLimit(1...4)
                     .focused($inputFocused)
+                    // Leave the composer available for restoring a failed question.
+                    .disabled(isSending)
                     .submitLabel(.send)
                     .onSubmit { Task { await send() } }
                     .padding(.horizontal, 16)
@@ -120,7 +122,7 @@ struct ChatView: View {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         guard await aiProcessingConsent.requestPermission() else { return }
-        guard !isSending else { return }
+        guard !isSending, input.trimmingCharacters(in: .whitespacesAndNewlines) == text else { return }
 
         let tempId = UUID().uuidString
         messages.append(ChatMessage(id: tempId, role: "user", content: text, citations: nil))

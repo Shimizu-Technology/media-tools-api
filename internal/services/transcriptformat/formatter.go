@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
 )
 
 const (
@@ -37,6 +39,7 @@ type Result struct {
 }
 
 type Formatter struct {
+	Policy     modelpolicy.Policy
 	apiKey     string
 	model      string
 	endpoint   string
@@ -62,9 +65,16 @@ func (f *Formatter) IsConfigured() bool {
 	return f != nil && f.apiKey != "" && f.model != ""
 }
 
-func (f *Formatter) Format(ctx context.Context, source string) (*Result, error) {
+func (f *Formatter) CheckAvailability() error {
 	if !f.IsConfigured() {
-		return nil, ErrNotConfigured
+		return &modelpolicy.Unavailable{Operation: modelpolicy.Format}
+	}
+	return f.Policy.Check(modelpolicy.Format, f.model)
+}
+
+func (f *Formatter) Format(ctx context.Context, source string) (*Result, error) {
+	if err := f.CheckAvailability(); err != nil {
+		return nil, err
 	}
 	source = strings.TrimSpace(source)
 	if source == "" {
@@ -138,6 +148,9 @@ func (f *Formatter) formatChunk(ctx context.Context, source string) (string, str
 	req.Header.Set("Authorization", "Bearer "+f.apiKey)
 	req.Header.Set("Content-Type", "application/json")
 
+	if err := modelpolicy.ReserveForDispatch(ctx, f.CheckAvailability); err != nil {
+		return "", "", err
+	}
 	resp, err := f.httpClient.Do(req)
 	if err != nil {
 		return "", "", fmt.Errorf("transcript formatting request failed: %w", err)

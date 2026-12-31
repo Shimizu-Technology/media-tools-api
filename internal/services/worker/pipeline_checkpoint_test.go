@@ -48,7 +48,7 @@ func TestCompletedChunkResumesWithoutProviderCall(t *testing.T) {
 	}
 	for attempt := 0; attempt < 2; attempt++ {
 		p := NewPool(1, 1, db, nil, nil)
-		p.SetAudioTranscriber(audio.NewTranscriber("fake-key"))
+		p.SetAudioTranscriber(audio.NewTranscriberWithOptions("fake-key", audio.TranscriberOptions{Model: "fixture-speech"}))
 		results, err := p.transcribeChunks(ctx, id, "private.mp3", []string{path}, 60, 60)
 		if err != nil {
 			t.Fatal(err)

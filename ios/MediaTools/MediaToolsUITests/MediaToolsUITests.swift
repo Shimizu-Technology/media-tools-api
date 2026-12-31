@@ -1421,6 +1421,40 @@ final class MediaToolsUITests: XCTestCase {
         )
     }
 
+    func testSavedAudioPlaysDuringSpeechOutageAndRetryClearsTheNotice() {
+        let app = XCUIApplication()
+        app.launchArguments = signedInFixture + [
+            "-ui-test-rich-content", "-ui-test-notification-route", "-ui-test-reset-recordings",
+            "-ui-test-ai-consent", "-ui-test-playable-audio", "-ui-test-speech-outage",
+        ]
+        app.launch()
+
+        let reason = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Speech transcription is unavailable")).firstMatch
+        XCTAssertTrue(reason.waitForExistence(timeout: 12))
+        let play = app.buttons["Play"]
+        guard play.waitForExistence(timeout: 5) else { return XCTFail("Missing saved audio") }
+        play.tap()
+        let pause = app.buttons["Pause"].firstMatch
+        guard pause.waitForExistence(timeout: 5) else { return XCTFail("Playback did not start") }
+        // The label changes optimistically. Require the local fixture's
+        // playhead to advance by at least one second before pausing it.
+        let advanced = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "value MATCHES %@", "0:(0[1-9]|[1-5][0-9]) of .+"),
+            object: pause
+        )
+        guard XCTWaiter.wait(for: [advanced], timeout: 8) == .completed else {
+            return XCTFail("Saved recording did not advance")
+        }
+        pause.tap()
+
+        let retry = app.buttons["Retry Transcription"]
+        if !retry.isHittable { app.swipeUp() }
+        retry.tap()
+        XCTAssertTrue(reason.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(retry.exists)
+        XCTAssertTrue(play.exists)
+    }
+
     func testAudioSummaryStylesMatchWhatTheServerAccepts() {
         let app = XCUIApplication()
         app.launchArguments = signedInFixture + [
@@ -1573,6 +1607,25 @@ final class MediaToolsUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["UI test recording"].waitForExistence(timeout: 10))
     }
 
+    func testPendingChatProtectsTheQuestionUntilTheServerResponds() {
+        let app = XCUIApplication()
+        app.launchArguments = signedInFixture + [
+            "-ui-test-ai-consent", "-ui-test-notification-route",
+            "-ui-test-reset-recordings", "-ui-test-stalled-chat",
+        ]
+        app.launch()
+        let ask = app.buttons["detail.ask"]
+        XCTAssertTrue(ask.waitForExistence(timeout: 10))
+        ask.tap()
+        let input = app.textFields.firstMatch
+        XCTAssertTrue(input.waitForExistence(timeout: 10))
+        input.tap()
+        input.typeText("What was decided?")
+        app.buttons["chat.send"].tap()
+        XCTAssertTrue(input.wait(for: \.isEnabled, toEqual: false, timeout: 5))
+        XCTAssertTrue(app.staticTexts["What was decided?"].exists)
+    }
+
     func testFailedChatSendGivesTheMessageBack() {
         let app = XCUIApplication()
         app.launchArguments = signedInFixture + [
@@ -1595,6 +1648,7 @@ final class MediaToolsUITests: XCTestCase {
 
         XCTAssertTrue(app.staticTexts["Couldn't send message"].waitForExistence(timeout: 10))
         app.alerts.buttons["OK"].tap()
+        XCTAssertTrue(input.isEnabled)
         XCTAssertEqual(input.value as? String, "What was decided?")
     }
 

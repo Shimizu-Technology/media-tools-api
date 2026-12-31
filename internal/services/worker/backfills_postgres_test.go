@@ -131,7 +131,7 @@ func TestBackfillDryRunDispatchAndLegacyCitedSummary(t *testing.T) {
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(response))}, nil
 	})
 	defer func() { http.DefaultTransport = original }()
-	if err := pool.processAudioSummary(Job{ID: id, QueueID: job.ID, Payload: job.Payload}); err != nil {
+	if err := runAudioSummaryFixture(t, pool, id, job.Payload); err != nil {
 		t.Fatal(err)
 	}
 	item, err := db.GetAudioTranscription(ctx, id)
@@ -152,7 +152,7 @@ func TestBackfillDryRunDispatchAndLegacyCitedSummary(t *testing.T) {
 	}
 	defer db.Exec(`DELETE FROM background_jobs WHERE resource_id=$1`, fresh)
 	again, _ := db.GetBackfillProgress(ctx, run)
-	if again.Queued != 1 {
+	if again.Queued != 0 || again.Completed != 1 {
 		t.Fatalf("new job distorted counts: %+v", again)
 	}
 }
@@ -399,7 +399,7 @@ func TestRejectedSummaryIsGeneratedOnceMore(t *testing.T) {
 			})
 			defer func() { http.DefaultTransport = original }()
 			payload, _ := json.Marshal(map[string]any{"audio_id": id, "length": "medium"})
-			err := pool.processAudioSummary(Job{ID: id, Payload: payload})
+			err := runAudioSummaryFixture(t, pool, id, payload)
 			if (err != nil) != (tc.wantStatus == "failed") {
 				t.Fatalf("err=%v", err)
 			}

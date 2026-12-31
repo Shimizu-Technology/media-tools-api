@@ -77,7 +77,7 @@ func TestReviewRecoveryPreservesBackfillAndCappedTitleRetry(t *testing.T) {
 	if !payload.Automatic || payload.TitleSource != "New Recording 42" || !payload.TitleOnly || payload.ContentType != "voice_memo" {
 		t.Fatalf("lost settings %+v", payload)
 	}
-	if _, err := db.Exec(`UPDATE background_jobs SET status='running',locked_by=$2,lease_expires_at=NOW()+INTERVAL '1 minute',attempts=1 WHERE id=$1`, job.ID, pool.instanceID); err != nil {
+	if err := db.Get(&job, `UPDATE background_jobs SET status='running',locked_by=$2,lease_expires_at=NOW()+INTERVAL '1 minute',attempts=1 WHERE id=$1 RETURNING *`, job.ID, pool.instanceID); err != nil {
 		t.Fatal(err)
 	}
 	job.Attempts = 1
@@ -105,7 +105,7 @@ func TestReviewRecoveryPreservesBackfillAndCappedTitleRetry(t *testing.T) {
 		calls++
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"model":"test/model","choices":[{"message":{"content":"A descriptive title"},"finish_reason":"stop"}]}`))}, nil
 	})
-	if err := pool.processAudioSummary(Job{ID: id, QueueID: job.ID, Payload: job.Payload}); err != nil {
+	if err := runAudioSummaryFixture(t, pool, id, job.Payload); err != nil {
 		t.Fatal(err)
 	}
 	at, err := db.GetAudioTranscription(ctx, id)
@@ -135,7 +135,7 @@ func TestReviewDisabledTitleOnlyDoesNotRemainPending(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := pool.processAudioSummary(Job{ID: id, Payload: payload}); err != nil {
+	if err := runAudioSummaryFixture(t, pool, id, payload); err != nil {
 		t.Fatal(err)
 	}
 	var status string
