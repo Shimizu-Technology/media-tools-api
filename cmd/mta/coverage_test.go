@@ -731,3 +731,58 @@ func TestResumePartialStatusAloneWarns(t *testing.T) {
 		t.Fatalf("missing partial warning: stdout=%q stderr=%q err=%v", stdout.String(), stderr.String(), err)
 	}
 }
+
+func TestLegacyAudioListingsCannotProveCompleteness(t *testing.T) {
+	withTestAPI(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/library/items":
+			io.WriteString(w, `{"data":[{"item_type":"audio","id":"`+audioID+`","title":"Memo","status":"completed"}],"page":1,"total_pages":1}`)
+		case "/api/v1/collections":
+			io.WriteString(w, `[{"id":"`+colID+`","name":"Notes"}]`)
+		case "/api/v1/collections/" + colID:
+			io.WriteString(w, `{"id":"`+colID+`","name":"Notes","items":[{"item_type":"audio","item_id":"`+audioID+`","item_title":"Memo","item_status":"completed"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	for _, args := range [][]string{{"list"}, {"search", "Memo"}, {"collection", "Notes"}} {
+		t.Run(args[0], func(t *testing.T) {
+			run := runItems
+			collection := args[0] == "collection"
+			if collection {
+				run, args = runCollection, args[1:]
+			}
+			out, _, err := runCLI(t, run, append(args, "--output", "json")...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var rows []collectionMemberItem
+			if collection {
+				var view collectionDetailView
+				if err := json.Unmarshal([]byte(out), &view); err != nil {
+					t.Fatal(err)
+				}
+				rows = view.Items
+			} else if err := json.Unmarshal([]byte(out), &rows); err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 1 || rows[0].Coverage == nil || rows[0].Coverage.Status != "unknown" || rows[0].Coverage.IsPartial {
+				t.Fatalf("legacy row misclassified: %s", out)
+			}
+			out, _, err = runCLI(t, run, args...)
+			if err != nil || !strings.Contains(out, "[coverage unknown] Memo") {
+				t.Fatalf("text %q, err %v", out, err)
+			}
+		})
+	}
+}
+
+func TestCompletedAudioUnknownCoverageWarnsWithoutChangingWords(t *testing.T) {
+	withTestAPI(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"id":"`+audioID+`","status":"completed","transcript_text":"Some words.","coverage":{"status":"unknown"}}`)
+	}))
+	out, warn, err := runCLI(t, runTranscribe, "--resume", "audio:"+audioID)
+	if err != nil || out != "Some words.\n" || !strings.Contains(warn, "coverage unknown") || !strings.Contains(warn, "mta items get audio:"+audioID) {
+		t.Fatalf("out %q warn %q err %v", out, warn, err)
+	}
+}

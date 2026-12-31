@@ -318,7 +318,7 @@ func summarizeLibraryItem(item libraryItem) (itemSummary, bool) {
 	}
 	var cov *transcriptCoverage
 	if kind.name == "audio" {
-		cov = normalizeCoverage(item.ID, item.Status, item.QualityWarning, item.OmittedRanges, item.Coverage)
+		cov = listingCoverage(item.ID, item.QualityWarning, item.OmittedRanges, item.Coverage)
 	}
 	return itemSummary{
 		Excerpt: item.Excerpt, Waveform: item.Waveform, Collections: item.Collections,
@@ -388,10 +388,7 @@ func printItemSummaries(stdout io.Writer, items []itemSummary, output string) er
 		return nil
 	}
 	for _, item := range items {
-		title := item.Title
-		if item.Coverage != nil && item.Coverage.IsPartial {
-			title = "[partial] " + title
-		}
+		title := listingTitle(item.Title, item.Status, item.Coverage)
 		fmt.Fprintf(stdout, "%s  %-10s  %s\n", item.Ref, item.Status, title)
 	}
 	return nil

@@ -199,7 +199,7 @@ func runCollection(args []string, stdout, stderr io.Writer) error {
 		}
 		var cov *transcriptCoverage
 		if kindName == "audio" {
-			cov = normalizeCoverage(strings.ToLower(entry.ItemID), entry.ItemStatus, entry.QualityWarning, entry.OmittedRanges, entry.Coverage)
+			cov = listingCoverage(strings.ToLower(entry.ItemID), entry.QualityWarning, entry.OmittedRanges, entry.Coverage)
 		}
 		view.Items = append(view.Items, collectionMemberItem{
 			ID:       entry.ID,
@@ -235,9 +235,7 @@ func runCollection(args []string, stdout, stderr io.Writer) error {
 		if title == "" {
 			title = "(untitled)"
 		}
-		if item.Coverage != nil && item.Coverage.IsPartial {
-			title = "[partial] " + title
-		}
+		title = listingTitle(title, item.Status, item.Coverage)
 		if _, err := fmt.Fprintf(stdout, "  %s  %-10s  %s\n", item.Ref, item.Status, title); err != nil {
 			return err
 		}

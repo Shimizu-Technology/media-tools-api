@@ -39,7 +39,7 @@ Use `audio:RETURNED_ID` to resume a local file upload. `--timeout` defaults to 3
 
 A partial transcription succeeds with exit code 0. For both new recordings and `--resume`, the CLI warns on stderr before printing the transcript. It lists known gaps or tells you when exact times are unavailable. Raw stdout contains only the words.
 
-**Scripts that need complete audio must check both `status == "completed"` and `coverage.status == "complete"`** in JSON. A false `is_partial` can also mean coverage is unknown. When coverage is partial, `coverage.missing_ranges` gives known start and end times in seconds. Older recordings can have a warning with an empty list of ranges.
+**Scripts that need complete audio must check both `status == "completed"` and `coverage.status == "complete"`** in JSON. A false `is_partial` can also mean coverage is unknown. On older servers, list, search and collection rows can lack all coverage fields. The CLI marks them as unknown. Use `mta items get audio:<id>` to check the recording details. When coverage is partial, `coverage.missing_ranges` gives known start and end times in seconds. Older recordings can have a warning with an empty list of ranges.
 
 A failed, cancelled or timed-out transcription exits nonzero with empty stdout. If the API showed an earlier transcript during the retry, the CLI prints the command to retrieve it on stderr. You can also run `mta items get audio:<id>` while waiting.
 

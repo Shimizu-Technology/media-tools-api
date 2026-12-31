@@ -39,10 +39,29 @@ func normalizeCoverage(id, status, warning string, omitted json.RawMessage, serv
 		}
 	case server.Status == "complete":
 		cov.Status = "complete"
-	case server.Status != "":
+	default:
 		cov.Status = "unknown"
 	}
 	return &cov
+}
+
+// Before coverage was added, list and collection responses omitted even the
+// legacy warning fields. Only detail responses can infer completeness from
+// the job status. A positive warning still proves a partial result here.
+func listingCoverage(id, warning string, omitted json.RawMessage, server *transcriptCoverage) *transcriptCoverage {
+	return normalizeCoverage(id, "", warning, omitted, server)
+}
+
+func listingTitle(title, status string, cov *transcriptCoverage) string {
+	if cov != nil {
+		if cov.IsPartial {
+			return "[partial] " + title
+		}
+		if status == "completed" && cov.Status == "unknown" {
+			return "[coverage unknown] " + title
+		}
+	}
+	return title
 }
 
 func stripServerPartialDecoration(input string) string {

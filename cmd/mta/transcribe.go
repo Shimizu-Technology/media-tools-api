@@ -139,8 +139,12 @@ func runTranscribe(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if result.Coverage != nil && result.Coverage.IsPartial {
-		writePartialCoverageWarning(stderr, result.reference(), result.Coverage)
+	if cov := result.Coverage; cov != nil && cov.Status != "complete" {
+		if cov.IsPartial {
+			writePartialCoverageWarning(stderr, result.reference(), cov)
+		} else {
+			fmt.Fprintf(stderr, "Warning: transcript coverage unknown for %s. Check the recording before relying on this text.\n", result.reference())
+		}
 		fmt.Fprintf(stderr, "Inspect details with: mta items get %s\n", result.reference())
 	}
 	return printTranscription(stdout, result, *output, false)
