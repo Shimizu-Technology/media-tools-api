@@ -15,6 +15,8 @@ import {
 import { canonicalLibraryTitle, normalizeItemType } from '../lib/library';
 import { DEFAULT_LIBRARY_QUERY, hasLibraryFilters, parseLibraryQuery, serializeLibraryQuery, updateLibraryQuery, type LibraryQuery } from '../lib/libraryQuery';
 import { notifyLibraryActivityChanged } from '../lib/libraryActivityEvents';
+import { clearLibraryPageCache, getCachedLibraryPage, hasCachedLibraryPage, setCachedLibraryPage, type LibraryPageData } from '../lib/libraryPageCache';
+import { canQuickRetryLibraryAudio } from '../lib/partialCoverage';
 import { useLibraryActivity } from '../contexts/useLibraryActivity';
 import { useAIProcessingConsent } from '../contexts/useAIProcessingConsent';
 import { useAuthContext } from '../contexts/useAuthContext';
@@ -28,13 +30,7 @@ import { APP_ROUTES } from '../lib/appRoutes';
 
 const PER_PAGE = 30;
 
-type Page = { rows: LibraryItem[]; total: number; totalPages: number };
-
-// The last few pages, so Back renders the list at once and scroll restoration
-// has something to land on. Each visit still refreshes in the background.
-const pageCache = new Map<string, Page>();
-
-async function loadPage(query: LibraryQuery): Promise<Page> {
+async function loadPage(query: LibraryQuery): Promise<LibraryPageData> {
   const result = await listLibraryItems({
     page: query.page,
     per_page: PER_PAGE,
@@ -65,8 +61,8 @@ export function LibraryPage() {
   const queryKey = serializeLibraryQuery(query).toString();
   // One browser can see two accounts: a cached page must not outlive its owner.
   const cacheKey = `${user?.id ?? ''}?${queryKey}`;
-  const [page, setPage] = useState<Page | null>(() => pageCache.get(cacheKey) ?? null);
-  const [loadedKey, setLoadedKey] = useState(() => (pageCache.has(cacheKey) ? cacheKey : ''));
+  const [page, setPage] = useState<LibraryPageData | null>(() => getCachedLibraryPage(cacheKey));
+  const [loadedKey, setLoadedKey] = useState(() => (hasCachedLibraryPage(cacheKey) ? cacheKey : ''));
   const [error, setError] = useState('');
   const [failedCount, setFailedCount] = useState(0);
   const [searchInput, setSearchInput] = useState(query.q);
@@ -107,8 +103,7 @@ export function LibraryPage() {
           setQuery({ page: result.totalPages }, true);
           return;
         }
-        pageCache.set(cacheKey, result);
-        if (pageCache.size > 12) pageCache.delete(pageCache.keys().next().value as string);
+        setCachedLibraryPage(cacheKey, result);
         setPage(result);
         setLoadedKey(cacheKey);
         setError('');
@@ -139,6 +134,7 @@ export function LibraryPage() {
     if (!(await requestConsent())) return;
     try {
       await retryAudioTranscription(row.id);
+      clearLibraryPageCache();
       notifyLibraryActivityChanged();
       refresh();
     } catch (err) {
@@ -152,7 +148,7 @@ export function LibraryPage() {
       if (row.item_type === 'youtube') await deleteTranscript(row.id);
       else if (row.item_type === 'audio') await deleteAudioTranscription(row.id);
       else await deletePDFExtraction(row.id);
-      pageCache.clear();
+      clearLibraryPageCache();
       refresh();
     } catch (err) {
       setError(getErrorMessage(err));
@@ -162,7 +158,7 @@ export function LibraryPage() {
   const setPreference = async (row: LibraryItem, changes: { favorite?: boolean; archived?: boolean }) => {
     try {
       await updateLibraryPreferences(normalizeItemType(row.item_type), row.id, changes);
-      pageCache.clear();
+      clearLibraryPageCache();
       refresh();
     } catch (err) {
       setError(getErrorMessage(err));
@@ -226,7 +222,7 @@ export function LibraryPage() {
       ) : (
         <div>
           <ul>
-            {rows.map((row) => <ItemRow key={`${row.item_type}-${row.id}`} item={row} menu={rowMenu(row)} onRetry={row.item_type === 'audio' ? () => void retry(row) : undefined} />)}
+            {rows.map((row) => <ItemRow key={`${row.item_type}-${row.id}`} item={row} menu={rowMenu(row)} onRetry={canQuickRetryLibraryAudio(row) ? () => void retry(row) : undefined} />)}
           </ul>
           {page && page.totalPages > 1 && (
             <nav className="mt-4 flex items-center justify-between" aria-label="Pages">
@@ -239,7 +235,7 @@ export function LibraryPage() {
       )}
 
       {collectionFor && (
-        <AddToCollectionModal open onClose={() => setCollectionFor(null)} itemType={normalizeItemType(collectionFor.item_type)} itemId={collectionFor.id} itemTitle={canonicalLibraryTitle(collectionFor)} onChanged={() => { pageCache.clear(); refresh(); }} />
+        <AddToCollectionModal open onClose={() => setCollectionFor(null)} itemType={normalizeItemType(collectionFor.item_type)} itemId={collectionFor.id} itemTitle={canonicalLibraryTitle(collectionFor)} onChanged={() => { clearLibraryPageCache(); refresh(); }} />
       )}
     </div>
   );

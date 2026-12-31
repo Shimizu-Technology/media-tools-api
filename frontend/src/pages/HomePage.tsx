@@ -6,7 +6,7 @@ import { APP_ROUTES } from '../lib/appRoutes';
 import { downloadBlob } from '../lib/download';
 import { formatClock, formatTimeOfDay } from '../lib/format';
 import { canonicalLibraryTitle, itemAttention, itemDetailPath, itemRowView } from '../lib/library';
-import { isPartialItem } from '../lib/partialCoverage';
+import { canQuickRetryLibraryAudio, isPartialItem } from '../lib/partialCoverage';
 import { notifyLibraryActivityChanged } from '../lib/libraryActivityEvents';
 import { isAbortError, recordingFileName, uploadAudio } from '../lib/mediaUpload';
 import { greeting, limitNeedsYou, selectNeedsYou, type NeedsYouEntry } from '../lib/needsYou';
@@ -191,9 +191,12 @@ function RecentCard({ item, now }: { item: LibraryItem; now: Date }) {
           <span className="shrink-0 text-meta text-text-secondary">{when}</span>
         </span>
         {view.excerpt && <span className="mt-0.5 line-clamp-2 text-excerpt text-text-secondary">{view.excerpt}</span>}
-        <span className="mt-1 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-meta text-text-secondary">
-          {partial && <PartialCoverageLabel item={item} />}
-          {partial && (attention || view.collection || view.source || view.length) && <span aria-hidden="true">·</span>}
+        {partial && (
+          <span className="mt-1 flex min-w-0 items-center gap-1.5 text-meta">
+            <PartialCoverageLabel item={item} />
+          </span>
+        )}
+        <span className="mt-1 flex min-w-0 items-center gap-1.5 text-meta text-text-secondary">
           {attention ? <AttentionLabel item={item} /> : (
             <>
               {view.collection && <CollectionTag collection={view.collection} />}
@@ -223,7 +226,7 @@ function NeedsYouRow({ entry, upload, retrying, onTranscribe, onDelete, onRetry 
     const path = itemDetailPath(item.item_type, item.id);
     return (
       <AttentionRow title={<Link to={path} state={FROM_HOME} className="underline-offset-2 hover:underline">{canonicalLibraryTitle(item)}</Link>} meta={itemAttention(item)?.label ?? 'Failed'}>
-        {item.item_type === 'audio'
+        {canQuickRetryLibraryAudio(item)
           ? <Button variant="primary" className="rounded-full" busy={retrying === item.id} onClick={() => onRetry(item)}>Try again</Button>
           : <ButtonLink to={path} state={FROM_HOME} className="rounded-full bg-surface-2">Open</ButtonLink>}
       </AttentionRow>

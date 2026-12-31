@@ -39,8 +39,9 @@ import { downloadBlob } from '../lib/download';
 import { displayTitle, type ItemDetailType } from '../lib/library';
 import { formatClock, formatDuration, formatItemDate, pluralize } from '../lib/format';
 import { notifyLibraryActivityChanged } from '../lib/libraryActivityEvents';
+import { clearLibraryPageCache } from '../lib/libraryPageCache';
 import { addVideoLink } from '../lib/mediaUpload';
-import { canRetryPartialAudio, getPartialCoverage } from '../lib/partialCoverage';
+import { evaluateAudioRetry, getPartialCoverage, resolveAudioPlaybackState, type AudioPlaybackState } from '../lib/partialCoverage';
 import { parseKeyPoints } from '../lib/summaries';
 import { activeSegmentId } from '../lib/waveform';
 import { useAIProcessingConsent } from '../contexts/useAIProcessingConsent';
@@ -123,6 +124,7 @@ export function ItemDetailPage() {
   const videoSummary = videoSummaries?.[0];
   const savedVideoSummary = videoSummaries?.find((summary) => summary.status === 'completed');
   const [audioSource, setAudioSource] = useState<{ id: string; url: string } | null>(null);
+  const [audioPlaybackFailed, setAudioPlaybackFailed] = useState<{ id: string; failed: boolean } | null>(null);
   const [automaticSummaries, setAutomaticSummaries] = useState<boolean | undefined>(undefined);
   const [showVideo, setShowVideo] = useState(false);
   const [videoStart, setVideoStart] = useState(0);
@@ -131,6 +133,10 @@ export function ItemDetailPage() {
   const [dialog, setDialog] = useState<'collection' | 'rename' | 'tags' | 'summarize' | 'ask' | 'export' | null>(null);
   const playerRef = useRef<PlayerHandle | null>(null);
   const videoRef = useRef<HTMLIFrameElement | null>(null);
+  const setActiveDialog = useCallback((next: 'collection' | 'rename' | 'tags' | 'summarize' | 'ask' | 'export' | null) => {
+    setError('');
+    setDialog(next);
+  }, []);
 
   const load = useCallback(async () => {
     if (!itemId || !validType) return;
@@ -154,7 +160,7 @@ export function ItemDetailPage() {
   }, [itemId, type]);
 
   useEffect(() => {
-    queueMicrotask(() => { setItem(null); setLoadError(''); setVideoSummaries(undefined); setShowVideo(false); setTab('summary'); setPlayback({ segment: null, playing: false }); });
+    queueMicrotask(() => { setItem(null); setLoadError(''); setError(''); setMessage(''); setVideoSummaries(undefined); setShowVideo(false); setTab('summary'); setPlayback({ segment: null, playing: false }); });
     void load();
     if (!itemId || !validType) return;
     getLibraryPreferences(type, itemId).then(setPreferences).catch(() => undefined);
@@ -164,7 +170,7 @@ export function ItemDetailPage() {
   const status = item?.status ?? '';
   const audio = type === 'audio' ? (item as AudioTranscription | null) : null;
   const partialCoverage = useMemo(() => (audio ? getPartialCoverage(audio) : null), [audio]);
-  const partialRetry = useMemo(() => canRetryPartialAudio(audio), [audio]);
+  const audioRetry = useMemo(() => evaluateAudioRetry(audio), [audio]);
   const complete = status === 'completed';
   const canRead = complete || Boolean(audio?.transcript_text);
   // A successful retry replaces the segments and removes the old chat.
@@ -192,14 +198,30 @@ export function ItemDetailPage() {
 
   // The playback URL is fetched once per recording, not on every refresh of
   // the item, so background polling never resets the player.
-  const playable = type === 'audio' && Boolean(item) && status !== 'pending' && audio?.audio_s3_status !== 'pending';
+  const playable = type === 'audio'
+    && Boolean(audio)
+    && status !== 'pending'
+    && audio?.audio_s3_status !== 'pending'
+    && audio?.audio_s3_status !== 'not_configured'
+    && audio?.audio_s3_status !== 'failed'
+    && Boolean(audio?.audio_s3_key || audio?.audio_s3_status === 'uploaded');
   const fetchAudioURL = useCallback(() => {
     if (!itemId) return;
-    getAudioPlaybackUrl(itemId).then((result) => setAudioSource({ id: itemId, url: result.url })).catch(() => setAudioSource({ id: itemId, url: '' }));
+    getAudioPlaybackUrl(itemId)
+      .then((result) => {
+        setAudioPlaybackFailed((current) => (current?.id === itemId ? null : current));
+        setAudioSource({ id: itemId, url: result.url });
+      })
+      .catch(() => setAudioSource({ id: itemId, url: '' }));
   }, [itemId]);
   const currentAudio = audioSource && audioSource.id === itemId ? audioSource : null;
   const audioURL = currentAudio?.url ?? '';
-  const audioUnavailable = currentAudio !== null && currentAudio.url === '';
+  const playbackFailed = Boolean(audioPlaybackFailed && audioPlaybackFailed.id === itemId && audioPlaybackFailed.failed);
+  const audioPlaybackState = useMemo(
+    () => resolveAudioPlaybackState({ audio, currentAudioLoaded: currentAudio !== null, currentAudioUrl: audioURL, playbackFailed }),
+    [audio, audioURL, currentAudio, playbackFailed],
+  );
+  const audioUnavailable = audioPlaybackState === 'unavailable';
   useEffect(() => { if (playable) fetchAudioURL(); }, [fetchAudioURL, playable]);
 
   const itemActive = isActive(status) || isActive(audio?.summary_status) || isActive(audio?.formatting_status);
@@ -246,10 +268,11 @@ export function ItemDetailPage() {
   useEffect(() => {
     const link = parseDeepLink(searchParams, type, itemId);
     if (!link) { consumedLink.current = ''; return; }
-    if (consumedLink.current === link.key || !item || !isCurrentItem || !canRead) return;
+    const isAudioTimeLink = type === 'audio' && Boolean(link.target && 'seconds' in link.target);
+    if (consumedLink.current === link.key || !item || !isCurrentItem || (!canRead && !isAudioTimeLink)) return;
     const action = deepLinkAction(link, {
       type,
-      audioPlayerReady: playerRef.current !== null,
+      audioPlayerReady: Boolean(audioURL) && playerRef.current !== null,
       audioUnavailable,
       hasVideo,
       segmentsLoaded,
@@ -343,8 +366,7 @@ export function ItemDetailPage() {
       : null;
 
   const openSummaryOptions = () => {
-    setError('');
-    setDialog('summarize');
+    setActiveDialog('summarize');
   };
 
   const summarize = (contentType?: AudioContentType) => run('summary', async () => {
@@ -354,7 +376,7 @@ export function ItemDetailPage() {
       await createSummary(item.id, { length: 'medium', style: 'bullet' });
       await loadVideoSummary();
     }
-    setDialog(null);
+    setActiveDialog(null);
   }, { ai: true });
 
   const remove = () => {
@@ -387,17 +409,11 @@ export function ItemDetailPage() {
       : type === 'audio' ? await downloadAudioExport(item.id, format as AudioExportFormat)
         : new Blob([view.text], { type: 'text/plain;charset=utf-8' });
     downloadBlob(blob, `${safeFilename(view.title)}.${format}`);
-    setDialog(null);
+    setActiveDialog(null);
   });
 
-  const retryAudio = () => void run('retry', async () => {
-    if (!audio) return;
-    setItem(await retryAudioTranscription(audio.id));
-    notifyLibraryActivityChanged();
-  }, { ai: true });
-
   const seekAudioRange = (seconds: number) => {
-    if (!audioURL) return;
+    if (audioPlaybackState !== 'ready') return;
     playerRef.current?.seek(seconds);
     document.getElementById('player')?.scrollIntoView({ block: 'nearest' });
   };
@@ -413,10 +429,10 @@ export function ItemDetailPage() {
   }, { ai: true });
 
   const menu: MenuItem[] = [
-    ...(view.text ? [{ label: 'Copy text', icon: <Copy />, onSelect: () => void copyText() }, { label: exportFormats.length > 1 ? 'Export…' : 'Export as text', icon: <Download />, onSelect: () => (exportFormats.length > 1 ? setDialog('export') : void exportItem(exportFormats[0].format)) }] : []),
+    ...(view.text ? [{ label: 'Copy text', icon: <Copy />, onSelect: () => void copyText() }, { label: exportFormats.length > 1 ? 'Export…' : 'Export as text', icon: <Download />, onSelect: () => (exportFormats.length > 1 ? setActiveDialog('export') : void exportItem(exportFormats[0].format)) }] : []),
     { label: preferences.favorite ? 'Unstar' : 'Star', icon: <Star />, onSelect: () => void savePreferences({ favorite: !preferences.favorite }) },
-    { label: 'Edit tags', icon: <Tag />, onSelect: () => setDialog('tags') },
-    ...(type === 'audio' ? [{ label: 'Rename', icon: <Pencil />, onSelect: () => setDialog('rename') }] : []),
+    { label: 'Edit tags', icon: <Tag />, onSelect: () => setActiveDialog('tags') },
+    ...(type === 'audio' ? [{ label: 'Rename', icon: <Pencil />, onSelect: () => setActiveDialog('rename') }] : []),
     ...(view.sourceURL ? [{ label: 'Open the source', icon: <ExternalLink />, onSelect: () => window.open(view.sourceURL, '_blank', 'noopener,noreferrer') }] : []),
     ...(complete && type !== 'pdf' && summary && !isActive(summary.status)
       ? [{ label: summary.status === 'completed' ? 'Summarize again' : 'Summarize', icon: <RotateCcw />, onSelect: () => (type === 'audio' ? openSummaryOptions() : void summarize()) }]
@@ -438,7 +454,7 @@ export function ItemDetailPage() {
         <div className="flex items-center gap-1">
           <BackLink label={backLabel} onBack={goBack} />
           <div className="flex-1" />
-          <button type="button" onClick={() => setDialog('collection')} aria-label="Add to collection" title="Add to collection" className="pressable inline-flex h-11 w-11 items-center justify-center rounded-full text-accent-text hover:bg-fill"><FolderPlus className="h-[22px] w-[22px]" /></button>
+          <button type="button" onClick={() => setActiveDialog('collection')} aria-label="Add to collection" title="Add to collection" className="pressable inline-flex h-11 w-11 items-center justify-center rounded-full text-accent-text hover:bg-fill"><FolderPlus className="h-[22px] w-[22px]" /></button>
           <Menu label="More actions" trigger={<MoreHorizontal className="h-[22px] w-[22px]" />} items={menu} />
         </div>
 
@@ -451,7 +467,17 @@ export function ItemDetailPage() {
         {preferences.tags.length > 0 && <p className="mt-1 text-meta text-text-secondary">{preferences.tags.map((tag) => `#${tag}`).join('  ')}</p>}
 
         {type === 'audio' && audioURL && (
-          <div id="player"><AudioPlayer src={audioURL} fallbackDuration={audio?.duration} waveform={audio?.waveform} handleRef={playerRef} onExpired={fetchAudioURL} onTime={onPlaybackTime} /></div>
+          <div id="player">
+            <AudioPlayer
+              src={audioURL}
+              fallbackDuration={audio?.duration}
+              waveform={audio?.waveform}
+              handleRef={playerRef}
+              onExpired={fetchAudioURL}
+              onTime={onPlaybackTime}
+              onPlaybackError={() => { if (itemId) setAudioPlaybackFailed({ id: itemId, failed: true }); }}
+            />
+          </div>
         )}
         {type === 'transcript' && complete && (item as Transcript).youtube_id && (
           <div id="player" className="mt-4">
@@ -466,7 +492,7 @@ export function ItemDetailPage() {
         )}
 
         {message && <div className="mt-4"><Notice tone="success">{message}</Notice></div>}
-        {error && dialog !== 'summarize' && dialog !== 'rename' && <div className="mt-4"><Notice tone="error">{error}</Notice></div>}
+        {error && dialog !== 'summarize' && dialog !== 'rename' && dialog !== 'export' && <div className="mt-4"><Notice tone="error">{error}</Notice></div>}
 
         {isActive(status) && <ProgressNote label={view.progressLabel} progress={view.progress} onStop={audio ? stopProcessing : undefined} stopping={busy === 'cancel'} />}
 
@@ -474,8 +500,9 @@ export function ItemDetailPage() {
           <FailedNote
             type={type}
             message={view.errorMessage}
+            retryReason={type === 'audio' && !audioRetry.allowed ? audioRetry.reason : undefined}
             busy={busy === 'retry'}
-            onRetry={type === 'pdf' ? undefined : () => void run('retry', async () => {
+            onRetry={type === 'pdf' || (type === 'audio' && !audioRetry.allowed) ? undefined : () => void run('retry', async () => {
               if (type === 'audio') {
                 setItem(await retryAudioTranscription(item.id));
                 notifyLibraryActivityChanged();
@@ -491,13 +518,9 @@ export function ItemDetailPage() {
         {partialCoverage?.is_partial && (
           <PartialCoverageBanner
             coverage={partialCoverage}
-            canPlayAudio={Boolean(audioURL)}
-            audioDuration={audio?.duration ?? 0}
+            playbackState={audioPlaybackState}
             onSeekRange={seekAudioRange}
-            retryAllowed={partialRetry.allowed && status !== 'failed'}
-            retryReason={status === 'failed' ? undefined : partialRetry.reason}
-            retryBusy={busy === 'retry'}
-            onRetry={retryAudio}
+            retryReason={status === 'failed' ? undefined : audioRetry.reason}
           />
         )}
 
@@ -551,21 +574,21 @@ export function ItemDetailPage() {
           </aside>
           {/* Otherwise one button at the thumb opens it. */}
           <div className="pointer-events-none fixed inset-x-0 bottom-0 z-20 px-4 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:left-[var(--sidebar-width)] md:px-8 xl:hidden" data-app-chrome>
-            <button type="button" onClick={() => setDialog('ask')} className="pressable pointer-events-auto mx-auto flex min-h-[3.25rem] w-full max-w-3xl items-center justify-center gap-2 rounded-full bg-accent-fill text-body font-semibold text-on-accent shadow-overlay">
+            <button type="button" onClick={() => setActiveDialog('ask')} className="pressable pointer-events-auto mx-auto flex min-h-[3.25rem] w-full max-w-3xl items-center justify-center gap-2 rounded-full bg-accent-fill text-body font-semibold text-on-accent shadow-overlay">
               <Sparkles className="h-[18px] w-[18px]" aria-hidden="true" />{complete ? 'Ask about this' : 'View conversation'}
             </button>
           </div>
-          <Dialog open={dialog === 'ask'} onClose={() => setDialog(null)} title={complete ? 'Ask' : 'Conversation'} size="lg">
-            <div className="flex h-[min(70dvh,640px)] flex-col"><ChatPanel key={contentKey} itemId={item.id} itemType={type} placeholder={askPlaceholder} onCitationClick={(citation) => { setDialog(null); openCitation(citation); }} autoFocus fill readOnly={!complete} /></div>
+          <Dialog open={dialog === 'ask'} onClose={() => setActiveDialog(null)} title={complete ? 'Ask' : 'Conversation'} size="lg">
+            <div className="flex h-[min(70dvh,640px)] flex-col"><ChatPanel key={contentKey} itemId={item.id} itemType={type} placeholder={askPlaceholder} onCitationClick={(citation) => { setActiveDialog(null); openCitation(citation); }} autoFocus fill readOnly={!complete} /></div>
           </Dialog>
         </>
       )}
 
-      <AddToCollectionModal open={dialog === 'collection'} onClose={() => setDialog(null)} itemType={type} itemId={item.id} itemTitle={view.title} />
-      {audio && <RenameDialog open={dialog === 'rename'} name={audio.original_name} error={dialog === 'rename' ? error : ''} onClose={() => setDialog(null)} onSave={(name) => void run('rename', async () => { setItem(await renameAudioTranscription(audio.id, name)); setDialog(null); })} busy={busy === 'rename'} />}
-      <ExportDialog open={dialog === 'export'} formats={exportFormats} isPartial={Boolean(partialCoverage?.is_partial)} onClose={() => setDialog(null)} onChoose={(format) => void exportItem(format)} busy={busy === 'export'} />
-      <TagsDialog open={dialog === 'tags'} tags={preferences.tags} onClose={() => setDialog(null)} onSave={(tags) => void savePreferences({ tags })} busy={busy === 'preferences'} />
-      {audio && <SummarizeDialog open={dialog === 'summarize'} initial={audio.content_type || 'general'} error={error} onClose={() => setDialog(null)} onSubmit={(contentType) => void summarize(contentType)} busy={busy === 'summary'} />}
+      <AddToCollectionModal open={dialog === 'collection'} onClose={() => setActiveDialog(null)} itemType={type} itemId={item.id} itemTitle={view.title} />
+      {audio && <RenameDialog open={dialog === 'rename'} name={audio.original_name} error={dialog === 'rename' ? error : ''} onClose={() => setActiveDialog(null)} onSave={(name) => void run('rename', async () => { setItem(await renameAudioTranscription(audio.id, name)); clearLibraryPageCache(); setActiveDialog(null); })} busy={busy === 'rename'} />}
+      <ExportDialog open={dialog === 'export'} formats={exportFormats} isPartial={Boolean(partialCoverage?.is_partial)} error={dialog === 'export' ? error : ''} onClose={() => setActiveDialog(null)} onChoose={(format) => void exportItem(format)} busy={busy === 'export'} />
+      <TagsDialog open={dialog === 'tags'} tags={preferences.tags} onClose={() => setActiveDialog(null)} onSave={(tags) => void savePreferences({ tags })} busy={busy === 'preferences'} />
+      {audio && <SummarizeDialog open={dialog === 'summarize'} initial={audio.content_type || 'general'} error={dialog === 'summarize' ? error : ''} onClose={() => setActiveDialog(null)} onSubmit={(contentType) => void summarize(contentType)} busy={busy === 'summary'} />}
     </div>
   );
 }
@@ -589,9 +612,16 @@ function ProgressNote({ label, progress, onStop, stopping }: { label: string; pr
   );
 }
 
-function FailedNote({ type, message, busy, onRetry, onDelete }: { type: ItemDetailType; message: string; busy: boolean; onRetry?: () => void; onDelete: () => void }) {
+function FailedNote({ type, message, retryReason, busy, onRetry, onDelete }: {
+  type: ItemDetailType;
+  message: string;
+  retryReason?: string;
+  busy: boolean;
+  onRetry?: () => void;
+  onDelete: () => void;
+}) {
   const copy = type === 'audio'
-    ? 'The recording is saved, so trying again does not need the file.'
+    ? (retryReason || 'The recording is saved, so trying again does not need the file.')
     : type === 'transcript'
       ? 'Trying again starts a new attempt for the same link. This one stays until you delete it.'
       : 'A PDF cannot be retried from here. If it is a scan, it has no text to read; otherwise add the file again.';
@@ -599,10 +629,14 @@ function FailedNote({ type, message, busy, onRetry, onDelete }: { type: ItemDeta
     <div className="mt-4 rounded-lg bg-warning-surface p-4" role="alert">
       <p className="flex items-start gap-2 text-body font-semibold"><AlertCircle className="mt-0.5 h-[18px] w-[18px] shrink-0 text-warning" aria-hidden="true" />{type === 'audio' ? 'Transcription failed' : type === 'transcript' ? 'The transcript could not be fetched' : 'This PDF could not be read'}</p>
       {message && <p className="mt-1 text-callout">{message}</p>}
-      {/* The server's message for recordings already says the audio is kept. */}
-      {(type !== 'audio' || !message) && <p className="mt-1 text-callout text-text-secondary">{copy}</p>}
+      {/* Show the retry explanation whenever automatic retry is blocked, or the default copy when no server message is present. */}
+      {(type !== 'audio' || !message || Boolean(retryReason)) && <p className="mt-1 text-callout text-text-secondary">{copy}</p>}
       <div className="mt-3 flex flex-wrap gap-2">
-        {onRetry ? <Button variant="primary" onClick={onRetry} busy={busy} icon={<RefreshCw className="h-4 w-4" />}>Try again</Button> : <ButtonLink to={`${APP_ROUTES.add}?source=file`} variant="primary">Add a file</ButtonLink>}
+        {onRetry ? (
+          <Button variant="primary" onClick={onRetry} busy={busy} icon={<RefreshCw className="h-4 w-4" />}>Try again</Button>
+        ) : type === 'pdf' ? (
+          <ButtonLink to={`${APP_ROUTES.add}?source=file`} variant="primary">Add a file</ButtonLink>
+        ) : null}
         <Button variant="danger-plain" onClick={onDelete} icon={<Trash2 className="h-4 w-4" />}>Delete</Button>
       </div>
     </div>
@@ -623,100 +657,102 @@ function exportFormatsFor(type: ItemDetailType): { format: ExportFormat; label: 
 
 function PartialCoverageBanner({
   coverage,
-  canPlayAudio,
-  audioDuration,
+  playbackState,
   onSeekRange,
-  retryAllowed,
   retryReason,
-  retryBusy,
-  onRetry,
 }: {
   coverage: NonNullable<ReturnType<typeof getPartialCoverage>>;
-  canPlayAudio: boolean;
-  audioDuration: number;
+  playbackState: AudioPlaybackState;
   onSeekRange: (seconds: number) => void;
-  retryAllowed: boolean;
   retryReason?: string;
-  retryBusy: boolean;
-  onRetry: () => void;
 }) {
   const ranges = coverage.missing_ranges;
-  const canSeek = canPlayAudio && audioDuration > 0;
+  const canSeek = playbackState === 'ready';
   return (
-    <section className="mt-4 rounded-lg bg-warning-surface p-4" role="status" aria-labelledby="partial-coverage-heading">
-      <div className="flex items-start gap-2.5">
-        <AlertCircle className="mt-0.5 h-[18px] w-[18px] shrink-0 text-warning" aria-hidden="true" />
-        <div className="min-w-0 flex-1">
-          <h2 id="partial-coverage-heading" className="text-body font-semibold text-text">
-            Partial transcript — speech is missing
-          </h2>
-          {coverage.warning && (
-            <p className="mt-1 break-words text-callout text-text">{coverage.warning}</p>
-          )}
-          {ranges.length > 0 ? (
-            <div className="mt-3">
-              <p className="text-meta font-semibold text-text-secondary">
-                {canSeek ? 'Missing sections (select a range to listen):' : 'Missing sections:'}
-              </p>
-              <div className="mt-1.5 flex flex-wrap gap-2">
-                {ranges.map((range, index) => {
-                  const label = `${formatClock(range.start)}–${formatClock(range.end)}`;
-                  const detail = range.reason ? `${label} (${range.reason})` : label;
-                  return canSeek ? (
-                    <button
-                      key={`${range.start}-${range.end}-${index}`}
-                      type="button"
-                      onClick={() => onSeekRange(range.start)}
-                      className="pressable inline-flex min-h-11 items-center gap-1.5 rounded-md border border-separator bg-surface px-3 py-2 text-meta font-medium text-text tabular hover:bg-fill"
-                    >
-                      <Play className="h-3.5 w-3.5 shrink-0 fill-current text-accent-text" aria-hidden="true" />
-                      <span>{detail}</span>
-                    </button>
-                  ) : (
-                    <span
-                      key={`${range.start}-${range.end}-${index}`}
-                      className="inline-flex min-h-11 items-center rounded-md border border-separator bg-surface px-3 py-2 text-meta text-text tabular"
-                    >
-                      {detail}
-                    </span>
-                  );
-                })}
-              </div>
-              {!canSeek && (
-                <p className="mt-2 text-meta text-text-secondary">
-                  Audio playback is unavailable for this recording, so timestamps cannot be played directly.
-                </p>
-              )}
-            </div>
-          ) : (
-            <p className="mt-2 text-meta text-text-secondary">
-              Exact missing time ranges are not available for this recording. Listen to the saved audio to check for gaps.
+    <section className="mt-4" aria-labelledby="partial-coverage-heading">
+      <Notice tone="warning" ariaLabelledBy="partial-coverage-heading">
+        <h2 id="partial-coverage-heading" className="text-body font-semibold text-text">
+          Partial transcript — speech is missing
+        </h2>
+        {coverage.warning && (
+          <p className="mt-1 break-words text-callout text-text">{coverage.warning}</p>
+        )}
+        {ranges.length > 0 ? (
+          <div className="mt-3">
+            <p className="text-meta font-semibold text-text-secondary">
+              {canSeek ? 'Missing sections (select a range to listen):' : 'Missing sections:'}
             </p>
-          )}
-          {retryAllowed ? (
-            <div className="mt-3 flex flex-wrap items-center gap-3">
-              <Button variant="primary" onClick={onRetry} busy={retryBusy} icon={<RefreshCw className="h-4 w-4" />}>
-                Re-transcribe recording
-              </Button>
-              <span className="text-meta text-text-secondary">Uses the saved audio without re-uploading.</span>
+            <div data-scroll-row className="no-scrollbar -mx-1 mt-1.5 flex flex-nowrap items-center gap-2 overflow-x-auto px-1">
+              {ranges.map((range, index) => {
+                const label = `${formatClock(range.start)}–${formatClock(range.end)}`;
+                const detail = range.reason ? `${label} (${range.reason})` : label;
+                return canSeek ? (
+                  <button
+                    key={`${range.start}-${range.end}-${index}`}
+                    type="button"
+                    onClick={() => onSeekRange(range.start)}
+                    className="pressable inline-flex min-h-11 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-separator bg-surface px-3 py-2 text-meta font-medium text-text tabular hover:bg-fill"
+                  >
+                    <Play className="h-3.5 w-3.5 shrink-0 fill-current text-accent-text" aria-hidden="true" />
+                    <span>{detail}</span>
+                  </button>
+                ) : (
+                  <span
+                    key={`${range.start}-${range.end}-${index}`}
+                    className="inline-flex min-h-11 shrink-0 items-center whitespace-nowrap rounded-md border border-separator bg-surface px-3 py-2 text-meta text-text tabular"
+                  >
+                    {detail}
+                  </span>
+                );
+              })}
             </div>
-          ) : retryReason ? (
-            <p className="mt-2 text-meta text-text-secondary">{retryReason}</p>
-          ) : null}
-        </div>
-      </div>
+            {playbackState === 'loading' && (
+              <p className="mt-2 text-meta text-text-secondary">
+                Loading saved audio…
+              </p>
+            )}
+            {playbackState === 'unavailable' && (
+              <p className="mt-2 text-meta text-text-secondary">
+                Audio playback is unavailable for this recording, so these ranges cannot be played directly.
+              </p>
+            )}
+          </div>
+        ) : (
+          <p className="mt-2 text-meta text-text-secondary">
+            {playbackState === 'ready'
+              ? 'Exact missing time ranges are not available for this recording. Listen to the saved audio to check for gaps.'
+              : playbackState === 'loading'
+                ? 'Exact missing time ranges are not available for this recording. Loading saved audio…'
+                : 'Exact missing time ranges are not available for this recording, and audio playback is unavailable.'}
+          </p>
+        )}
+        {retryReason && (
+          <p className="mt-2 text-meta text-text-secondary">{retryReason}</p>
+        )}
+      </Notice>
     </section>
   );
 }
 
-function ExportDialog({ open, formats, isPartial = false, onClose, onChoose, busy }: { open: boolean; formats: { format: ExportFormat; label: string; hint: string }[]; isPartial?: boolean; onClose: () => void; onChoose: (format: ExportFormat) => void; busy: boolean }) {
+function ExportDialog({ open, formats, isPartial = false, error = '', onClose, onChoose, busy }: {
+  open: boolean;
+  formats: { format: ExportFormat; label: string; hint: string }[];
+  isPartial?: boolean;
+  error?: string;
+  onClose: () => void;
+  onChoose: (format: ExportFormat) => void;
+  busy: boolean;
+}) {
   return (
     <Dialog open={open} onClose={onClose} title="Export">
       {isPartial && (
-        <p className="mb-3 rounded-md bg-warning-surface px-3 py-2 text-meta text-text">
-          Markdown includes the partial-transcript warning and missing ranges. JSON includes structured coverage. Plain text exports only the spoken words.
-        </p>
+        <div className="mb-3">
+          <Notice tone="warning">
+            Markdown includes the partial-transcript warning and missing ranges. JSON includes structured coverage. Plain text exports only the spoken words.
+          </Notice>
+        </div>
       )}
+      {error && <div className="mb-3"><Notice tone="error">{error}</Notice></div>}
       <ul className="divide-y divide-separator">
         {formats.map((option) => (
           <li key={option.format}>

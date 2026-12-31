@@ -1,15 +1,56 @@
 import { describe, expect, it } from 'vitest';
-import type { AudioTranscription } from './api';
+import type { AudioTranscription, LibraryItem } from './api';
 import {
-  canRetryPartialAudio,
+  canQuickRetryLibraryAudio,
   canonicalTitleForItem,
+  evaluateAudioRetry,
   getPartialCoverage,
+  hasExistingAudioResults,
   isPartialItem,
   partialBadgeLabel,
+  resolveAudioPlaybackState,
   stripServerPartialDecoration,
 } from './partialCoverage';
 
 const SERVER_DECORATED = '\u2060\u200C[Partial transcript]\u200C\u2060 Board meeting.m4a';
+
+const baseAudio: AudioTranscription = {
+  id: 'a1',
+  filename: 'rec.m4a',
+  original_name: 'Rec.m4a',
+  audio_s3_key: 'audio/rec.m4a',
+  audio_s3_status: 'uploaded',
+  duration: 120,
+  language: 'en',
+  transcript_text: '',
+  formatted_transcript_text: '',
+  formatting_status: 'none',
+  word_count: 0,
+  status: 'failed',
+  content_type: 'general',
+  key_points: [],
+  action_items: [],
+  decisions: [],
+  summary_length: 'medium',
+  summary_status: 'none',
+  created_at: '2026-12-31T00:00:00Z',
+};
+
+const baseLibraryAudio: LibraryItem = {
+  id: 'a1',
+  item_type: 'audio',
+  title: 'Rec.m4a',
+  subtitle: '',
+  status: 'failed',
+  word_count: 0,
+  duration: 120,
+  page_count: 0,
+  summary_status: 'none',
+  favorite: false,
+  archived: false,
+  tags: [],
+  created_at: '2026-12-31T00:00:00Z',
+};
 
 describe('partialCoverage', () => {
   it('strips only server-injected decoration and preserves user lookalikes', () => {
@@ -24,7 +65,42 @@ describe('partialCoverage', () => {
     ).toBe('Board meeting.m4a');
   });
 
-  it('derives partial coverage from warning only, ranges only, and retained partial after failure', () => {
+  it('trusts structured server coverage over legacy fields while keeping compatibility fallback', () => {
+    const serverComplete = getPartialCoverage({
+      id: '10',
+      status: 'completed',
+      quality_warning: 'Stale legacy warning',
+      omitted_ranges: [{ start: 0, end: 15 }],
+      coverage: {
+        status: 'complete',
+        is_partial: false,
+        missing_ranges: [],
+        missing_count: 0,
+      },
+    });
+    expect(serverComplete?.is_partial).toBe(false);
+    expect(serverComplete?.status).toBe('complete');
+    expect(serverComplete?.warning).toBeUndefined();
+    expect(serverComplete?.missing_ranges).toEqual([]);
+    expect(serverComplete?.missing_count).toBe(0);
+
+    const serverCountOnly = getPartialCoverage({
+      id: '11',
+      status: 'completed',
+      coverage: {
+        status: 'partial',
+        is_partial: true,
+        warning: '2 sections were omitted.',
+        missing_ranges: [],
+        missing_count: 2,
+      },
+    });
+    expect(serverCountOnly?.is_partial).toBe(true);
+    expect(serverCountOnly?.missing_count).toBe(2);
+    expect(partialBadgeLabel({ id: '11', coverage: serverCountOnly! })).toBe('Partial transcript · 2 missing ranges');
+  });
+
+  it('derives partial coverage from legacy warning only, ranges only, and retained partial after failure', () => {
     const warningOnly = getPartialCoverage({
       id: '1',
       status: 'completed',
@@ -43,6 +119,7 @@ describe('partialCoverage', () => {
     expect(rangesOnly?.is_partial).toBe(true);
     expect(rangesOnly?.missing_count).toBe(1);
     expect(rangesOnly?.warning).toContain('could not be transcribed');
+    expect(rangesOnly?.warning).not.toMatch(/listen/i);
 
     const retainedAfterFailure = getPartialCoverage({
       id: '3',
@@ -64,46 +141,110 @@ describe('partialCoverage', () => {
     expect(isPartialItem({ id: '4', status: 'completed', omitted_ranges: [] })).toBe(false);
   });
 
-  it('formats partial badge labels clearly', () => {
-    expect(partialBadgeLabel({ id: '1', quality_warning: 'Omitted speech' })).toBe('Partial transcript');
-    expect(partialBadgeLabel({ id: '2', omitted_ranges: [{ start: 1, end: 5 }] })).toBe('Partial transcript · 1 missing range');
-    expect(
-      partialBadgeLabel({
-        id: '3',
-        omitted_ranges: [
-          { start: 1, end: 5 },
-          { start: 10, end: 20 },
-        ],
-      }),
-    ).toBe('Partial transcript · 2 missing ranges');
+  it('blocks one-tap retry for partial items and items with existing results, while keeping safe retries for ordinary failures', () => {
+    // Ordinary failed recording with no existing results -> safe to retry
+    expect(evaluateAudioRetry(baseAudio)).toEqual({ allowed: true });
+
+    // Partial completed recording -> blocked
+    const partialCompleted = evaluateAudioRetry({
+      ...baseAudio,
+      status: 'completed',
+      transcript_text: 'hello',
+      word_count: 1,
+      quality_warning: 'Omitted 0:30-0:45.',
+    });
+    expect(partialCompleted.allowed).toBe(false);
+    expect(partialCompleted.reason).toContain('replace');
+    expect(partialCompleted.reason).not.toMatch(/re-?upload/i);
+
+    // Partial failed recording with retained transcript -> blocked
+    const partialFailed = evaluateAudioRetry({
+      ...baseAudio,
+      status: 'failed',
+      transcript_text: 'retained partial speech',
+      word_count: 3,
+      omitted_ranges: [{ start: 30, end: 45 }],
+    });
+    expect(partialFailed.allowed).toBe(false);
+    expect(hasExistingAudioResults({ transcript_text: 'retained partial speech' })).toBe(true);
+
+    // Busy summary -> blocked with plain explanation
+    const busySummary = evaluateAudioRetry({ ...baseAudio, summary_status: 'processing' });
+    expect(busySummary.allowed).toBe(false);
+    expect(busySummary.reason).toMatch(/summary/i);
+
+    // Invalid source -> blocked with plain explanation and no reupload prompt
+    const invalidSource = evaluateAudioRetry({ ...baseAudio, processing_stage: 'invalid_source' });
+    expect(invalidSource.allowed).toBe(false);
+    expect(invalidSource.reason).toMatch(/valid audio/i);
+    expect(invalidSource.reason).not.toMatch(/upload/i);
+
+    // Inaccessible audio -> blocked with plain explanation
+    const inaccessible = evaluateAudioRetry({
+      ...baseAudio,
+      audio_s3_key: undefined,
+      audio_s3_status: 'not_configured',
+    });
+    expect(inaccessible.allowed).toBe(false);
+    expect(inaccessible.reason).toMatch(/unavailable/i);
   });
 
-  it('evaluates retry eligibility honestly', () => {
-    const base: AudioTranscription = {
-      id: 'a1',
-      filename: 'rec.m4a',
-      original_name: 'Rec.m4a',
-      audio_s3_key: 'audio/rec.m4a',
-      audio_s3_status: 'uploaded',
-      duration: 120,
-      language: 'en',
-      transcript_text: 'hello',
-      formatted_transcript_text: '',
-      formatting_status: 'none',
-      word_count: 1,
-      status: 'completed',
-      content_type: 'general',
-      key_points: [],
-      action_items: [],
-      decisions: [],
-      summary_length: 'medium',
-      summary_status: 'none',
-      created_at: '2026-12-31T00:00:00Z',
-    };
+  it('guards Library and Home quick retry against partial or existing-result audio rows', () => {
+    expect(canQuickRetryLibraryAudio(baseLibraryAudio)).toBe(true);
+    expect(canQuickRetryLibraryAudio({ ...baseLibraryAudio, quality_warning: 'Missing range' })).toBe(false);
+    expect(canQuickRetryLibraryAudio({ ...baseLibraryAudio, omitted_ranges: [{ start: 5, end: 10 }] })).toBe(false);
+    expect(canQuickRetryLibraryAudio({ ...baseLibraryAudio, word_count: 42 })).toBe(false);
+    expect(canQuickRetryLibraryAudio({ ...baseLibraryAudio, excerpt: 'Some retained words' })).toBe(false);
+    expect(canQuickRetryLibraryAudio({ ...baseLibraryAudio, summary_status: 'processing' })).toBe(false);
+    expect(canQuickRetryLibraryAudio({ ...baseLibraryAudio, summary_status: 'completed' })).toBe(false);
+    expect(canQuickRetryLibraryAudio({ ...baseLibraryAudio, status: 'completed' })).toBe(false);
+  });
 
-    expect(canRetryPartialAudio(base)).toEqual({ allowed: true });
-    expect(canRetryPartialAudio({ ...base, status: 'processing' }).allowed).toBe(false);
-    expect(canRetryPartialAudio({ ...base, processing_stage: 'invalid_source' }).allowed).toBe(false);
-    expect(canRetryPartialAudio({ ...base, audio_s3_key: undefined, audio_s3_status: 'not_configured' }).allowed).toBe(false);
+  it('distinguishes loading, unavailable, and playable-with-missing-duration states', () => {
+    // Loading while URL request is in flight
+    expect(
+      resolveAudioPlaybackState({
+        audio: { ...baseAudio, status: 'completed', duration: 0 },
+        currentAudioLoaded: false,
+        currentAudioUrl: '',
+      }),
+    ).toBe('loading');
+
+    // Ready even when server duration metadata is 0 / missing
+    expect(
+      resolveAudioPlaybackState({
+        audio: { ...baseAudio, status: 'completed', duration: 0 },
+        currentAudioLoaded: true,
+        currentAudioUrl: 'https://example.test/audio.m4a',
+      }),
+    ).toBe('ready');
+
+    // Unavailable when storage is not configured
+    expect(
+      resolveAudioPlaybackState({
+        audio: { ...baseAudio, status: 'completed', audio_s3_key: undefined, audio_s3_status: 'not_configured' },
+        currentAudioLoaded: false,
+        currentAudioUrl: '',
+      }),
+    ).toBe('unavailable');
+
+    // Unavailable when playback URL fetch failed
+    expect(
+      resolveAudioPlaybackState({
+        audio: { ...baseAudio, status: 'completed' },
+        currentAudioLoaded: true,
+        currentAudioUrl: '',
+      }),
+    ).toBe('unavailable');
+
+    // Unavailable when playback itself failed
+    expect(
+      resolveAudioPlaybackState({
+        audio: { ...baseAudio, status: 'completed' },
+        currentAudioLoaded: true,
+        currentAudioUrl: 'https://example.test/audio.m4a',
+        playbackFailed: true,
+      }),
+    ).toBe('unavailable');
   });
 });

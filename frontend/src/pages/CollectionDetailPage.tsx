@@ -165,7 +165,7 @@ function CollectionDetail({ id }: { id: string }) {
 
           {partialCount > 0 && (
             <div className="mt-3">
-              <Notice tone="error">
+              <Notice tone="warning">
                 {partialCount === 1
                   ? '1 recording in this collection has a partial transcript. Open it to inspect missing sections before relying on answers.'
                   : `${partialCount.toLocaleString()} recordings in this collection have partial transcripts. Open them to inspect missing sections before relying on answers.`}
@@ -207,6 +207,9 @@ function RenameCollectionDialog({ open, collection, onClose, onRenamed }: { open
   const [name, setName] = useState(collection.name);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  useEffect(() => {
+    if (open) queueMicrotask(() => { setName(collection.name); setError(''); });
+  }, [collection.name, open]);
   const save = async () => {
     if (!name.trim()) return;
     setBusy(true);

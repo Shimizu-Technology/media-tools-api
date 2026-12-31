@@ -1,9 +1,9 @@
-import type { AudioTranscription, OmittedAudioRange, TranscriptCoverage } from './api';
+import type { AudioTranscription, LibraryItem, OmittedAudioRange, TranscriptCoverage } from './api';
 import { pluralize } from './format';
 
 const SERVER_PARTIAL_PREFIX = '\u2060\u200C[Partial transcript]\u200C\u2060';
 const DEFAULT_PARTIAL_WARNING =
-  'Part of this recording could not be transcribed. Review the missing time ranges alongside the saved recording.';
+  'Part of this recording could not be transcribed. Review the transcript carefully before relying on it.';
 
 export type PartialAwareItem = {
   id?: string;
@@ -15,6 +15,8 @@ export type PartialAwareItem = {
   omitted_ranges?: OmittedAudioRange[];
   coverage?: TranscriptCoverage;
 };
+
+export type AudioPlaybackState = 'loading' | 'ready' | 'unavailable';
 
 /**
  * Strips at most one server-injected compatibility prefix. Plain user-typed
@@ -50,21 +52,29 @@ function normalizeRanges(ranges?: OmittedAudioRange[]): OmittedAudioRange[] {
 }
 
 /**
- * Derives consistent TranscriptCoverage from either the server's additive
- * `coverage` object or legacy `quality_warning` / `omitted_ranges` fields.
+ * Derives consistent TranscriptCoverage from the server's structured `coverage`
+ * object when present, or falls back to legacy `quality_warning` / `omitted_ranges`
+ * fields on older server responses.
  */
 export function getPartialCoverage(item: PartialAwareItem | null | undefined): TranscriptCoverage | null {
   if (!item) return null;
   if (item.coverage) {
-    const missingRanges = normalizeRanges(item.coverage.missing_ranges);
-    const warning = item.coverage.warning?.trim() || item.quality_warning?.trim() || (item.coverage.is_partial ? DEFAULT_PARTIAL_WARNING : '');
-    const isPartial = Boolean(item.coverage.is_partial || warning || missingRanges.length > 0);
+    const isPartial = Boolean(item.coverage.is_partial);
+    const missingRanges = isPartial ? normalizeRanges(item.coverage.missing_ranges) : [];
+    const rawCount = item.coverage.missing_count;
+    const missingCount = isPartial
+      ? (typeof rawCount === 'number' && Number.isFinite(rawCount) && rawCount >= 0
+        ? Math.max(Math.floor(rawCount), missingRanges.length)
+        : missingRanges.length)
+      : 0;
+    const warning = isPartial ? (item.coverage.warning?.trim() || DEFAULT_PARTIAL_WARNING) : undefined;
+    const status = item.coverage.status || (isPartial ? 'partial' : 'unknown');
     return {
-      status: isPartial ? 'partial' : item.coverage.status,
+      status,
       is_partial: isPartial,
-      warning: isPartial ? (warning || DEFAULT_PARTIAL_WARNING) : undefined,
+      warning,
       missing_ranges: missingRanges,
-      missing_count: missingRanges.length,
+      missing_count: missingCount,
       detail_path: item.coverage.detail_path || (item.id ? `/app/items/audio/${item.id}` : undefined),
     };
   }
@@ -104,22 +114,101 @@ export function partialBadgeLabel(item: PartialAwareItem | null | undefined): st
   return 'Partial transcript';
 }
 
-export function canRetryPartialAudio(audio: AudioTranscription | null | undefined): { allowed: boolean; reason?: string } {
+type ExistingResultCandidate = Partial<Pick<
+  AudioTranscription,
+  'transcript_text' | 'formatted_transcript_text' | 'word_count' | 'summary_text' | 'key_points' | 'action_items' | 'decisions'
+>> & { summary_status?: string; excerpt?: string };
+
+/**
+ * True when an audio item already has saved transcript or summary content that
+ * a destructive one-tap retry would overwrite before safe replacement ships.
+ */
+export function hasExistingAudioResults(item: ExistingResultCandidate | null | undefined): boolean {
+  if (!item) return false;
+  if (item.transcript_text?.trim()) return true;
+  if (item.formatted_transcript_text?.trim()) return true;
+  if (typeof item.word_count === 'number' && item.word_count > 0) return true;
+  if (item.excerpt?.trim()) return true;
+  if (item.summary_text?.trim()) return true;
+  if (item.summary_status === 'completed') return true;
+  if (item.key_points?.length || item.action_items?.length || item.decisions?.length) return true;
+  return false;
+}
+
+/**
+ * One-tap retry on Library and Home rows is only safe for ordinary failed audio
+ * items with no existing transcript or summary results and no active summary job.
+ */
+export function canQuickRetryLibraryAudio(item: LibraryItem | null | undefined): boolean {
+  if (!item || item.item_type !== 'audio' || item.status !== 'failed') return false;
+  if (isPartialItem(item) || hasExistingAudioResults(item)) return false;
+  if (item.summary_status === 'pending' || item.summary_status === 'processing') return false;
+  return true;
+}
+
+/**
+ * Evaluates whether an audio recording can safely be retried in one tap.
+ * Any partial item or recording with existing transcript/summary results is
+ * blocked until safe replacement (#150/#151) lands, so existing work is never lost.
+ */
+export function evaluateAudioRetry(audio: AudioTranscription | null | undefined): { allowed: boolean; reason?: string } {
   if (!audio) return { allowed: false };
   if (audio.status === 'pending' || audio.status === 'processing') {
     return { allowed: false, reason: 'Transcription is already in progress.' };
   }
+  if (isPartialItem(audio) || hasExistingAudioResults(audio)) {
+    return {
+      allowed: false,
+      reason: 'One-tap re-transcription is unavailable for recordings with existing transcript or summary results because starting over would replace the current transcript, summary, and conversation.',
+    };
+  }
+  if (audio.summary_status === 'pending' || audio.summary_status === 'processing') {
+    return {
+      allowed: false,
+      reason: 'A summary is currently being written for this recording. Wait for it to finish before trying again.',
+    };
+  }
   if (audio.processing_stage === 'invalid_source') {
     return {
       allowed: false,
-      reason: 'This recording file is invalid and cannot be repaired by retrying. Upload the original recording again if you still have it.',
+      reason: 'This recording file could not be read as valid audio, so retrying it automatically will not succeed.',
     };
   }
-  if (audio.audio_s3_status === 'not_configured' || (!audio.audio_s3_key && audio.audio_s3_status !== 'uploaded')) {
+  if (audio.audio_s3_status === 'not_configured' || audio.audio_s3_status === 'failed' || (!audio.audio_s3_key && audio.audio_s3_status !== 'uploaded')) {
     return {
       allowed: false,
-      reason: 'The original audio file is not stored for this recording, so it cannot be re-transcribed automatically.',
+      reason: 'The saved audio file is unavailable for this recording, so it cannot be retried automatically.',
     };
   }
   return { allowed: true };
+}
+
+/**
+ * Resolves playback availability without conflating loading with unavailable
+ * or treating missing server duration metadata as unplayable.
+ */
+export function resolveAudioPlaybackState({
+  audio,
+  currentAudioLoaded,
+  currentAudioUrl,
+  playbackFailed = false,
+}: {
+  audio: AudioTranscription | null | undefined;
+  currentAudioLoaded: boolean;
+  currentAudioUrl: string;
+  playbackFailed?: boolean;
+}): AudioPlaybackState {
+  if (!audio) return 'unavailable';
+  if (audio.audio_s3_status === 'not_configured' || audio.audio_s3_status === 'failed') {
+    return 'unavailable';
+  }
+  if (audio.status === 'pending' || audio.audio_s3_status === 'pending') {
+    return 'loading';
+  }
+  if (!audio.audio_s3_key && audio.audio_s3_status !== 'uploaded' && !currentAudioUrl) {
+    return 'unavailable';
+  }
+  if (playbackFailed) return 'unavailable';
+  if (!currentAudioLoaded) return 'loading';
+  return currentAudioUrl ? 'ready' : 'unavailable';
 }

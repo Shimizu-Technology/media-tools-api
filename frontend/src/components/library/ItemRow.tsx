@@ -90,10 +90,13 @@ export function ItemRow({ item, menu, onRetry, from, alwaysShowMenu = false }: {
           {view.length && <span className="shrink-0 font-mono text-meta text-text-secondary">{view.length}</span>}
         </div>
         {view.excerpt && <p className="mt-0.5 line-clamp-2 text-excerpt text-text-secondary">{view.excerpt}</p>}
-        <div className="mt-1 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-meta text-text-secondary">
+        {partial && (
+          <div className="mt-1 flex min-w-0 items-center gap-1.5 text-meta">
+            <PartialCoverageLabel item={item} />
+          </div>
+        )}
+        <div className="mt-1 flex min-w-0 items-center gap-1.5 text-meta text-text-secondary">
           {item.favorite && <Star className="h-3 w-3 shrink-0 fill-current" aria-label="Starred" />}
-          {partial && <PartialCoverageLabel item={item} />}
-          {partial && (attention || view.collection || details.length > 0) && <span aria-hidden="true">·</span>}
           {attention ? <AttentionLabel item={item} /> : (
             <>
               {view.collection && <CollectionTag collection={view.collection} />}
