@@ -178,6 +178,7 @@ func TestRecoveredPolicyAndPreviousMonthRefund(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `UPDATE account_monthly_usage SET month=(date_trunc('month',NOW() AT TIME ZONE 'UTC')-interval '1 month')::date WHERE user_id=$1`, user); err != nil {
 		t.Fatal(err)
 	}
+	priorAdmission(t, db, item.ID)
 	failQueuedUsageAudio(t, db, item.ID)
 	var used int64
 	if err := db.GetContext(ctx, &used, `SELECT transcription_seconds FROM account_monthly_usage WHERE user_id=$1`, user); err != nil || used != 0 {

@@ -339,6 +339,7 @@ type AudioTranscription struct {
 
 // BackgroundJob is the durable queue record claimed by worker processes.
 type BackgroundJob struct {
+	UsageMonths    json.RawMessage `json:"-" db:"usage_months"`
 	Priority       int             `json:"priority" db:"priority"`
 	ID             string          `json:"id" db:"id"`
 	JobType        string          `json:"job_type" db:"job_type"`
