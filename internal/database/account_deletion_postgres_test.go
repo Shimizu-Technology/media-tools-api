@@ -323,3 +323,398 @@ func TestRequestNativeAccountDeletionPurgesOwnedDataAndPreservesOtherUsers(t *te
 		t.Fatalf("native object keys = %#v", keys)
 	}
 }
+
+func TestIsRetryableAccountDeletionLockErr(t *testing.T) {
+	if !isRetryableAccountDeletionLockErr(&pgconn.PgError{Code: "55P03"}) {
+		t.Fatal("expected 55P03 lock_not_available to be retryable")
+	}
+	if !isRetryableAccountDeletionLockErr(&pgconn.PgError{Code: "40P01"}) {
+		t.Fatal("expected 40P01 deadlock_detected to be retryable")
+	}
+	if isRetryableAccountDeletionLockErr(&pgconn.PgError{Code: "23503"}) {
+		t.Fatal("expected 23503 foreign_key_violation not to be retryable")
+	}
+	if isRetryableAccountDeletionLockErr(errors.New("other error")) {
+		t.Fatal("expected non-pg error not to be retryable")
+	}
+}
+
+func TestAccountDeletionPurgesLateTranscriptSummaryAndJob(t *testing.T) {
+	db := openPostgresIntegrationDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	owner := createPasswordTestUser(t, db)
+	otherUser := createPasswordTestUser(t, db)
+	cleanupLeaseFixture(t, db, "DELETE FROM account_deletion_requests WHERE app_user_id=$1", owner)
+	cleanupLeaseFixture(t, db, "DELETE FROM background_jobs WHERE resource_id IN (SELECT id FROM account_deletion_requests WHERE app_user_id=$1)", owner)
+
+	var ownedTranscriptID, otherTranscriptID, unownedTranscriptID string
+	if err := db.QueryRowContext(ctx, `
+		INSERT INTO transcripts (youtube_url, youtube_id, status, user_id)
+		VALUES ('https://example.com/owned', $1, 'completed', $2) RETURNING id`,
+		uuid.NewString()[:11], owner).Scan(&ownedTranscriptID); err != nil {
+		t.Fatalf("insert owned transcript: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `
+		INSERT INTO transcripts (youtube_url, youtube_id, status, user_id)
+		VALUES ('https://example.com/other', $1, 'completed', $2) RETURNING id`,
+		uuid.NewString()[:11], otherUser).Scan(&otherTranscriptID); err != nil {
+		t.Fatalf("insert other transcript: %v", err)
+	}
+	cleanupLeaseFixture(t, db, "DELETE FROM transcripts WHERE id=$1", otherTranscriptID)
+	if err := db.QueryRowContext(ctx, `
+		INSERT INTO transcripts (youtube_url, youtube_id, status)
+		VALUES ('https://example.com/unowned', $1, 'completed') RETURNING id`,
+		uuid.NewString()[:11]).Scan(&unownedTranscriptID); err != nil {
+		t.Fatalf("insert unowned transcript: %v", err)
+	}
+	cleanupLeaseFixture(t, db, "DELETE FROM transcripts WHERE id=$1", unownedTranscriptID)
+
+	otherSummaryID := uuid.NewString()
+	unownedSummaryID := uuid.NewString()
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO summaries (id, transcript_id, model_used, status)
+		VALUES ($1, $2, 'test/model', 'pending')`, otherSummaryID, otherTranscriptID); err != nil {
+		t.Fatalf("insert other summary: %v", err)
+	}
+	cleanupLeaseFixture(t, db, "DELETE FROM background_jobs WHERE resource_id=$1", otherSummaryID)
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO summaries (id, transcript_id, model_used, status)
+		VALUES ($1, $2, 'test/model', 'pending')`, unownedSummaryID, unownedTranscriptID); err != nil {
+		t.Fatalf("insert unowned summary: %v", err)
+	}
+	cleanupLeaseFixture(t, db, "DELETE FROM background_jobs WHERE resource_id=$1", unownedSummaryID)
+
+	// Hold FOR SHARE on the owned transcript so RequestAccountDeletion completes
+	// its initial delete_summaries snapshot and first job sweep, then blocks on
+	// locking transcripts. Meanwhile, CreateSummary (which only needs FOR KEY
+	// SHARE on transcripts) commits a new summary and its summary_generation job.
+	blocker, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Rollback()
+	var blockerPID int
+	if err := blocker.GetContext(ctx, &blockerPID,
+		`SELECT pg_backend_pid() FROM transcripts WHERE id=$1 FOR SHARE`, ownedTranscriptID); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := db.RequestAccountDeletion(ctx, owner, nil, time.Now())
+		done <- err
+	}()
+	waitForFixtureLock(t, ctx, db, blockerPID, done)
+
+	lateSummary := &models.Summary{
+		ID:           uuid.NewString(),
+		TranscriptID: ownedTranscriptID,
+		ModelUsed:    "test/model",
+		Length:       "medium",
+		Style:        "bullet",
+		Status:       "pending",
+	}
+	latePayload := []byte(`{"transcript_id":"` + ownedTranscriptID + `","summary_id":"` + lateSummary.ID + `","secret_prompt":"must-not-survive"}`)
+	if err := db.CreateSummary(ctx, lateSummary, latePayload, ""); err != nil {
+		t.Fatalf("CreateSummary while deletion waited on transcript: %v", err)
+	}
+	cleanupLeaseFixture(t, db, "DELETE FROM background_jobs WHERE resource_id=$1", lateSummary.ID)
+
+	if err := blocker.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("RequestAccountDeletion() error = %v", err)
+	}
+
+	var count int
+	if err := db.GetContext(ctx, &count, `SELECT count(*) FROM summaries WHERE id=$1`, lateSummary.ID); err != nil || count != 0 {
+		t.Fatalf("late summary survived account deletion: %d %v", count, err)
+	}
+	if err := db.GetContext(ctx, &count, `SELECT count(*) FROM background_jobs WHERE job_type='summary_generation' AND resource_id=$1`, lateSummary.ID); err != nil || count != 0 {
+		t.Fatalf("late summary_generation job survived account deletion: %d %v", count, err)
+	}
+	for label, id := range map[string]string{
+		"other summary":   otherSummaryID,
+		"unowned summary": unownedSummaryID,
+	} {
+		if err := db.GetContext(ctx, &count, `SELECT count(*) FROM summaries WHERE id=$1`, id); err != nil || count != 1 {
+			t.Fatalf("%s count = %d, %v", label, count, err)
+		}
+		if err := db.GetContext(ctx, &count, `SELECT count(*) FROM background_jobs WHERE job_type='summary_generation' AND resource_id=$1`, id); err != nil || count != 1 {
+			t.Fatalf("%s job count = %d, %v", label, count, err)
+		}
+	}
+}
+
+func TestAccountDeletionLateSummaryClaimedByWorkerRetriesCleanly(t *testing.T) {
+	db := openPostgresIntegrationDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	owner := createPasswordTestUser(t, db)
+	cleanupLeaseFixture(t, db, "DELETE FROM account_deletion_requests WHERE app_user_id=$1", owner)
+	cleanupLeaseFixture(t, db, "DELETE FROM background_jobs WHERE resource_id IN (SELECT id FROM account_deletion_requests WHERE app_user_id=$1)", owner)
+
+	var transcriptID string
+	if err := db.QueryRowContext(ctx, `
+		INSERT INTO transcripts (youtube_url, youtube_id, status, user_id)
+		VALUES ('https://example.com/late-claim', $1, 'completed', $2) RETURNING id`,
+		uuid.NewString()[:11], owner).Scan(&transcriptID); err != nil {
+		t.Fatalf("insert transcript: %v", err)
+	}
+
+	blocker, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Rollback()
+	var blockerPID int
+	if err := blocker.GetContext(ctx, &blockerPID,
+		`SELECT pg_backend_pid() FROM transcripts WHERE id=$1 FOR SHARE`, transcriptID); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := db.RequestAccountDeletion(ctx, owner, nil, time.Now())
+		done <- err
+	}()
+	waitForFixtureLock(t, ctx, db, blockerPID, done)
+
+	lateSummary := &models.Summary{
+		ID:           uuid.NewString(),
+		TranscriptID: transcriptID,
+		ModelUsed:    "test/model",
+		Length:       "medium",
+		Style:        "bullet",
+		Status:       "pending",
+	}
+	if err := db.CreateSummary(ctx, lateSummary, []byte(`{"summary_id":"`+lateSummary.ID+`"}`), ""); err != nil {
+		t.Fatalf("CreateSummary: %v", err)
+	}
+	cleanupLeaseFixture(t, db, "DELETE FROM background_jobs WHERE resource_id=$1", lateSummary.ID)
+
+	// Simulate a worker claiming the newly committed summary_generation job
+	// before deletion releases its wait on transcripts. The final sweep's
+	// NOWAIT must hit 55P03, release the parent locks, and retry.
+	worker, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer worker.Rollback()
+	var workerPID int
+	if err := worker.GetContext(ctx, &workerPID, `
+		SELECT pg_backend_pid() FROM background_jobs
+		WHERE job_type='summary_generation' AND resource_id=$1 FOR UPDATE`, lateSummary.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := blocker.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	waitForFixtureLock(t, ctx, db, workerPID, done)
+	if _, err := worker.ExecContext(ctx, `SELECT id FROM summaries WHERE id=$1 FOR UPDATE NOWAIT`, lateSummary.ID); err != nil {
+		t.Errorf("purge holds summary while waiting for its job: %v", err)
+	}
+	if err := worker.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("RequestAccountDeletion() error = %v", err)
+	}
+	var count int
+	if err := db.GetContext(ctx, &count, `SELECT count(*) FROM background_jobs WHERE job_type='summary_generation' AND resource_id=$1`, lateSummary.ID); err != nil || count != 0 {
+		t.Fatalf("late claimed summary job survived deletion: %d %v", count, err)
+	}
+}
+
+func TestAccountDeletionPurgesEveryOwnedJobTypeAndPreservesUnowned(t *testing.T) {
+	db := openPostgresIntegrationDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	owner := createPasswordTestUser(t, db)
+	otherUser := createPasswordTestUser(t, db)
+
+	var apiKeyID string
+	if err := db.QueryRowContext(ctx, `
+		INSERT INTO api_keys (key_hash, key_prefix, name, user_id)
+		VALUES ($1, 'mta_all...', 'All Jobs Key', $2) RETURNING id`,
+		uuid.NewString(), owner).Scan(&apiKeyID); err != nil {
+		t.Fatalf("insert api key: %v", err)
+	}
+	var ownedTranscriptID string
+	if err := db.QueryRowContext(ctx, `
+		INSERT INTO transcripts (youtube_url, youtube_id, status, api_key_id)
+		VALUES ('https://example.com/key-owned', $1, 'pending', $2) RETURNING id`,
+		uuid.NewString()[:11], apiKeyID).Scan(&ownedTranscriptID); err != nil {
+		t.Fatalf("insert owned transcript: %v", err)
+	}
+	ownedSummaryID := uuid.NewString()
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO summaries (id, transcript_id, model_used, status)
+		VALUES ($1, $2, 'test/model', 'pending')`, ownedSummaryID, ownedTranscriptID); err != nil {
+		t.Fatalf("insert owned summary: %v", err)
+	}
+	var ownedAudioID string
+	if err := db.QueryRowContext(ctx, `
+		INSERT INTO audio_transcriptions (filename, original_name, status, api_key_id)
+		VALUES ('owned-all.m4a', 'owned-all.m4a', 'pending', $1) RETURNING id`,
+		apiKeyID).Scan(&ownedAudioID); err != nil {
+		t.Fatalf("insert owned audio: %v", err)
+	}
+	for _, jobType := range []string{"audio_summary", "audio_transcript_formatting", "audio_waveform"} {
+		if _, err := db.ExecContext(ctx, `INSERT INTO background_jobs (job_type, resource_id) VALUES ($1, $2)`, jobType, ownedAudioID); err != nil {
+			t.Fatalf("insert %s job: %v", jobType, err)
+		}
+	}
+	ownedOutboxID := uuid.NewString()
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO auth_email_outbox (id, user_id, sealed, expires_at)
+		VALUES ($1, $2, 'sealed-owned', NOW() + INTERVAL '10 minutes')`, ownedOutboxID, owner); err != nil {
+		t.Fatalf("insert owned auth_email_outbox: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO background_jobs (job_type, resource_id, payload) VALUES ('auth_email', $1, '{}')`, ownedOutboxID); err != nil {
+		t.Fatalf("insert owned auth_email job: %v", err)
+	}
+
+	// Unowned and other-user jobs that must survive deletion untouched.
+	unownedOutboxID := uuid.NewString()
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO auth_email_outbox (id, sealed, expires_at)
+		VALUES ($1, 'sealed-signup', NOW() + INTERVAL '10 minutes')`, unownedOutboxID); err != nil {
+		t.Fatalf("insert unowned auth_email_outbox: %v", err)
+	}
+	cleanupLeaseFixture(t, db, "DELETE FROM auth_email_outbox WHERE id=$1", unownedOutboxID)
+	if _, err := db.ExecContext(ctx, `INSERT INTO background_jobs (job_type, resource_id, payload) VALUES ('auth_email', $1, '{}')`, unownedOutboxID); err != nil {
+		t.Fatalf("insert unowned auth_email job: %v", err)
+	}
+	cleanupLeaseFixture(t, db, "DELETE FROM background_jobs WHERE resource_id=$1", unownedOutboxID)
+
+	otherOutboxID := uuid.NewString()
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO auth_email_outbox (id, user_id, sealed, expires_at)
+		VALUES ($1, $2, 'sealed-other', NOW() + INTERVAL '10 minutes')`, otherOutboxID, otherUser); err != nil {
+		t.Fatalf("insert other auth_email_outbox: %v", err)
+	}
+	cleanupLeaseFixture(t, db, "DELETE FROM background_jobs WHERE resource_id=$1", otherOutboxID)
+	if _, err := db.ExecContext(ctx, `INSERT INTO background_jobs (job_type, resource_id, payload) VALUES ('auth_email', $1, '{}')`, otherOutboxID); err != nil {
+		t.Fatalf("insert other auth_email job: %v", err)
+	}
+
+	var backfillRunID string
+	if err := db.QueryRowContext(ctx, `
+		INSERT INTO backfill_runs (kind, user_id, dispatch_status)
+		VALUES ('waveforms', $1, 'queued') RETURNING id`, owner).Scan(&backfillRunID); err != nil {
+		t.Fatalf("insert backfill_run: %v", err)
+	}
+	cleanupLeaseFixture(t, db, "DELETE FROM backfill_runs WHERE id=$1", backfillRunID)
+	if _, err := db.ExecContext(ctx, `INSERT INTO background_jobs (job_type, resource_id) VALUES ('admin_backfill', $1)`, backfillRunID); err != nil {
+		t.Fatalf("insert admin_backfill job: %v", err)
+	}
+	cleanupLeaseFixture(t, db, "DELETE FROM background_jobs WHERE resource_id=$1", backfillRunID)
+
+	request, err := db.RequestAccountDeletion(ctx, owner, nil, time.Now())
+	if err != nil {
+		t.Fatalf("RequestAccountDeletion() error = %v", err)
+	}
+	cleanupLeaseFixture(t, db, "DELETE FROM background_jobs WHERE resource_id=$1", request.ID)
+	cleanupLeaseFixture(t, db, "DELETE FROM account_deletion_requests WHERE id=$1", request.ID)
+
+	for label, resourceID := range map[string]string{
+		"owned transcript": ownedTranscriptID,
+		"owned summary":    ownedSummaryID,
+		"owned audio":      ownedAudioID,
+		"owned auth_email": ownedOutboxID,
+	} {
+		var count int
+		if err := db.GetContext(ctx, &count, `SELECT count(*) FROM background_jobs WHERE resource_id=$1`, resourceID); err != nil || count != 0 {
+			t.Fatalf("%s jobs survived deletion: %d %v", label, count, err)
+		}
+	}
+	for label, resourceID := range map[string]string{
+		"unowned auth_email": unownedOutboxID,
+		"other auth_email":   otherOutboxID,
+		"admin_backfill":     backfillRunID,
+		"account_deletion":   request.ID,
+	} {
+		var count int
+		if err := db.GetContext(ctx, &count, `SELECT count(*) FROM background_jobs WHERE resource_id=$1`, resourceID); err != nil || count != 1 {
+			t.Fatalf("%s job count = %d, %v", label, count, err)
+		}
+	}
+}
+
+func TestAccountDeletionRetriesDeadlockWithWorkerUsageReservation(t *testing.T) {
+	db := openPostgresIntegrationDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	owner := createPasswordTestUser(t, db)
+	cleanupLeaseFixture(t, db, "DELETE FROM account_deletion_requests WHERE app_user_id=$1", owner)
+	cleanupLeaseFixture(t, db, "DELETE FROM background_jobs WHERE resource_id IN (SELECT id FROM account_deletion_requests WHERE app_user_id=$1)", owner)
+
+	audioID := insertTestAudio(t, db, "completed")
+	if _, err := db.ExecContext(ctx, `UPDATE audio_transcriptions SET user_id=$2 WHERE id=$1`, audioID, owner); err != nil {
+		t.Fatal(err)
+	}
+	var jobID string
+	if err := db.QueryRowContext(ctx, `
+		INSERT INTO background_jobs (job_type, resource_id, status, attempts, locked_by, lease_expires_at)
+		VALUES ('audio_summary', $1, 'running', 1, 'usage-worker', NOW() + INTERVAL '1 minute')
+		RETURNING id`, audioID).Scan(&jobID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reproduce the exact lock-order cycle between account deletion and a
+	// worker usage reservation:
+	// - worker holds background_jobs(jobID) FOR UPDATE
+	// - deletion holds users(owner) FOR UPDATE and waits on background_jobs(jobID)
+	// - worker inserts a usage row referencing users(owner) (needs FOR KEY SHARE)
+	// PostgreSQL raises 40P01 on one side; deletion must win either way.
+	workerTx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer workerTx.Rollback()
+	var workerPID int
+	if err := workerTx.GetContext(ctx, &workerPID,
+		`SELECT pg_backend_pid() FROM background_jobs WHERE id=$1 FOR UPDATE`, jobID); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := db.RequestAccountDeletion(ctx, owner, nil, time.Now())
+		done <- err
+	}()
+	waitForFixtureLock(t, ctx, db, workerPID, done)
+
+	_, workerErr := workerTx.ExecContext(ctx, `
+		INSERT INTO account_ai_request_reservations (user_id, reservation_key, month)
+		VALUES ($1, 'deadlock-fixture', date_trunc('month', NOW() AT TIME ZONE 'UTC')::date)`, owner)
+	if workerErr != nil {
+		var pgErr *pgconn.PgError
+		if !errors.As(workerErr, &pgErr) || pgErr.Code != "40P01" {
+			t.Fatalf("unexpected worker error during deadlock test: %v", workerErr)
+		}
+		_ = workerTx.Rollback()
+	} else {
+		if err := workerTx.Commit(); err != nil {
+			t.Fatalf("commit worker after deletion yielded deadlock: %v", err)
+		}
+	}
+
+	if err := <-done; err != nil {
+		t.Fatalf("RequestAccountDeletion() failed under usage deadlock: %v", err)
+	}
+	var remaining int
+	if err := db.GetContext(ctx, &remaining, `SELECT count(*) FROM background_jobs WHERE resource_id=$1`, audioID); err != nil || remaining != 0 {
+		t.Fatalf("jobs survived deletion after deadlock retry: %d %v", remaining, err)
+	}
+	if err := db.GetContext(ctx, &remaining, `SELECT count(*) FROM users WHERE id=$1`, owner); err != nil || remaining != 0 {
+		t.Fatalf("user survived deletion after deadlock retry: %d %v", remaining, err)
+	}
+}
