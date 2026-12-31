@@ -4,19 +4,14 @@
 -- Older writers of other media and enrichment fields lack these checks.
 
 ALTER TABLE background_jobs
-    ADD COLUMN IF NOT EXISTS lease_token UUID,
-    ADD COLUMN IF NOT EXISTS revoked_lease_token UUID;
+    ADD COLUMN IF NOT EXISTS lease_token UUID;
 
--- Track overlapping pre-dispatch reservation attempts on durable usage rows.
--- A charge is released only if it was not already settled by a prior/unknown
--- dispatch and every overlapping attempt explicitly refused before dispatch.
+-- A pre-061 charge may have reached a provider. Give it one permanent
+-- reference. New provisional durations start at one on first dispatch.
 ALTER TABLE account_transcription_usage
-    ADD COLUMN IF NOT EXISTS pending_attempt_tokens UUID[] NOT NULL DEFAULT '{}',
-    ADD COLUMN IF NOT EXISTS dispatch_settled BOOLEAN NOT NULL DEFAULT TRUE;
-
+    ADD COLUMN IF NOT EXISTS unrefused_attempts BIGINT NOT NULL DEFAULT 1 CHECK (unrefused_attempts > 0);
 ALTER TABLE account_ai_request_reservations
-    ADD COLUMN IF NOT EXISTS pending_attempt_tokens UUID[] NOT NULL DEFAULT '{}',
-    ADD COLUMN IF NOT EXISTS dispatch_settled BOOLEAN NOT NULL DEFAULT TRUE;
+    ADD COLUMN IF NOT EXISTS unrefused_attempts BIGINT NOT NULL DEFAULT 1 CHECK (unrefused_attempts > 0);
 
 UPDATE background_jobs
 SET lease_token = gen_random_uuid(), started_at = COALESCE(started_at, locked_at, updated_at)
@@ -48,14 +43,6 @@ BEGIN
         RETURN NEW;
     END IF;
 
-    -- An exact, revoked claim can undo an undispatched reservation, never
-    -- dispatch or write results. A replacement must not inherit this right.
-    IF NEW.status = 'running' THEN
-        NEW.revoked_lease_token := NULL;
-    ELSIF OLD.status = 'running' AND NEW.status = 'failed' AND ctrl IN ('cancel', 'delete') THEN
-        NEW.revoked_lease_token := OLD.lease_token;
-    END IF;
-
     -- Leaving running always clears the active lease token.
     IF NEW.status <> 'running' THEN
         NEW.lease_token := NULL;
@@ -85,12 +72,11 @@ BEGIN
         );
 
     IF lease_expired THEN
-        -- Summary refusal cleanup may restore pending_usage on the same owner
-        -- only while no replacement has claimed the row.
+        -- A late refusal may update the summary accounting fields only.
+        -- It cannot claim the job, extend the lease or change the status.
         IF ctrl = 'usage_refund'
-           AND NEW.status = 'running'
-           AND NEW.locked_by IS NOT DISTINCT FROM OLD.locked_by
-           AND NEW.lease_expires_at IS NOT DISTINCT FROM OLD.lease_expires_at THEN
+           AND (to_jsonb(NEW) - 'payload' - 'updated_at') = (to_jsonb(OLD) - 'payload' - 'updated_at')
+           AND (NEW.payload - 'pending_usage' - 'usage_dispatch') = (OLD.payload - 'pending_usage' - 'usage_dispatch') THEN
             RETURN NEW;
         END IF;
 

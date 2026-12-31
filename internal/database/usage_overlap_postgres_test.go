@@ -10,7 +10,7 @@ import (
 )
 
 // runOverlappingRefusals commits attempt A, pauses A before its final cutoff
-// check, runs betweenAAndB (e.g., Stop+Retry or lease reclaim) to produce
+// check, runs between (e.g., Stop+Retry or lease reclaim) to produce
 // attempt B's context, commits B, and then refuses A and B in the requested
 // order ("a-then-b" or "b-then-a").
 func runOverlappingRefusals(
@@ -50,7 +50,11 @@ func runOverlappingRefusals(
 				return nil
 			})
 		}()
-		<-bCommitted
+		select {
+		case <-bCommitted:
+		case err := <-bDone:
+			t.Fatalf("attempt B did not reach commit: %v", err)
+		}
 		if order == "b-then-a" {
 			close(releaseB)
 			if err := <-bDone; !modelpolicy.Refused(err) {
@@ -76,6 +80,20 @@ func runOverlappingRefusals(
 			t.Fatalf("attempt B expected refusal, got %v", err)
 		}
 	}
+}
+
+func reclaimUsageJob(t *testing.T, ctx context.Context, db *DB, lease JobLease) JobLease {
+	t.Helper()
+	if err := db.ExpireBackgroundJobLease(ctx, lease.JobID, lease.Owner); err != nil {
+		t.Fatal(err)
+	}
+	next := JobLease{JobID: lease.JobID, Owner: "worker/b"}
+	if err := db.QueryRowContext(ctx, `UPDATE background_jobs
+			SET locked_by=$2, attempts=attempts+1, lease_expires_at=NOW()+interval '1 minute'
+			WHERE id=$1 RETURNING lease_token`, lease.JobID, next.Owner).Scan(&next.Token); err != nil {
+		t.Fatal(err)
+	}
+	return next
 }
 
 func TestOverlappingTranscriptionDurationRefusal(t *testing.T) {
@@ -123,20 +141,6 @@ func TestOverlappingTranscriptionDurationRefusal(t *testing.T) {
 		return next
 	}
 
-	reclaimJob := func(t *testing.T, lease JobLease) JobLease {
-		t.Helper()
-		if err := db.ExpireBackgroundJobLease(ctx, lease.JobID, lease.Owner); err != nil {
-			t.Fatal(err)
-		}
-		next := JobLease{JobID: lease.JobID, Owner: "worker/b"}
-		if err := db.QueryRowContext(ctx, `UPDATE background_jobs
-			SET locked_by=$2, attempts=attempts+1, lease_expires_at=NOW()+interval '1 minute'
-			WHERE id=$1 RETURNING lease_token`, lease.JobID, next.Owner).Scan(&next.Token); err != nil {
-			t.Fatal(err)
-		}
-		return next
-	}
-
 	for _, mode := range []string{"stop-retry", "reclaim"} {
 		for _, order := range []string{"a-then-b", "b-then-a"} {
 			t.Run(mode+"/both-refuse/"+order, func(t *testing.T) {
@@ -149,7 +153,7 @@ func TestOverlappingTranscriptionDurationRefusal(t *testing.T) {
 					if mode == "stop-retry" {
 						leaseB = stopAndRetry(t, owner, audioID)
 					} else {
-						leaseB = reclaimJob(t, leaseA)
+						leaseB = reclaimUsageJob(t, ctx, db, leaseA)
 					}
 					return WithUsageClaimLease(ctx, leaseB), reserve
 				}, order, modelpolicy.Speech)
@@ -206,14 +210,16 @@ func TestOverlappingTranscriptionDurationRefusal(t *testing.T) {
 
 	t.Run("prior-dispatch-unknown/b-refuses", func(t *testing.T) {
 		owner, audioID, leaseA := setupAudio(t)
-		// Simulate a legacy/pre-existing paid row where dispatch_settled defaults to TRUE.
+		// Simulate a paid row from before tracking was introduced.
 		if _, err := db.ExecContext(ctx, `
 			INSERT INTO account_monthly_usage(user_id, month, transcription_seconds)
 			VALUES($1, date_trunc('month', NOW() AT TIME ZONE 'UTC')::date, 45)
-			ON CONFLICT(user_id, month) DO UPDATE SET transcription_seconds=45;
-			INSERT INTO account_transcription_usage(user_id, resource_id, month, seconds, provisional)
+			ON CONFLICT(user_id, month) DO UPDATE SET transcription_seconds=45`, owner); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO account_transcription_usage(user_id, resource_id, month, seconds, provisional)
 			VALUES($1, $2, date_trunc('month', NOW() AT TIME ZONE 'UTC')::date, 45, FALSE)
-			ON CONFLICT(user_id, resource_id, month) DO UPDATE SET seconds=45, provisional=FALSE, dispatch_settled=TRUE, pending_attempt_tokens='{}';
+			ON CONFLICT(user_id, resource_id, month) DO UPDATE SET seconds=45, provisional=FALSE, unrefused_attempts=DEFAULT;
 		`, owner, audioID); err != nil {
 			t.Fatal(err)
 		}
@@ -233,8 +239,10 @@ func TestOverlappingTranscriptionDurationRefusal(t *testing.T) {
 		owner, audioID, leaseA := setupAudio(t)
 		const prevMonth = "(date_trunc('month', NOW() AT TIME ZONE 'UTC') - INTERVAL '1 month')::date"
 		if _, err := db.ExecContext(ctx, `
-			INSERT INTO account_monthly_usage(user_id, month, transcription_seconds) VALUES($1, `+prevMonth+`, 45);
-			INSERT INTO account_transcription_usage(user_id, resource_id, month, seconds, provisional)
+			INSERT INTO account_monthly_usage(user_id, month, transcription_seconds) VALUES($1, `+prevMonth+`, 45)`, owner); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO account_transcription_usage(user_id, resource_id, month, seconds, provisional)
 			VALUES($1, $2, `+prevMonth+`, 45, FALSE);
 		`, owner, audioID); err != nil {
 			t.Fatal(err)
@@ -277,23 +285,11 @@ func TestOverlappingAutomaticAIUsageRefusal(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() {
-			_, _ = db.ExecContext(ctx, `DELETE FROM background_jobs WHERE id=$1`, lease.JobID)
+			if _, err := db.ExecContext(ctx, `DELETE FROM background_jobs WHERE id=$1`, lease.JobID); err != nil {
+				t.Errorf("clean up overlap fixture: %v", err)
+			}
 		})
 		return owner, lease.JobID, lease
-	}
-
-	reclaim := func(t *testing.T, lease JobLease) JobLease {
-		t.Helper()
-		if err := db.ExpireBackgroundJobLease(ctx, lease.JobID, lease.Owner); err != nil {
-			t.Fatal(err)
-		}
-		next := JobLease{JobID: lease.JobID, Owner: "worker/b"}
-		if err := db.QueryRowContext(ctx, `UPDATE background_jobs
-			SET locked_by=$2, attempts=attempts+1, lease_expires_at=NOW()+interval '1 minute'
-			WHERE id=$1 RETURNING lease_token`, lease.JobID, next.Owner).Scan(&next.Token); err != nil {
-			t.Fatal(err)
-		}
-		return next
 	}
 
 	for _, order := range []string{"a-then-b", "b-then-a"} {
@@ -303,7 +299,7 @@ func TestOverlappingAutomaticAIUsageRefusal(t *testing.T) {
 				return db.ReserveAutomaticAIRequest(c, &owner, nil, jobID+":summary")
 			}
 			runOverlappingRefusals(t, WithUsageClaimLease(ctx, leaseA), reserve, func() (context.Context, func(context.Context) error) {
-				leaseB := reclaim(t, leaseA)
+				leaseB := reclaimUsageJob(t, ctx, db, leaseA)
 				return WithUsageClaimLease(ctx, leaseB), reserve
 			}, order, modelpolicy.Text)
 
@@ -323,7 +319,7 @@ func TestOverlappingAutomaticAIUsageRefusal(t *testing.T) {
 			return db.ReserveAutomaticAIRequest(c, &owner, nil, jobID+":summary")
 		}
 		refuseAfterCommit(t, WithUsageClaimLease(ctx, leaseA), reserve, func() error {
-			leaseB := reclaim(t, leaseA)
+			leaseB := reclaimUsageJob(t, ctx, db, leaseA)
 			attemptB := modelpolicy.WithReservation(WithUsageClaimLease(ctx, leaseB), reserve)
 			return modelpolicy.ReserveForDispatch(attemptB, func() error { return nil })
 		})
@@ -345,7 +341,7 @@ func TestOverlappingAutomaticAIUsageRefusal(t *testing.T) {
 		if err := modelpolicy.ReserveForDispatch(attemptA, func() error { return nil }); err != nil {
 			t.Fatal(err)
 		}
-		leaseB := reclaim(t, leaseA)
+		leaseB := reclaimUsageJob(t, ctx, db, leaseA)
 		refuseAfterCommit(t, WithUsageClaimLease(ctx, leaseB), reserve, func() error { return nil })
 		u, err := db.AccountUsage(ctx, owner)
 		if err != nil {
@@ -360,8 +356,10 @@ func TestOverlappingAutomaticAIUsageRefusal(t *testing.T) {
 		owner, jobID, leaseA := setupJob(t)
 		if _, err := db.ExecContext(ctx, `
 			INSERT INTO account_monthly_usage(user_id, month, ai_requests)
-			VALUES($1, date_trunc('month', NOW() AT TIME ZONE 'UTC')::date, 1);
-			INSERT INTO account_ai_request_reservations(user_id, reservation_key, month)
+			VALUES($1, date_trunc('month', NOW() AT TIME ZONE 'UTC')::date, 1)`, owner); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO account_ai_request_reservations(user_id, reservation_key, month)
 			VALUES($1, $2, date_trunc('month', NOW() AT TIME ZONE 'UTC')::date);
 		`, owner, jobID+":summary"); err != nil {
 			t.Fatal(err)
@@ -409,7 +407,9 @@ func TestOverlappingManualSummarySlotRefusal(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() {
-				_, _ = db.ExecContext(ctx, `DELETE FROM transcripts WHERE id=$1`, video.ID)
+				if _, err := db.ExecContext(ctx, `DELETE FROM transcripts WHERE id=$1`, video.ID); err != nil {
+					t.Errorf("clean up overlap fixture: %v", err)
+				}
 			})
 			record := &models.Summary{ID: uuid.NewString(), TranscriptID: video.ID, Status: models.StatusPending, KeyPoints: []byte("[]"), Length: "medium", Style: "bullet"}
 			if err := db.CreateSummary(ctx, record, []byte(`{"length":"medium"}`), owner); err != nil {
@@ -418,7 +418,9 @@ func TestOverlappingManualSummarySlotRefusal(t *testing.T) {
 			resource = record.ID
 		}
 		t.Cleanup(func() {
-			_, _ = db.ExecContext(ctx, `DELETE FROM background_jobs WHERE resource_id=$1`, resource)
+			if _, err := db.ExecContext(ctx, `DELETE FROM background_jobs WHERE resource_id=$1`, resource); err != nil {
+				t.Errorf("clean up overlap fixture: %v", err)
+			}
 		})
 		lease = JobLease{Owner: "worker/a"}
 		if err := db.QueryRowContext(ctx, `UPDATE background_jobs
@@ -430,27 +432,13 @@ func TestOverlappingManualSummarySlotRefusal(t *testing.T) {
 		return owner, lease
 	}
 
-	reclaim := func(t *testing.T, lease JobLease) JobLease {
-		t.Helper()
-		if err := db.ExpireBackgroundJobLease(ctx, lease.JobID, lease.Owner); err != nil {
-			t.Fatal(err)
-		}
-		next := JobLease{JobID: lease.JobID, Owner: "worker/b"}
-		if err := db.QueryRowContext(ctx, `UPDATE background_jobs
-			SET locked_by=$2, attempts=attempts+1, lease_expires_at=NOW()+interval '1 minute'
-			WHERE id=$1 RETURNING lease_token`, lease.JobID, next.Owner).Scan(&next.Token); err != nil {
-			t.Fatal(err)
-		}
-		return next
-	}
-
 	for _, kind := range []string{"audio_summary", "summary_generation"} {
 		t.Run(kind+"/b-fails-pre-dispatch-then-a-refuses", func(t *testing.T) {
 			owner, leaseA := setupManualSummary(t, kind)
 			refuseAfterCommit(t, ctx, func(c context.Context) error {
 				return db.ConsumeSummarySlotWithLease(c, leaseA)
 			}, func() error {
-				leaseB := reclaim(t, leaseA)
+				leaseB := reclaimUsageJob(t, ctx, db, leaseA)
 				_, err := db.FailBackgroundJobWithLease(ctx, leaseB, "pre-dispatch failure")
 				return err
 			})
@@ -469,7 +457,7 @@ func TestOverlappingManualSummarySlotRefusal(t *testing.T) {
 			refuseAfterCommit(t, ctx, func(c context.Context) error {
 				return db.ConsumeSummarySlotWithLease(c, leaseA)
 			}, func() error {
-				leaseB = reclaim(t, leaseA)
+				leaseB = reclaimUsageJob(t, ctx, db, leaseA)
 				return nil
 			})
 			if _, err := db.FailBackgroundJobWithLease(ctx, leaseB, "pre-dispatch failure"); err != nil {
@@ -491,7 +479,7 @@ func TestOverlappingManualSummarySlotRefusal(t *testing.T) {
 				runOverlappingRefusals(t, ctx, func(c context.Context) error {
 					return db.ConsumeSummarySlotWithLease(c, leaseA)
 				}, func() (context.Context, func(context.Context) error) {
-					leaseB = reclaim(t, leaseA)
+					leaseB = reclaimUsageJob(t, ctx, db, leaseA)
 					return ctx, func(cb context.Context) error {
 						return db.ConsumeSummarySlotWithLease(cb, leaseB)
 					}
@@ -514,7 +502,7 @@ func TestOverlappingManualSummarySlotRefusal(t *testing.T) {
 			refuseAfterCommit(t, ctx, func(c context.Context) error {
 				return db.ConsumeSummarySlotWithLease(c, leaseA)
 			}, func() error {
-				leaseB := reclaim(t, leaseA)
+				leaseB := reclaimUsageJob(t, ctx, db, leaseA)
 				refuseAfterCommit(t, ctx, func(cb context.Context) error {
 					return db.ConsumeSummarySlotWithLease(cb, leaseB)
 				}, func() error { return nil })
@@ -536,7 +524,7 @@ func TestOverlappingManualSummarySlotRefusal(t *testing.T) {
 			refuseAfterCommit(t, ctx, func(c context.Context) error {
 				return db.ConsumeSummarySlotWithLease(c, leaseA)
 			}, func() error {
-				leaseB = reclaim(t, leaseA)
+				leaseB = reclaimUsageJob(t, ctx, db, leaseA)
 				attemptB := modelpolicy.WithReservation(ctx, func(cb context.Context) error {
 					return db.ConsumeSummarySlotWithLease(cb, leaseB)
 				})
@@ -563,7 +551,7 @@ func TestOverlappingManualSummarySlotRefusal(t *testing.T) {
 			if err := modelpolicy.ReserveForDispatch(attemptA, func() error { return nil }); err != nil {
 				t.Fatal(err)
 			}
-			leaseB := reclaim(t, leaseA)
+			leaseB := reclaimUsageJob(t, ctx, db, leaseA)
 			if _, err := db.FailBackgroundJobWithLease(ctx, leaseB, "pre-dispatch failure"); err != nil {
 				t.Fatal(err)
 			}
@@ -584,7 +572,7 @@ func TestOverlappingManualSummarySlotRefusal(t *testing.T) {
 			if err := modelpolicy.ReserveForDispatch(attemptA, func() error { return nil }); err != nil {
 				t.Fatal(err)
 			}
-			leaseB := reclaim(t, leaseA)
+			leaseB := reclaimUsageJob(t, ctx, db, leaseA)
 			refuseAfterCommit(t, ctx, func(c context.Context) error {
 				return db.ConsumeSummarySlotWithLease(c, leaseB)
 			}, func() error { return nil })
@@ -606,7 +594,7 @@ func TestOverlappingManualSummarySlotRefusal(t *testing.T) {
 			if _, err := db.ExecContext(ctx, `UPDATE background_jobs SET payload=payload-'pending_usage' WHERE id=$1`, leaseA.JobID); err != nil {
 				t.Fatal(err)
 			}
-			leaseB := reclaim(t, leaseA)
+			leaseB := reclaimUsageJob(t, ctx, db, leaseA)
 			if _, err := db.FailBackgroundJobWithLease(ctx, leaseB, "pre-dispatch failure"); err != nil {
 				t.Fatal(err)
 			}
@@ -623,19 +611,23 @@ func TestOverlappingManualSummarySlotRefusal(t *testing.T) {
 			owner, leaseA := setupManualSummary(t, kind)
 			const prevMonth = "(date_trunc('month', NOW() AT TIME ZONE 'UTC') - INTERVAL '1 month')::date"
 			if _, err := db.ExecContext(ctx, `
-				UPDATE account_monthly_usage SET month=`+prevMonth+` WHERE user_id=$1;
-				UPDATE background_jobs
+				UPDATE account_monthly_usage SET month=`+prevMonth+` WHERE user_id=$1`, owner); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE background_jobs
 				SET payload=jsonb_set(payload, '{pending_usage,month}', to_jsonb(to_char(`+prevMonth+`, 'YYYY-MM-DD')))
-				WHERE id=$2;
-				INSERT INTO account_monthly_usage(user_id, month, ai_requests)
+				WHERE id=$1`, leaseA.JobID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO account_monthly_usage(user_id, month, ai_requests)
 				VALUES($1, date_trunc('month', NOW() AT TIME ZONE 'UTC')::date, 1);
-			`, owner, leaseA.JobID); err != nil {
+			`, owner); err != nil {
 				t.Fatal(err)
 			}
 			refuseAfterCommit(t, ctx, func(c context.Context) error {
 				return db.ConsumeSummarySlotWithLease(c, leaseA)
 			}, func() error {
-				leaseB := reclaim(t, leaseA)
+				leaseB := reclaimUsageJob(t, ctx, db, leaseA)
 				_, err := db.FailBackgroundJobWithLease(ctx, leaseB, "pre-dispatch failure")
 				return err
 			})

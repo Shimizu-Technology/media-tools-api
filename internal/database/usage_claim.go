@@ -25,12 +25,9 @@ func WithUsageClaimLease(ctx context.Context, lease JobLease) context.Context {
 	return context.WithValue(ctx, usageClaimKey{}, usageClaim{jobID: lease.JobID, owner: lease.Owner, token: lease.Token})
 }
 
-// Lock the claim in the same transaction as the ledger mutation. A separate
-// ownership read would let the replacement consume the charge between the
-// read and DELETE. A refund is safe after expiry only while this exact claim
-// still owns the row or Stop/Delete recorded its token for cleanup only.
-// A new dispatch always needs a live lease.
-func lockUsageClaim(ctx context.Context, tx *sqlx.Tx, refund bool) error {
+// Lock the claim in the reservation transaction. Only a live attempt may
+// authorize a new dispatch. Refusals can arrive after a lease changes hands.
+func lockUsageClaim(ctx context.Context, tx *sqlx.Tx) error {
 	claim, ok := ctx.Value(usageClaimKey{}).(usageClaim)
 	if !ok {
 		return nil // No queue for a direct request.
@@ -42,23 +39,23 @@ func lockUsageClaim(ctx context.Context, tx *sqlx.Tx, refund bool) error {
 	var err error
 	if claim.token != "" {
 		err = tx.GetContext(ctx, &active, `SELECT COALESCE(lease_expires_at>clock_timestamp(),false)
-			FROM background_jobs WHERE id=$1 AND (
-				(status='running' AND locked_by=$2 AND lease_token=$3::uuid)
-				OR ($4::boolean AND status='failed' AND revoked_lease_token=$3::uuid)
-			) FOR UPDATE`, claim.jobID, claim.owner, claim.token, refund)
+			FROM background_jobs WHERE id=$1 AND status='running' AND locked_by=$2
+			AND lease_token=$3::uuid FOR UPDATE`, claim.jobID, claim.owner, claim.token)
 	} else {
 		err = tx.GetContext(ctx, &active, `SELECT COALESCE(lease_expires_at>clock_timestamp(),false)
 			FROM background_jobs WHERE id=$1 AND status='running' AND locked_by=$2 FOR UPDATE`, claim.jobID, claim.owner)
 	}
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && !active && !refund) {
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && !active) {
 		return ErrUsageClaimLost
 	}
 	return err
 }
 
 // Serialize refusal cleanup with reservations through the account policy row.
-// Refusal only removes the calling attempt's own unique token and releases the
-// ledger entry once no other pending or settled attempt remains.
+// ReserveForDispatch uses sync.Once. Each committed attempt adds one
+// reference, and only its final refusal can remove it, at most once. Thus an
+// old callback cannot outlive its row. A crash or a possible provider call
+// keeps its reference, with constant storage even across repeated restarts.
 func (db *DB) withAccountUsageTx(ctx context.Context, account string, fn func(*sqlx.Tx) error) error {
 	tx, err := db.BeginTxx(ctx, nil)
 	if err != nil {

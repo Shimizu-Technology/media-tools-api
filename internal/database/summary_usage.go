@@ -10,7 +10,6 @@ import (
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
-	"github.com/google/uuid"
 	"github.com/jmoiron/sqlx"
 )
 
@@ -18,17 +17,9 @@ import (
 // A refusal before dispatch releases that exact month's slot. Legacy requests
 // were already billed without a link, so never charge or refund those again.
 type summarySlot struct {
-	Account string `json:"account"`
-	Month   string `json:"month"`
-}
-
-// summaryDispatchState tracks overlapping pre-dispatch attempts that consumed
-// a manual summary's pending_usage slot. The slot is restored or refunded only
-// when every overlapping attempt explicitly refuses before provider dispatch.
-type summaryDispatchState struct {
-	Account  string   `json:"account"`
-	Month    string   `json:"month"`
-	Attempts []string `json:"attempts"`
+	Account  string `json:"account"`
+	Month    string `json:"month"`
+	Attempts int64  `json:"unrefused_attempts,omitempty"`
 }
 
 func reserveSummarySlot(ctx context.Context, tx *sqlx.Tx, account string, payload []byte) ([]byte, error) {
@@ -69,76 +60,34 @@ func (db *DB) ConsumeSummarySlotWithLease(ctx context.Context, lease JobLease) e
 		return err
 	}
 	defer tx.Rollback()
-	var row struct {
-		Pending  sql.NullString `db:"pending_slot"`
-		Dispatch sql.NullString `db:"dispatch_state"`
-	}
 	if lease.Token != "" {
 		if _, err := tx.ExecContext(ctx, `SELECT set_config('app.job_lease_token', $1, true)`, lease.Token); err != nil {
 			return err
 		}
-		err = tx.GetContext(ctx, &row, `SELECT (payload->'pending_usage')::text AS pending_slot,
-			(payload->'usage_dispatch')::text AS dispatch_state
-			FROM background_jobs
-			WHERE id=$1 AND status='running' AND locked_by=$2 AND lease_token=$3::uuid
-			  AND lease_expires_at>clock_timestamp()
-			  AND job_type IN ('summary_generation','audio_summary')
-			  AND (payload ? 'pending_usage' OR payload ? 'usage_dispatch')
-			FOR UPDATE`, lease.JobID, lease.Owner, lease.Token)
-	} else {
-		err = tx.GetContext(ctx, &row, `SELECT (payload->'pending_usage')::text AS pending_slot,
-			(payload->'usage_dispatch')::text AS dispatch_state
-			FROM background_jobs
-			WHERE id=$1 AND status='running' AND locked_by=$2
-			  AND lease_expires_at>clock_timestamp()
-			  AND job_type IN ('summary_generation','audio_summary')
-			  AND (payload ? 'pending_usage' OR payload ? 'usage_dispatch')
-			FOR UPDATE`, lease.JobID, lease.Owner)
 	}
+	// Read the current marker under the job lock. A previous worker may have
+	// returned its reservation since this attempt loaded the queue payload.
+	var marker string
+	err = tx.GetContext(ctx, &marker, `SELECT COALESCE(payload->'pending_usage',payload->'usage_dispatch')::text
+		FROM background_jobs
+		WHERE id=$1 AND status='running' AND locked_by=$2
+		  AND ($3::text='' OR lease_token=NULLIF($3::text,'')::uuid)
+		  AND lease_expires_at>clock_timestamp()
+		  AND job_type IN ('summary_generation','audio_summary')
+		  AND (payload ? 'pending_usage' OR payload ? 'usage_dispatch')
+		FOR UPDATE`, lease.JobID, lease.Owner, lease.Token)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrSummaryLeaseLost
 	}
 	if err != nil {
 		return err
 	}
-
-	attemptToken := uuid.NewString()
-	var state summaryDispatchState
-	if row.Pending.Valid {
-		var slot summarySlot
-		if err := json.Unmarshal([]byte(row.Pending.String), &slot); err != nil {
-			return err
-		}
-		state = summaryDispatchState{
-			Account:  slot.Account,
-			Month:    slot.Month,
-			Attempts: []string{attemptToken},
-		}
-	} else if row.Dispatch.Valid {
-		if err := json.Unmarshal([]byte(row.Dispatch.String), &state); err != nil {
-			return err
-		}
-		state.Attempts = append(state.Attempts, attemptToken)
-	} else {
-		return ErrSummaryLeaseLost
-	}
-
-	// Lock the account policy after the job row to serialize with ledger updates.
-	if state.Account != "" {
-		if _, err := tx.ExecContext(ctx, `SELECT 1 FROM account_usage_policies WHERE user_id=$1 FOR UPDATE`, state.Account); err != nil {
-			return err
-		}
-	}
-	// Waiting on account_usage_policies may have outlasted the lease.
-	var active bool
-	if err := tx.GetContext(ctx, &active, `SELECT COALESCE(lease_expires_at>clock_timestamp(),false) FROM background_jobs WHERE id=$1`, lease.JobID); err != nil {
+	var slot summarySlot
+	if err := json.Unmarshal([]byte(marker), &slot); err != nil {
 		return err
 	}
-	if !active {
-		return ErrSummaryLeaseLost
-	}
-
-	encoded, err := json.Marshal(state)
+	slot.Attempts++
+	encoded, err := json.Marshal(slot)
 	if err != nil {
 		return err
 	}
@@ -147,14 +96,16 @@ func (db *DB) ConsumeSummarySlotWithLease(ctx context.Context, lease JobLease) e
 		WHERE id=$1`, lease.JobID, string(encoded)); err != nil {
 		return err
 	}
-
 	modelpolicy.OnRefusal(ctx, func(cleanup context.Context) error {
-		return db.refuseSummarySlotAttempt(cleanup, lease.JobID, attemptToken)
+		return db.refuseSummarySlotAttempt(cleanup, lease.JobID)
 	})
-	return commitUsage(ctx, tx)
+	return commitUsage(WithUsageClaimLease(ctx, lease), tx)
 }
 
-func (db *DB) refuseSummarySlotAttempt(ctx context.Context, jobID, attemptToken string) error {
+// A refusal can arrive before or after a replacement fails. The job lock
+// orders it with terminal failure, deletion and the next reservation. Only
+// the last refusal may restore the marker or return the original month's slot.
+func (db *DB) refuseSummarySlotAttempt(ctx context.Context, jobID string) error {
 	tx, err := db.BeginTxx(ctx, nil)
 	if err != nil {
 		return err
@@ -163,82 +114,45 @@ func (db *DB) refuseSummarySlotAttempt(ctx context.Context, jobID, attemptToken 
 	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.job_control', 'usage_refund', true)`); err != nil {
 		return err
 	}
-	var row struct {
-		Status   string         `db:"status"`
-		Dispatch sql.NullString `db:"dispatch_state"`
-	}
-	err = tx.GetContext(ctx, &row, `SELECT status, (payload->'usage_dispatch')::text AS dispatch_state
-		FROM background_jobs WHERE id=$1 FOR UPDATE`, jobID)
+	var status, marker string
+	err = tx.QueryRowContext(ctx, `SELECT status,(payload->'usage_dispatch')::text
+		FROM background_jobs WHERE id=$1 AND payload ? 'usage_dispatch' FOR UPDATE`, jobID).Scan(&status, &marker)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if !row.Dispatch.Valid {
-		return nil
-	}
-	var state summaryDispatchState
-	if err := json.Unmarshal([]byte(row.Dispatch.String), &state); err != nil {
+	var slot summarySlot
+	if err := json.Unmarshal([]byte(marker), &slot); err != nil {
 		return err
 	}
-	remaining := make([]string, 0, len(state.Attempts))
-	found := false
-	for _, token := range state.Attempts {
-		if token == attemptToken {
-			found = true
-			continue
+	if slot.Attempts < 1 {
+		return fmt.Errorf("invalid summary usage marker")
+	}
+	slot.Attempts--
+	if slot.Attempts == 0 && status == "failed" {
+		if err := refundSummarySlot(ctx, tx, slot); err != nil {
+			return err
 		}
-		remaining = append(remaining, token)
-	}
-	if !found {
-		return nil
-	}
-	if len(remaining) > 0 {
-		state.Attempts = remaining
-		encoded, err := json.Marshal(state)
+		if _, err := tx.ExecContext(ctx, `UPDATE background_jobs SET payload=payload-'usage_dispatch' WHERE id=$1`, jobID); err != nil {
+			return err
+		}
+	} else {
+		field := "usage_dispatch"
+		if slot.Attempts == 0 {
+			if status != "queued" && status != "running" {
+				return nil // A completed job keeps its charge.
+			}
+			field = "pending_usage"
+		}
+		encoded, err := json.Marshal(slot)
 		if err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE background_jobs
-			SET payload=jsonb_set(payload, '{usage_dispatch}', $2::jsonb)
-			WHERE id=$1`, jobID, string(encoded)); err != nil {
-			return err
-		}
-		return tx.Commit()
-	}
-
-	switch row.Status {
-	case "failed":
-		// All overlapping attempts refused and the job is already failed
-		// (e.g., replacement failed pre-dispatch, or job was deleted/cancelled).
-		// Refund the original admission month once and clear usage_dispatch.
-		if _, err := tx.ExecContext(ctx, `UPDATE background_jobs
-			SET payload=payload-'usage_dispatch'
-			WHERE id=$1`, jobID); err != nil {
-			return err
-		}
-		if err := refundSummarySlot(ctx, tx, summarySlot{Account: state.Account, Month: state.Month}); err != nil {
-			return err
-		}
-	case "running", "queued":
-		// All overlapping attempts refused while the job is still active.
-		// Restore pending_usage so terminal failure, deletion, or retry
-		// handles the single slot through the normal queue path.
-		slotJSON, err := json.Marshal(summarySlot{Account: state.Account, Month: state.Month})
-		if err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE background_jobs
-			SET payload=jsonb_set(payload-'usage_dispatch', '{pending_usage}', $2::jsonb)
-			WHERE id=$1`, jobID, string(slotJSON)); err != nil {
-			return err
-		}
-	default:
-		// Completed (or unknown terminal) job must never be refunded.
-		if _, err := tx.ExecContext(ctx, `UPDATE background_jobs
-			SET payload=payload-'usage_dispatch'
-			WHERE id=$1`, jobID); err != nil {
+			SET payload=jsonb_set(payload-'usage_dispatch', ARRAY[$2::text], $3::jsonb)
+			WHERE id=$1`, jobID, field, string(encoded)); err != nil {
 			return err
 		}
 	}

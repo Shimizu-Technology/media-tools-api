@@ -336,25 +336,24 @@ type AudioTranscription struct {
 
 // BackgroundJob is the durable queue record claimed by worker processes.
 type BackgroundJob struct {
-	Priority          int             `json:"priority" db:"priority"`
-	ID                string          `json:"id" db:"id"`
-	JobType           string          `json:"job_type" db:"job_type"`
-	ResourceID        string          `json:"resource_id" db:"resource_id"`
-	Payload           json.RawMessage `json:"payload" db:"payload"`
-	Status            string          `json:"status" db:"status"`
-	Attempts          int             `json:"attempts" db:"attempts"`
-	MaxAttempts       int             `json:"max_attempts" db:"max_attempts"`
-	RunAt             time.Time       `json:"run_at" db:"run_at"`
-	LockedBy          *string         `json:"locked_by,omitempty" db:"locked_by"`
-	LockedAt          *time.Time      `json:"locked_at,omitempty" db:"locked_at"`
-	LeaseExpiresAt    *time.Time      `json:"lease_expires_at,omitempty" db:"lease_expires_at"`
-	LeaseToken        *string         `json:"-" db:"lease_token"`
-	RevokedLeaseToken *string         `json:"-" db:"revoked_lease_token"`
-	StartedAt         *time.Time      `json:"started_at,omitempty" db:"started_at"`
-	CompletedAt       *time.Time      `json:"completed_at,omitempty" db:"completed_at"`
-	LastError         string          `json:"last_error" db:"last_error"`
-	CreatedAt         time.Time       `json:"created_at" db:"created_at"`
-	UpdatedAt         time.Time       `json:"updated_at" db:"updated_at"`
+	Priority       int             `json:"priority" db:"priority"`
+	ID             string          `json:"id" db:"id"`
+	JobType        string          `json:"job_type" db:"job_type"`
+	ResourceID     string          `json:"resource_id" db:"resource_id"`
+	Payload        json.RawMessage `json:"payload" db:"payload"`
+	Status         string          `json:"status" db:"status"`
+	Attempts       int             `json:"attempts" db:"attempts"`
+	MaxAttempts    int             `json:"max_attempts" db:"max_attempts"`
+	RunAt          time.Time       `json:"run_at" db:"run_at"`
+	LockedBy       *string         `json:"locked_by,omitempty" db:"locked_by"`
+	LockedAt       *time.Time      `json:"locked_at,omitempty" db:"locked_at"`
+	LeaseExpiresAt *time.Time      `json:"lease_expires_at,omitempty" db:"lease_expires_at"`
+	LeaseToken     *string         `json:"-" db:"lease_token"`
+	StartedAt      *time.Time      `json:"started_at,omitempty" db:"started_at"`
+	CompletedAt    *time.Time      `json:"completed_at,omitempty" db:"completed_at"`
+	LastError      string          `json:"last_error" db:"last_error"`
+	CreatedAt      time.Time       `json:"created_at" db:"created_at"`
+	UpdatedAt      time.Time       `json:"updated_at" db:"updated_at"`
 }
 
 type AudioUploadSession struct {

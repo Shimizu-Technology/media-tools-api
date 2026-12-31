@@ -34,6 +34,12 @@ Media Tools enforces single-owner control for durable background processing atte
 
 ## Safe Deployment & Rollback Boundaries
 
+### Usage during recovery
+
+Each reservation adds one reference to the charge. The model policy runs its reservation and final refusal callback at most once per attempt, even across parallel chunks. Refusal removes one reference under the account lock for transcription and automatic AI work, or the job lock for a manual summary. Counts use constant space. The last refusal releases the charge. For a manual summary it restores the pending slot while work is active, or returns it to the original month if failure or deletion already won.
+
+A request that may have reached a provider keeps its reference. This includes a crash between reservation and dispatch. Pre-upgrade charges start with one reference so a later refusal cannot refund them. A refusal can update accounting after a claim changes hands, but grants no permission to publish or send a new request.
+
 ### Release Ordering
 - **Hold order**: Release #174 (model retirement cutoffs & billing guards) first, then #176 (server timing diagnostics), then this change (#148).
 - **Production frontend**: No frontend files changed; no Netlify production rebuild is expected.
@@ -44,12 +50,12 @@ Migration 061 requires a maintenance window and separate production schema appro
 
 1. Record the current #176-or-later build, database version 60, all instances and any separate consumers. Confirm there is no active upload or unfinished work. Pause public admission, verify both API paths are blocked and drain the queue, including deferred jobs. Verify again before merging. Keep older consumers idle or stopped. Abandon the rollout before migration if this cannot be established.
 2. The new binary runs migration 061 on startup. Verify clean version 61, the running revision and database readiness. Wait until all old consumers have exited before restoring admission. A public maintenance page alone does not stop background workers.
-3. Verify health, processing, cancellation and retry on authorized inputs. Inspect usage and notification counts. A late callback cannot publish after cancellation. Delete returns unused manual summary slots in the same transaction. An exact revoked claim can settle a refusal that crossed the cutoff during commit. The duration refund token prevents that cleanup from removing a newer attempt's charge.
+3. Verify health, processing, cancellation and retry on authorized inputs. Inspect usage and notification counts. A late callback cannot publish after cancellation. Delete returns unused manual summary slots in the same transaction. If the last policy check refuses after a reservation commits, the charge is released only when every overlapping attempt has refused. Verify both callback orders and the case where one worker actually dispatched.
 
 ### Rollback
 
 The #176 binary declines to start against a newer schema. Never roll back only the binary while version 61 is active.
 
 1. Keep admission closed, stop automatic restarts of version 61, and drain or stop all consumers. Check for in-flight dispatch and reconcile uncertain charges before restarting.
-2. With schema rollback authorization, use the migration runner to step down exactly one migration to version 60. Verify the version is clean. This removes the processing triggers, lease and refund tokens, and source revision counter. Retain the job history, audio, transcripts, and usage totals.
+2. With schema rollback authorization, use the migration runner to step down exactly one migration to version 60. Verify the version is clean. This removes the processing triggers, lease tokens, usage reference counts and source revision counter. Retain the job history, audio, transcripts, and usage totals.
 3. Start the verified #176 build, confirm readiness and worker inventory, and reopen admission. Never roll back below the #174 cutoff protections.
