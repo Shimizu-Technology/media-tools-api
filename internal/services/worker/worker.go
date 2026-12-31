@@ -1675,6 +1675,10 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 	if at.Status == "completed" || at.Status == "failed" {
 		return nil
 	}
+	// Remember whether a retry started with earlier words. Only this
+	// attempt's own publication can replace them, so this snapshot stays
+	// valid even if a later read fails.
+	startedWithEarlierTranscript := strings.TrimSpace(at.TranscriptText) != ""
 
 	attempt := p.startTiming(job, at.ID, diagnostics.AttemptTranscription, at.RetryCount+1)
 	stages := diagnostics.NewUnknownStageBreakdown()
@@ -2001,23 +2005,23 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 	if err == nil && latest.Status == "failed" {
 		return errAudioStopped
 	}
-	// Only this attempt's own publication can write the transcript, so this
-	// read tells whether an earlier usable version must be kept if the new
-	// candidate cannot be used.
-	hasEarlierTranscript := err == nil && latest != nil && strings.TrimSpace(latest.TranscriptText) != ""
 	// rejectReplacement keeps the earlier transcript without sending a
-	// webhook. It reports handled=false when no earlier version exists, so
-	// first attempts still fail and notify as before.
+	// webhook. The database decides under the job lease whether earlier words
+	// exist, so a failed read above cannot turn a rejection into a failure
+	// notice. It reports handled=false only for a first attempt with no
+	// earlier words, which still fails and notifies as before.
 	rejectReplacement := func(reason string) (bool, error) {
-		if !hasEarlierTranscript {
-			return false, nil
-		}
 		outcome, err := p.db.RejectAudioReplacementWithLease(ctx, lease, at.ID, reason)
 		stages.Save = diagnostics.ObservedDuration(time.Since(saveStart))
 		if err != nil {
 			return true, p.handleAudioSaveError(ctx, job, at.ID, workspace.hasSharedLocalSource(), err)
 		}
 		if !outcome.Rejected {
+			if startedWithEarlierTranscript {
+				// The earlier words exist, so the row left the active
+				// state: Stop or Delete won. Publish nothing.
+				return true, errAudioStopped
+			}
 			return false, nil
 		}
 		p.finishRejectedAudioReplacement(job, attempt, stages, metrics, at.ID, outcome.RejectionReason, &published)

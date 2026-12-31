@@ -281,6 +281,13 @@ describe('partialCoverage', () => {
     ).toBe('loading');
   });
 
+  it('reports the kept version coverage after a failed retry instead of unknown', () => {
+    const kept = { ...baseAudio, status: 'failed' as const, transcript_text: 'Earlier complete words.', word_count: 3 };
+    expect(getPartialCoverage(kept)?.status).toBe('complete');
+    expect(getPartialCoverage({ ...kept, omitted_ranges: [{ start: 45, end: 70, reason: 'silence' }] })?.status).toBe('partial');
+    expect(getPartialCoverage(baseAudio)?.status).toBe('unknown');
+  });
+
   it('allows new questions on completed recordings and kept transcripts, not during an active retry', () => {
     const words = { transcript_text: 'Earlier verified words.' };
     expect(canAskAboutAudio({ status: 'completed', ...words })).toBe(true);

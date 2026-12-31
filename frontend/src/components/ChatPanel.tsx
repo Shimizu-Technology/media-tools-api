@@ -140,7 +140,7 @@ function Conversation({ itemId, itemType, placeholder, onCitationClick, autoFocu
       </div>
       {error && <div className="mt-3"><Notice tone="error">{error}</Notice></div>}
       {readOnly ? (
-        <p className="mt-3 text-callout text-text-secondary" role="status">You can ask new questions once processing finishes successfully.</p>
+        <p className="mt-3 text-callout text-text-secondary" role="status">You can ask new questions once processing finishes.</p>
       ) : (
         <form onSubmit={(event) => void send(event)} className="mt-3 flex items-end gap-2 rounded-[24px] bg-surface-2 py-0.5 pl-4 pr-0.5">
           <label className="sr-only" htmlFor={`ask-${itemType}-${itemId}`}>{placeholder}</label>

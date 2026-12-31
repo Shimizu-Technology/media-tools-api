@@ -14,6 +14,7 @@ export type PartialAwareItem = {
   quality_warning?: string;
   omitted_ranges?: OmittedAudioRange[];
   coverage?: TranscriptCoverage;
+  transcript_text?: string;
 };
 
 export type AudioPlaybackState = 'loading' | 'ready' | 'unavailable';
@@ -82,7 +83,9 @@ export function getPartialCoverage(item: PartialAwareItem | null | undefined): T
   const missingRanges = normalizeRanges(item.omitted_ranges);
   const warning = item.quality_warning?.trim() || '';
   const isPartial = Boolean(warning || missingRanges.length > 0);
-  if (!isPartial && item.status !== 'completed') {
+  // A failed retry that kept earlier words reports that version's coverage (#150).
+  const keptEarlierWords = item.status === 'failed' && Boolean(item.transcript_text?.trim());
+  if (!isPartial && item.status !== 'completed' && !keptEarlierWords) {
     return {
       status: 'unknown',
       is_partial: false,

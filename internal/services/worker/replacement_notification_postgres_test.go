@@ -16,6 +16,13 @@ import (
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/webhook"
 )
 
+// TestAudioReplacementNotificationGuardsPostgres checks the committed rows
+// and notification payloads that the worker's notifier serializes: exact gaps
+// on an accepted partial result, and the updated revision with a cleared
+// summary after an accepted repair. The rejected and cancelled steps call the
+// database directly and only confirm that no delivery exists. The worker's own
+// decision to notify is driven end to end in
+// TestWorkerRetryNotificationsFollowReplacementDecision.
 func TestAudioReplacementNotificationGuardsPostgres(t *testing.T) {
 	databaseURL := os.Getenv("TEST_DATABASE_URL")
 	if databaseURL == "" {
@@ -111,7 +118,7 @@ func TestAudioReplacementNotificationGuardsPostgres(t *testing.T) {
 		t.Fatalf("seed stale summary: %v", err)
 	}
 
-	// 2. Rejected replacement (shifted gap) must emit ZERO webhooks.
+	// 2. Rejected replacement (shifted gap) commits no delivery (database level).
 	_, prepared, err := db.PrepareAudioRetranscriptionForActor(ctx, &models.AudioTranscription{
 		ID: partialID, Status: "pending", ProcessingStage: "queued",
 	}, &userID, nil)
@@ -132,7 +139,7 @@ func TestAudioReplacementNotificationGuardsPostgres(t *testing.T) {
 		t.Fatalf("expected shifted gap rejection, got (%+v, %v)", outShift, err)
 	}
 
-	// 3. Cancelled attempt must emit ZERO webhooks.
+	// 3. Cancelled attempt commits no delivery (database level).
 	_, prepared, err = db.PrepareAudioRetranscriptionForActor(ctx, &models.AudioTranscription{
 		ID: partialID, Status: "pending", ProcessingStage: "queued",
 	}, &userID, nil)

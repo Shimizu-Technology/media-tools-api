@@ -376,7 +376,9 @@ func (db *DB) CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome(
 		audio.FormattingError,
 	)
 	if err != nil {
-		return AudioCompletionOutcome{}, fmt.Errorf("complete audio transcription: %w", err)
+		// A lease that expired while revocation retried trips the 061
+		// fence; report it as a lost lease, not a save failure.
+		return AudioCompletionOutcome{}, fmt.Errorf("complete audio transcription: %w", failureWriteError(err))
 	}
 	rows, err := result.RowsAffected()
 	if err != nil {
@@ -386,7 +388,7 @@ func (db *DB) CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome(
 		return AudioCompletionOutcome{}, nil
 	}
 	if err := replaceMediaSegmentsTx(ctx, tx, "audio", audio.ID, segments); err != nil {
-		return AudioCompletionOutcome{}, err
+		return AudioCompletionOutcome{}, failureWriteError(err)
 	}
 	if audio.FormattingStatus == "pending" {
 		payload, err := marshalAudioTranscriptFormattingPayload(audio.ID)
@@ -477,7 +479,7 @@ func rejectAudioReplacementTx(ctx context.Context, tx *sqlx.Tx, lease JobLease, 
 			processing_progress = 100,
 			error_message = $2
 		WHERE id = $1 AND status IN ('pending', 'processing')
-		  AND btrim(transcript_text) <> ''
+		  AND btrim(transcript_text, E' \t\n\r') <> ''
 		RETURNING `+audioTranscriptionSelectColumns, audioID, reason)
 	if errors.Is(err, sql.ErrNoRows) {
 		return AudioCompletionOutcome{}, nil

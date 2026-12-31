@@ -19,10 +19,11 @@ import (
 )
 
 // TestWorkerRetryNotificationsFollowReplacementDecision drives the real
-// worker through a first transcription and three retries with a stubbed
+// worker through a first transcription and four retries with a stubbed
 // provider. Only accepted publications may notify: a retry that produces no
-// usable speech and a retry stopped mid-flight must keep the earlier words
-// and send nothing, including no audio.failed (#150).
+// usable speech, one whose words fail the quality check, and one stopped
+// mid-flight must keep the earlier words and send nothing, including no
+// audio.failed (#150).
 func TestWorkerRetryNotificationsFollowReplacementDecision(t *testing.T) {
 	db := backfillDB(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -150,7 +151,21 @@ func TestWorkerRetryNotificationsFollowReplacementDecision(t *testing.T) {
 		t.Fatalf("empty retry: status=%q text=%q message=%q", got.Status, got.TranscriptText, got.ErrorMessage)
 	}
 
-	// 3. A retry stopped while the provider is working keeps the earlier
+	// 3. A retry whose words fail the quality check is rejected the same way.
+	retry()
+	unstable := func(text string) string {
+		encoded, _ := json.Marshal(text)
+		return `{"start":0,"end":0.3,"text":` + string(encoded) + `,"compression_ratio":3.1,"avg_logprob":-0.2}`
+	}
+	response.Store(`{"text":"Alpha bravo. Charlie delta. Echo foxtrot.","language":"en","duration":1.0,"segments":[` +
+		unstable("Alpha bravo.") + `,` + unstable("Charlie delta.") + `,` + unstable("Echo foxtrot.") + `]}`)
+	pool.runClaimedJob(0, claim("quality"))
+	if got := current(); got.Status != "failed" || got.TranscriptText != first ||
+		!strings.HasPrefix(got.ErrorMessage, "The new transcription attempt failed the quality check") {
+		t.Fatalf("quality-rejected retry: status=%q text=%q message=%q", got.Status, got.TranscriptText, got.ErrorMessage)
+	}
+
+	// 4. A retry stopped while the provider is working keeps the earlier
 	// words and does not notify when the late answer arrives.
 	retry()
 	// Drain the earlier calls' signals so the wait below sees this attempt.
@@ -188,7 +203,7 @@ func TestWorkerRetryNotificationsFollowReplacementDecision(t *testing.T) {
 		t.Fatalf("stopped retry: status=%q text=%q message=%q", got.Status, got.TranscriptText, got.ErrorMessage)
 	}
 
-	// 4. An accepted replacement publishes and notifies with the new words.
+	// 5. An accepted replacement publishes and notifies with the new words.
 	retry()
 	response.Store(whisper(replacement))
 	pool.runClaimedJob(0, claim("accepted"))

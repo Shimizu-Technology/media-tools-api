@@ -589,17 +589,17 @@ function ItemDetail({ itemType, itemId }: { itemType?: string; itemId?: string }
           {/* Wide windows: the conversation sits beside the reading column. */}
           <aside className="hidden xl:block" aria-labelledby="ask-heading">
             <div className="sticky top-8 flex h-[calc(100dvh-4rem)] flex-col rounded-lg bg-surface p-4">
-              <h2 id="ask-heading" className="mb-3 text-heading">{complete ? 'Ask' : 'Conversation'}</h2>
+              <h2 id="ask-heading" className="mb-3 text-heading">{canAsk ? 'Ask' : 'Conversation'}</h2>
               <ChatPanel key={contentKey} itemId={item.id} itemType={type} placeholder={askPlaceholder} onCitationClick={openCitation} fill readOnly={!canAsk} />
             </div>
           </aside>
           {/* Otherwise one button at the thumb opens it. */}
           <div className="pointer-events-none fixed inset-x-0 bottom-0 z-20 px-4 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:left-[var(--sidebar-width)] md:px-8 xl:hidden" data-app-chrome>
             <button type="button" onClick={() => setActiveDialog('ask')} className="pressable pointer-events-auto mx-auto flex min-h-[3.25rem] w-full max-w-3xl items-center justify-center gap-2 rounded-full bg-accent-fill text-body font-semibold text-on-accent shadow-overlay">
-              <Sparkles className="h-[18px] w-[18px]" aria-hidden="true" />{complete ? 'Ask about this' : 'View conversation'}
+              <Sparkles className="h-[18px] w-[18px]" aria-hidden="true" />{canAsk ? 'Ask about this' : 'View conversation'}
             </button>
           </div>
-          <Dialog open={dialog === 'ask'} onClose={() => setActiveDialog(null)} title={complete ? 'Ask' : 'Conversation'} size="lg">
+          <Dialog open={dialog === 'ask'} onClose={() => setActiveDialog(null)} title={canAsk ? 'Ask' : 'Conversation'} size="lg">
             <div className="flex h-[min(70dvh,640px)] flex-col"><ChatPanel key={contentKey} itemId={item.id} itemType={type} placeholder={askPlaceholder} onCitationClick={(citation) => { setActiveDialog(null); openCitation(citation); }} autoFocus fill readOnly={!canAsk} /></div>
           </Dialog>
         </>

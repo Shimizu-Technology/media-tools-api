@@ -155,7 +155,14 @@ func FormatRangeClock(seconds float64) string {
 
 // EffectiveCoverage derives the TranscriptCoverage for an AudioTranscription.
 func (a AudioTranscription) EffectiveCoverage() TranscriptCoverage {
-	return BuildTranscriptCoverage(a.ID, a.Status, a.QualityWarning, a.OmittedRanges)
+	status := a.Status
+	// A failed, stopped or rejected retry keeps the earlier transcript and its
+	// stored warning and ranges, so report that version's coverage instead of
+	// "unknown" (#150). The item status itself stays failed.
+	if status == "failed" && a.HasUsableTranscript() {
+		status = "completed"
+	}
+	return BuildTranscriptCoverage(a.ID, status, a.QualityWarning, a.OmittedRanges)
 }
 
 // CompatibilityDisplayTitle returns the decorated display title when the recording

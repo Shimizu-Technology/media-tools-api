@@ -250,3 +250,19 @@ func TestHasUsableTranscript(t *testing.T) {
 		}
 	}
 }
+
+func TestEffectiveCoverageReportsKeptTranscript(t *testing.T) {
+	kept := AudioTranscription{ID: "a1", Status: "failed", TranscriptText: "Earlier complete words.", OmittedRanges: json.RawMessage(`[]`)}
+	if got := kept.EffectiveCoverage(); got.Status != "complete" || got.IsPartial {
+		t.Fatalf("kept complete transcript coverage = %+v, want complete", got)
+	}
+	keptPartial := kept
+	keptPartial.OmittedRanges = json.RawMessage(`[{"start":45,"end":70,"reason":"silence"}]`)
+	if got := keptPartial.EffectiveCoverage(); got.Status != "partial" || got.MissingCount != 1 {
+		t.Fatalf("kept partial transcript coverage = %+v, want partial with one gap", got)
+	}
+	firstFailure := AudioTranscription{ID: "a2", Status: "failed"}
+	if got := firstFailure.EffectiveCoverage(); got.Status != "unknown" {
+		t.Fatalf("first failure coverage = %+v, want unknown", got)
+	}
+}
