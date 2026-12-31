@@ -20,12 +20,13 @@ type collectionListEntry struct {
 }
 
 type collectionMemberItem struct {
-	ID     string `json:"id"`
-	Ref    string `json:"ref"`
-	Type   string `json:"type"`
-	ItemID string `json:"item_id"`
-	Title  string `json:"title"`
-	Status string `json:"status"`
+	ID       string              `json:"id"`
+	Ref      string              `json:"ref"`
+	Type     string              `json:"type"`
+	ItemID   string              `json:"item_id"`
+	Title    string              `json:"title"`
+	Status   string              `json:"status"`
+	Coverage *transcriptCoverage `json:"coverage,omitempty"`
 }
 
 type collectionDetailView struct {
@@ -162,11 +163,15 @@ func runCollection(args []string, stdout, stderr io.Writer) error {
 		Description string `json:"description"`
 		Color       string `json:"color"`
 		Items       []struct {
-			ID         string `json:"id"`
-			ItemType   string `json:"item_type"`
-			ItemID     string `json:"item_id"`
-			ItemTitle  string `json:"item_title"`
-			ItemStatus string `json:"item_status"`
+			ID             string              `json:"id"`
+			ItemType       string              `json:"item_type"`
+			ItemID         string              `json:"item_id"`
+			ItemTitle      string              `json:"item_title"`
+			CanonicalTitle string              `json:"canonical_title"`
+			ItemStatus     string              `json:"item_status"`
+			QualityWarning string              `json:"quality_warning"`
+			OmittedRanges  json.RawMessage     `json:"omitted_ranges"`
+			Coverage       *transcriptCoverage `json:"coverage"`
 		} `json:"items"`
 	}
 	if err := apiGetJSON("/collections/"+resolved.ID, &raw); err != nil {
@@ -186,13 +191,24 @@ func runCollection(args []string, stdout, stderr io.Writer) error {
 			ref = strings.ToLower(entry.ItemType) + ":" + strings.ToLower(entry.ItemID)
 			kindName = strings.ToLower(entry.ItemType)
 		}
+		title := entry.ItemTitle
+		if strings.TrimSpace(entry.CanonicalTitle) != "" {
+			title = entry.CanonicalTitle
+		} else if kindName == "audio" && title != "" {
+			title = stripServerPartialDecoration(title)
+		}
+		var cov *transcriptCoverage
+		if kindName == "audio" {
+			cov = normalizeCoverage(strings.ToLower(entry.ItemID), entry.ItemStatus, entry.QualityWarning, entry.OmittedRanges, entry.Coverage)
+		}
 		view.Items = append(view.Items, collectionMemberItem{
-			ID:     entry.ID,
-			Ref:    ref,
-			Type:   kindName,
-			ItemID: strings.ToLower(entry.ItemID),
-			Title:  entry.ItemTitle,
-			Status: entry.ItemStatus,
+			ID:       entry.ID,
+			Ref:      ref,
+			Type:     kindName,
+			ItemID:   strings.ToLower(entry.ItemID),
+			Title:    title,
+			Status:   entry.ItemStatus,
+			Coverage: cov,
 		})
 	}
 
@@ -218,6 +234,9 @@ func runCollection(args []string, stdout, stderr io.Writer) error {
 		title := item.Title
 		if title == "" {
 			title = "(untitled)"
+		}
+		if item.Coverage != nil && item.Coverage.IsPartial {
+			title = "[partial] " + title
 		}
 		if _, err := fmt.Fprintf(stdout, "  %s  %-10s  %s\n", item.Ref, item.Status, title); err != nil {
 			return err

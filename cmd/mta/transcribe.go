@@ -21,13 +21,20 @@ import (
 // transcriptionResult is deliberately smaller than the API's record. JSON
 // output is a stable CLI contract without leaking storage or account fields.
 type transcriptionResult struct {
-	Kind           string `json:"kind"`
-	ID             string `json:"id"`
-	Status         string `json:"status"`
-	Title          string `json:"title,omitempty"`
-	TranscriptText string `json:"transcript_text,omitempty"`
-	WordCount      int    `json:"word_count,omitempty"`
-	ErrorMessage   string `json:"error_message,omitempty"`
+	Kind           string              `json:"kind"`
+	ID             string              `json:"id"`
+	Status         string              `json:"status"`
+	Title          string              `json:"title,omitempty"`
+	TranscriptText string              `json:"transcript_text,omitempty"`
+	WordCount      int                 `json:"word_count,omitempty"`
+	QualityWarning string              `json:"quality_warning,omitempty"`
+	OmittedRanges  []omittedAudioRange `json:"omitted_ranges,omitempty"`
+	Coverage       *transcriptCoverage `json:"coverage,omitempty"`
+	ErrorMessage   string              `json:"error_message,omitempty"`
+
+	// retainedTranscript tracks whether the API still holds a usable prior
+	// transcript (raw or formatted) during or after a failed/timed-out retry.
+	retainedTranscript bool
 }
 
 type apiStatusError struct {
@@ -131,6 +138,9 @@ func runTranscribe(args []string, stdout, stderr io.Writer) error {
 	result, err = waitForTranscription(ctx, result, *interval, stderr)
 	if err != nil {
 		return err
+	}
+	if result.Coverage != nil && result.Coverage.IsPartial {
+		writePartialCoverageWarning(stderr, result.reference(), result.Coverage)
 	}
 	return printTranscription(stdout, result, *output, false)
 }
@@ -239,12 +249,53 @@ func sendTranscriptionRequest(req *http.Request) ([]byte, error) {
 }
 
 func decodeTranscription(kind string, data []byte) (transcriptionResult, error) {
+	var wire struct {
+		ID                  string              `json:"id"`
+		Status              string              `json:"status"`
+		Title               string              `json:"title"`
+		OriginalName        string              `json:"original_name"`
+		TranscriptText      string              `json:"transcript_text"`
+		FormattedTranscript string              `json:"formatted_transcript_text"`
+		WordCount           int                 `json:"word_count"`
+		QualityWarning      string              `json:"quality_warning"`
+		OmittedRanges       json.RawMessage     `json:"omitted_ranges"`
+		Coverage            *transcriptCoverage `json:"coverage"`
+		ErrorMessage        string              `json:"error_message"`
+	}
 	result := transcriptionResult{Kind: kind}
-	if err := json.Unmarshal(data, &result); err != nil {
+	if err := json.Unmarshal(data, &wire); err != nil {
 		return result, fmt.Errorf("%w: decode API response: %v", errMalformedTranscriptionResponse, err)
 	}
-	if result.ID == "" || result.Status == "" {
+	if wire.ID == "" || wire.Status == "" {
 		return result, fmt.Errorf("%w: API response omitted transcription ID or status", errMalformedTranscriptionResponse)
+	}
+
+	title := wire.Title
+	if kind == "audio" {
+		if strings.TrimSpace(wire.OriginalName) != "" {
+			title = wire.OriginalName
+		} else if title != "" {
+			title = stripServerPartialDecoration(title)
+		}
+	}
+
+	result = transcriptionResult{
+		Kind:               kind,
+		ID:                 wire.ID,
+		Status:             wire.Status,
+		Title:              title,
+		TranscriptText:     wire.TranscriptText,
+		WordCount:          wire.WordCount,
+		QualityWarning:     strings.TrimSpace(wire.QualityWarning),
+		ErrorMessage:       wire.ErrorMessage,
+		retainedTranscript: strings.TrimSpace(wire.TranscriptText) != "" || strings.TrimSpace(wire.FormattedTranscript) != "",
+	}
+	if kind == "audio" || wire.Coverage != nil || result.QualityWarning != "" || len(parseOmittedAudioRanges(wire.OmittedRanges)) > 0 {
+		cov := normalizeCoverage(wire.ID, wire.Status, wire.QualityWarning, wire.OmittedRanges, wire.Coverage)
+		result.Coverage = cov
+		if len(cov.MissingRanges) > 0 {
+			result.OmittedRanges = cov.MissingRanges
+		}
 	}
 	return result, nil
 }
@@ -268,9 +319,13 @@ func fetchTranscription(ctx context.Context, ref transcriptionResult) (transcrip
 
 func waitForTranscription(ctx context.Context, ref transcriptionResult, interval time.Duration, stderr io.Writer) (transcriptionResult, error) {
 	lastStatus := ""
+	var lastResult transcriptionResult
+	hasLastResult := false
 	for {
 		result, err := fetchTranscription(ctx, ref)
 		if err == nil {
+			lastResult = result
+			hasLastResult = true
 			if result.Status != lastStatus {
 				fmt.Fprintf(stderr, "%s: %s\n", ref.reference(), result.Status)
 				lastStatus = result.Status
@@ -282,6 +337,16 @@ func waitForTranscription(ctx context.Context, ref transcriptionResult, interval
 				}
 				return result, nil
 			case "failed", "cancelled":
+				if result.retainedTranscript {
+					if result.Coverage != nil && result.Coverage.IsPartial {
+						writePartialCoverageWarning(stderr, ref.reference(), result.Coverage)
+					}
+					fmt.Fprintf(stderr, "A prior transcript for %s is still retained. Retrieve it with: mta items get %s\n", ref.reference(), ref.reference())
+					if result.ErrorMessage != "" {
+						return result, fmt.Errorf("%s %s: %s (a prior transcript is still retained; retrieve it with: mta items get %s)", ref.reference(), result.Status, result.ErrorMessage, ref.reference())
+					}
+					return result, fmt.Errorf("%s %s (a prior transcript is still retained; retrieve it with: mta items get %s)", ref.reference(), result.Status, ref.reference())
+				}
 				return result, fmt.Errorf("%s %s: %s", ref.reference(), result.Status, result.ErrorMessage)
 			case "pending", "processing":
 			default:
@@ -304,6 +369,13 @@ func waitForTranscription(ctx context.Context, ref transcriptionResult, interval
 		case <-ctx.Done():
 			timer.Stop()
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				if hasLastResult && lastResult.retainedTranscript {
+					if lastResult.Coverage != nil && lastResult.Coverage.IsPartial {
+						writePartialCoverageWarning(stderr, ref.reference(), lastResult.Coverage)
+					}
+					fmt.Fprintf(stderr, "A prior transcript for %s is still retained while processing continues. Retrieve it with: mta items get %s\n", ref.reference(), ref.reference())
+					return ref, fmt.Errorf("timed out waiting for %s; resume with mta transcribe --resume %s (a prior transcript is still retained; retrieve it with: mta items get %s)", ref.reference(), ref.reference(), ref.reference())
+				}
 				return ref, fmt.Errorf("timed out waiting for %s; resume with mta transcribe --resume %s", ref.reference(), ref.reference())
 			}
 			return ref, ctx.Err()
