@@ -229,3 +229,24 @@ func TestEvaluateAudioReplacementCoverage(t *testing.T) {
 		})
 	}
 }
+
+func TestHasUsableTranscript(t *testing.T) {
+	words := "Earlier verified words."
+	for _, tc := range []struct {
+		name string
+		at   *AudioTranscription
+		want bool
+	}{
+		{"nil", nil, false},
+		{"completed", &AudioTranscription{Status: "completed", TranscriptText: words}, true},
+		{"failed retry kept words", &AudioTranscription{Status: "failed", TranscriptText: words}, true},
+		{"active retry", &AudioTranscription{Status: "processing", TranscriptText: words}, false},
+		{"queued retry", &AudioTranscription{Status: "pending", TranscriptText: words}, false},
+		{"failed first attempt", &AudioTranscription{Status: "failed"}, false},
+		{"whitespace only", &AudioTranscription{Status: "completed", TranscriptText: " \n\t"}, false},
+	} {
+		if got := tc.at.HasUsableTranscript(); got != tc.want {
+			t.Errorf("%s: HasUsableTranscript() = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

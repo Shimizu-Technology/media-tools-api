@@ -29,6 +29,20 @@ type ReplacementCoverageDecision struct {
 
 const coverageIntervalEpsilon = 1e-6
 
+// EmptyReplacementReason explains a retry that produced no usable speech
+// while an earlier transcript exists.
+const EmptyReplacementReason = "The new transcription attempt produced no usable speech, so your earlier transcript was kept."
+
+// QualityRejectedReplacementReason explains a retry whose words failed the
+// transcription quality check while an earlier transcript exists.
+func QualityRejectedReplacementReason(detail string) string {
+	detail = strings.TrimSpace(detail)
+	if detail == "" {
+		return "The new transcription attempt failed the quality check, so your earlier transcript was kept."
+	}
+	return "The new transcription attempt failed the quality check (" + detail + "), so your earlier transcript was kept."
+}
+
 // EvaluateAudioReplacementCoverage enforces the #150 replacement invariant:
 //   - A first usable result (including a first partial result) may publish.
 //   - Once a usable transcript exists, any replacement that is empty, has
@@ -43,7 +57,7 @@ func EvaluateAudioReplacementCoverage(prior, candidate ReplacementCoverageSnapsh
 	if strings.TrimSpace(candidate.TranscriptText) == "" || candidate.WordCount < 0 {
 		return ReplacementCoverageDecision{
 			Accepted: false,
-			Reason:   "The new transcription attempt produced no usable speech, so your earlier transcript was kept.",
+			Reason:   EmptyReplacementReason,
 		}
 	}
 
@@ -216,4 +230,17 @@ func subtractOmittedRanges(candidate, prior []OmittedAudioRange, eps float64) []
 		}
 	}
 	return diff
+}
+
+// HasUsableTranscript reports whether new questions and collection evidence
+// may use this recording's words. A completed recording qualifies. So does a
+// recording whose latest retry failed, stopped or was rejected while its
+// earlier transcript was kept: the attempt stays failed for the CLI and API,
+// but the earlier words remain usable (#150). Recordings with an active retry
+// stay read-only until it settles, so an answer cannot straddle a replacement.
+func (a *AudioTranscription) HasUsableTranscript() bool {
+	if a == nil || strings.TrimSpace(a.TranscriptText) == "" {
+		return false
+	}
+	return a.Status == "completed" || a.Status == "failed"
 }

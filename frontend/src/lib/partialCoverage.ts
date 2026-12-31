@@ -120,6 +120,16 @@ type ExistingResultCandidate = Partial<Pick<
 >> & { summary_status?: string; excerpt?: string };
 
 /**
+ * Mirrors the API rule for new questions about a recording: a completed
+ * recording, or one whose latest retry failed, stopped or was rejected while
+ * its earlier transcript was kept (#150). An active retry stays read-only.
+ */
+export function canAskAboutAudio(audio: Pick<AudioTranscription, 'status' | 'transcript_text'> | null | undefined): boolean {
+  if (!audio?.transcript_text?.trim()) return false;
+  return audio.status === 'completed' || audio.status === 'failed';
+}
+
+/**
  * True when an audio item already has saved transcript or summary content that
  * a destructive one-tap retry would overwrite before safe replacement ships.
  */
@@ -215,7 +225,10 @@ export function resolveAudioPlaybackState({
     return 'unavailable';
   }
   const activeRecording = audio.status === 'pending' || audio.status === 'processing';
-  if (audio.status === 'pending' || (activeRecording && audio.audio_s3_status === 'pending')) {
+  // A queued retry that kept an earlier transcript plays like any saved
+  // recording. A first upload still waits for its audio.
+  const firstPending = audio.status === 'pending' && !hasExistingAudioResults(audio);
+  if (firstPending || (activeRecording && audio.audio_s3_status === 'pending')) {
     return 'loading';
   }
   if (!canFetchAudioPlaybackUrl(audio) && !currentAudioUrl) {

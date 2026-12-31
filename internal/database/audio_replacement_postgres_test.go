@@ -85,7 +85,7 @@ func runAudioReplacementCoverageSuite(t *testing.T, db *DB) {
 		if !prepared {
 			t.Fatalf("expected PrepareAudioRetranscriptionForActor to succeed for %s", audioID)
 		}
-		lease := claimAudioLeaseForTest(t, db, audioID, ownerPrefix+"/"+uuid.NewString())
+		lease := claimAudioLeaseForTestCtx(ctx, t, db, audioID, ownerPrefix+"/"+uuid.NewString())
 		_, started, err := db.StartAudioTranscription(ctx, lease, audioID)
 		must(err)
 		if !started {
@@ -96,10 +96,10 @@ func runAudioReplacementCoverageSuite(t *testing.T, db *DB) {
 
 	// 1. Complete-to-partial rejection keeps transcript, formatted text, summary, segments, and chat intact.
 	t.Run("complete_to_partial_rejected_and_prior_readable_during_retry", func(t *testing.T) {
-		audioID := insertTestAudio(t, db, "pending")
+		audioID := insertTestAudioCtx(ctx, t, db, "pending")
 		_, err := db.ExecContext(ctx, `UPDATE audio_transcriptions SET user_id=$2, audio_s3_key='recordings/complete.m4a', audio_s3_status='uploaded' WHERE id=$1`, audioID, userID)
 		must(err)
-		lease1 := claimAudioLeaseForTest(t, db, audioID, "v1/"+uuid.NewString())
+		lease1 := claimAudioLeaseForTestCtx(ctx, t, db, audioID, "v1/"+uuid.NewString())
 		_, started, err := db.StartAudioTranscription(ctx, lease1, audioID)
 		must(err)
 		if !started {
@@ -110,7 +110,7 @@ func runAudioReplacementCoverageSuite(t *testing.T, db *DB) {
 		v1Audio := &models.AudioTranscription{
 			ID: audioID, Duration: 60, Language: "en",
 			TranscriptText: "Complete first half. Complete second half.",
-			WordCount: 6, Status: "completed", ProcessingStage: "completed", ProcessingProgress: 100,
+			WordCount:      6, Status: "completed", ProcessingStage: "completed", ProcessingProgress: 100,
 			OmittedRanges: json.RawMessage(`[]`), FormattingStatus: "none",
 		}
 		out1, err := db.CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome(ctx, lease1, v1Audio, []models.MediaSegment{
@@ -150,8 +150,8 @@ func runAudioReplacementCoverageSuite(t *testing.T, db *DB) {
 			ID: audioID, Duration: 60, Language: "en",
 			TranscriptText: "Complete first half.", WordCount: 3,
 			Status: "completed", ProcessingStage: "completed", ProcessingProgress: 100,
-			QualityWarning: "Omitted 1 section.",
-			OmittedRanges:  json.RawMessage(`[{"start":30,"end":60,"reason":"low confidence"}]`),
+			QualityWarning:   "Omitted 1 section.",
+			OmittedRanges:    json.RawMessage(`[{"start":30,"end":60,"reason":"low confidence"}]`),
 			FormattingStatus: "none",
 		}
 		out2, err := db.CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome(ctx, lease2, partialCand, []models.MediaSegment{
@@ -192,11 +192,11 @@ func runAudioReplacementCoverageSuite(t *testing.T, db *DB) {
 
 	// 2. First partial publishes; shifted gaps & uncertain coverage rejected; strict subset & full repair accepted + invalidate derivatives.
 	t.Run("first_partial_shifted_gaps_uncertain_and_accepted_invalidation", func(t *testing.T) {
-		audioID := insertTestAudio(t, db, "pending")
+		audioID := insertTestAudioCtx(ctx, t, db, "pending")
 		_, err := db.ExecContext(ctx, `UPDATE audio_transcriptions SET user_id=$2, audio_s3_key='recordings/partial.m4a', audio_s3_status='uploaded' WHERE id=$1`, audioID, userID)
 		must(err)
 
-		lease1 := claimAudioLeaseForTest(t, db, audioID, "p1/"+uuid.NewString())
+		lease1 := claimAudioLeaseForTestCtx(ctx, t, db, audioID, "p1/"+uuid.NewString())
 		_, started, err := db.StartAudioTranscription(ctx, lease1, audioID)
 		must(err)
 		if !started {
@@ -208,8 +208,8 @@ func runAudioReplacementCoverageSuite(t *testing.T, db *DB) {
 			ID: audioID, Duration: 90, Language: "en",
 			TranscriptText: "Opening words. Closing words.", WordCount: 4,
 			Status: "completed", ProcessingStage: "completed", ProcessingProgress: 100,
-			QualityWarning: "Omitted 1 section.",
-			OmittedRanges:  json.RawMessage(`[{"start":10,"end":50,"reason":"silence"}]`),
+			QualityWarning:   "Omitted 1 section.",
+			OmittedRanges:    json.RawMessage(`[{"start":10,"end":50,"reason":"silence"}]`),
 			FormattingStatus: "none",
 		}
 		out1, err := db.CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome(ctx, lease1, firstPartial, []models.MediaSegment{
@@ -229,8 +229,8 @@ func runAudioReplacementCoverageSuite(t *testing.T, db *DB) {
 			ID: audioID, Duration: 90, Language: "en",
 			TranscriptText: "Opening words. Middle words. Most closing words.", WordCount: 7,
 			Status: "completed", ProcessingStage: "completed", ProcessingProgress: 100,
-			QualityWarning: "Omitted 1 section.",
-			OmittedRanges:  json.RawMessage(`[{"start":60,"end":65,"reason":"low confidence"}]`),
+			QualityWarning:   "Omitted 1 section.",
+			OmittedRanges:    json.RawMessage(`[{"start":60,"end":65,"reason":"low confidence"}]`),
 			FormattingStatus: "none",
 		}
 		outShift, err := db.CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome(ctx, leaseShift, shiftedCand, nil)
@@ -245,8 +245,8 @@ func runAudioReplacementCoverageSuite(t *testing.T, db *DB) {
 			ID: audioID, Duration: 90, Language: "en",
 			TranscriptText: "Uncertain words.", WordCount: 2,
 			Status: "completed", ProcessingStage: "completed", ProcessingProgress: 100,
-			QualityWarning: "Some audio was skipped.",
-			OmittedRanges:  json.RawMessage(`[]`),
+			QualityWarning:   "Some audio was skipped.",
+			OmittedRanges:    json.RawMessage(`[]`),
 			FormattingStatus: "none",
 		}
 		outUncertain, err := db.CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome(ctx, leaseUncertain, uncertainCand, nil)
@@ -274,8 +274,8 @@ func runAudioReplacementCoverageSuite(t *testing.T, db *DB) {
 			ID: audioID, Duration: 90, Language: "en",
 			TranscriptText: "Opening words. Recovered early middle. Closing words.", WordCount: 7,
 			Status: "completed", ProcessingStage: "completed", ProcessingProgress: 100,
-			QualityWarning: "Omitted 1 section.",
-			OmittedRanges:  json.RawMessage(`[{"start":20,"end":30,"reason":"silence"}]`),
+			QualityWarning:   "Omitted 1 section.",
+			OmittedRanges:    json.RawMessage(`[{"start":20,"end":30,"reason":"silence"}]`),
 			FormattingStatus: "pending",
 		}
 		outBetter, err := db.CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome(ctx, leaseBetter, betterCand, []models.MediaSegment{
@@ -313,11 +313,131 @@ func runAudioReplacementCoverageSuite(t *testing.T, db *DB) {
 	})
 
 	// 3. In-flight failure, cancellation, stale lease, and deletion preserve invariants.
+	// 4. A rejected retry stays failed for the CLI and API but keeps the
+	// earlier words usable, and publication never holds the audio row while
+	// it waits for a derivative writer's job lock.
+	t.Run("rejected_retry_keeps_transcript_usable_and_releases_derivative_writers", func(t *testing.T) {
+		// A first attempt with no earlier transcript is never a rejection.
+		firstID := insertTestAudioCtx(ctx, t, db, "pending")
+		firstLease := claimAudioLeaseForTestCtx(ctx, t, db, firstID, "first/"+uuid.NewString())
+		_, started, err := db.StartAudioTranscription(ctx, firstLease, firstID)
+		must(err)
+		if !started {
+			t.Fatal("start first attempt")
+		}
+		firstOut, err := db.RejectAudioReplacementWithLease(ctx, firstLease, firstID, models.EmptyReplacementReason)
+		must(err)
+		if firstOut.Rejected || firstOut.Published {
+			t.Fatalf("first attempt without earlier words must fall back to ordinary failure: %+v", firstOut)
+		}
+
+		audioID := insertTestAudioCtx(ctx, t, db, "pending")
+		_, err = db.ExecContext(ctx, `UPDATE audio_transcriptions SET user_id=$2, audio_s3_key='recordings/usable.m4a', audio_s3_status='uploaded' WHERE id=$1`, audioID, userID)
+		must(err)
+		lease1 := claimAudioLeaseForTestCtx(ctx, t, db, audioID, "u1/"+uuid.NewString())
+		_, started, err = db.StartAudioTranscription(ctx, lease1, audioID)
+		must(err)
+		if !started {
+			t.Fatal("start u1")
+		}
+		s0, e0 := int64(0), int64(20000)
+		v1 := &models.AudioTranscription{
+			ID: audioID, Duration: 20, Language: "en",
+			TranscriptText: "Earlier usable transcript words.", WordCount: 4,
+			Status: "completed", ProcessingStage: "completed", ProcessingProgress: 100,
+			OmittedRanges: json.RawMessage(`[]`), FormattingStatus: "none",
+		}
+		out1, err := db.CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome(ctx, lease1, v1, []models.MediaSegment{
+			{StartMS: &s0, EndMS: &e0, Text: v1.TranscriptText},
+		})
+		must(err)
+		if !out1.Published {
+			t.Fatal("initial publish failed")
+		}
+
+		leaseEmpty := startRetry(audioID, "u2-empty")
+		rejected, err := db.RejectAudioReplacementWithLease(ctx, leaseEmpty, audioID, models.EmptyReplacementReason)
+		must(err)
+		if !rejected.Rejected || rejected.Audio == nil || rejected.Audio.Status != "failed" ||
+			rejected.Audio.TranscriptText != v1.TranscriptText || rejected.Audio.ErrorMessage != models.EmptyReplacementReason {
+			t.Fatalf("empty retry was not rejected with the earlier words kept: %+v", rejected)
+		}
+		kept, err := db.GetAudioTranscriptionForActor(ctx, audioID, &userID, nil)
+		must(err)
+		if !kept.HasUsableTranscript() {
+			t.Fatalf("kept transcript must stay usable after a rejected retry: status=%q", kept.Status)
+		}
+		var jobStatus string
+		must(db.GetContext(ctx, &jobStatus, `SELECT status FROM background_jobs WHERE id=$1`, leaseEmpty.JobID))
+		if jobStatus != "failed" {
+			t.Fatalf("rejected attempt claim status = %q, want failed", jobStatus)
+		}
+
+		collection := &models.Collection{Name: "Kept transcript " + uuid.NewString()[:8], UserID: &userID}
+		must(db.CreateCollection(ctx, collection))
+		cleanupLeaseFixture(t, db, `DELETE FROM collections WHERE id = $1`, collection.ID)
+		_, err = db.AddCollectionItems(ctx, collection.ID, []models.CollectionItemInput{{ItemType: "audio", ItemID: audioID}})
+		must(err)
+		contents, err := db.GetCollectionItemContents(ctx, collection.ID, &userID, nil)
+		must(err)
+		if len(contents) != 1 || contents[0].ItemID != audioID || contents[0].Text != v1.TranscriptText {
+			t.Fatalf("collection evidence dropped the kept transcript: %+v", contents)
+		}
+
+		// A queued title job is held by its writer, which will then wait for
+		// the audio row. Publication must release that row between its
+		// revocation retries so the writer can finish and the replacement
+		// still commits.
+		leaseV2 := startRetry(audioID, "u3-accept")
+		var titleJobID string
+		must(db.QueryRowContext(ctx, `INSERT INTO background_jobs(job_type,resource_id,payload) VALUES ('audio_summary',$1,'{"title_source":"fixture"}') RETURNING id`, audioID).Scan(&titleJobID))
+		writer, err := db.BeginTxx(ctx, nil)
+		must(err)
+		defer writer.Rollback()
+		_, err = writer.ExecContext(ctx, `SELECT id FROM background_jobs WHERE id=$1 FOR UPDATE`, titleJobID)
+		must(err)
+
+		v2 := *v1
+		v2.TranscriptText = "Replacement transcript with every earlier word."
+		v2.WordCount = 6
+		done := make(chan error, 1)
+		var published AudioCompletionOutcome
+		go func() {
+			var err error
+			published, err = db.CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome(ctx, leaseV2, &v2, []models.MediaSegment{
+				{StartMS: &s0, EndMS: &e0, Text: v2.TranscriptText},
+			})
+			done <- err
+		}()
+		select {
+		case <-time.After(40 * time.Millisecond):
+		case err := <-done:
+			t.Fatalf("publication finished before the title writer released its job: %v", err)
+		}
+		writerCtx, writerCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		defer writerCancel()
+		if _, err := writer.ExecContext(writerCtx, `SELECT id FROM audio_transcriptions WHERE id=$1 FOR UPDATE`, audioID); err != nil {
+			t.Fatalf("title writer could not reach the audio row while publication retried: %v", err)
+		}
+		must(writer.Commit())
+		if err := <-done; err != nil {
+			t.Fatalf("publication failed after the title writer finished: %v", err)
+		}
+		if !published.Published || published.Audio == nil || published.Audio.TranscriptText != v2.TranscriptText {
+			t.Fatalf("replacement did not publish: %+v", published)
+		}
+		var titleStatus string
+		must(db.GetContext(ctx, &titleStatus, `SELECT status FROM background_jobs WHERE id=$1`, titleJobID))
+		if titleStatus != "failed" {
+			t.Fatalf("stale title job status = %q, want retired", titleStatus)
+		}
+	})
+
 	t.Run("failure_cancel_stale_lease_and_deletion", func(t *testing.T) {
-		audioID := insertTestAudio(t, db, "pending")
+		audioID := insertTestAudioCtx(ctx, t, db, "pending")
 		_, err := db.ExecContext(ctx, `UPDATE audio_transcriptions SET user_id=$2, audio_s3_key='recordings/race.m4a', audio_s3_status='uploaded' WHERE id=$1`, audioID, userID)
 		must(err)
-		lease1 := claimAudioLeaseForTest(t, db, audioID, "r1/"+uuid.NewString())
+		lease1 := claimAudioLeaseForTestCtx(ctx, t, db, audioID, "r1/"+uuid.NewString())
 		_, started, err := db.StartAudioTranscription(ctx, lease1, audioID)
 		must(err)
 		if !started {

@@ -2001,6 +2001,28 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 	if err == nil && latest.Status == "failed" {
 		return errAudioStopped
 	}
+	// Only this attempt's own publication can write the transcript, so this
+	// read tells whether an earlier usable version must be kept if the new
+	// candidate cannot be used.
+	hasEarlierTranscript := err == nil && latest != nil && strings.TrimSpace(latest.TranscriptText) != ""
+	// rejectReplacement keeps the earlier transcript without sending a
+	// webhook. It reports handled=false when no earlier version exists, so
+	// first attempts still fail and notify as before.
+	rejectReplacement := func(reason string) (bool, error) {
+		if !hasEarlierTranscript {
+			return false, nil
+		}
+		outcome, err := p.db.RejectAudioReplacementWithLease(ctx, lease, at.ID, reason)
+		stages.Save = diagnostics.ObservedDuration(time.Since(saveStart))
+		if err != nil {
+			return true, p.handleAudioSaveError(ctx, job, at.ID, workspace.hasSharedLocalSource(), err)
+		}
+		if !outcome.Rejected {
+			return false, nil
+		}
+		p.finishRejectedAudioReplacement(job, attempt, stages, metrics, at.ID, outcome.RejectionReason, &published)
+		return true, nil
+	}
 	stitchedText, stitchedSegments, stitchedRemovedSegments := sanitizeStitchedTranscription(transcriptText, transcriptionSegments)
 	if stitchedRemovedSegments > 0 {
 		log.Printf("🧹 Audio job %s removed %d repeated Whisper segment(s) after stitching", at.ID, stitchedRemovedSegments)
@@ -2021,11 +2043,17 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 	// instead of seeing a misleading "completed" state that cannot be chatted with.
 	if strings.TrimSpace(at.TranscriptText) == "" || at.WordCount == 0 {
 		currentStage = "quality"
+		if handled, err := rejectReplacement(models.EmptyReplacementReason); handled {
+			return err
+		}
 		return newPublicAudioError(emptyTranscriptionErrorMessage(len(omittedRanges)))
 	}
 
 	if qualityErr := validateTranscriptionQuality(at.TranscriptText, at.Duration, transcriptionSegments); qualityErr != nil {
 		currentStage = "quality"
+		if handled, err := rejectReplacement(models.QualityRejectedReplacementReason(qualityErr.Error())); handled {
+			return err
+		}
 		return newPublicAudioError("Transcription quality check failed: " + qualityErr.Error() + ". The original recording was saved, so you can re-transcribe it from the same audio.")
 	}
 
@@ -2063,20 +2091,7 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 		return p.handleAudioSaveError(ctx, job, at.ID, workspace.hasSharedLocalSource(), err)
 	}
 	if outcome.Rejected {
-		job.markClosed()
-		published = true
-		attempt.Finish(diagnostics.AttemptUpdate{
-			Stages:        stages,
-			HasStages:     true,
-			Metrics:       metrics,
-			Readable:      false,
-			Outcome:       diagnostics.OutcomeFailed,
-			ErrorCategory: diagnostics.ErrorQualityRejected,
-		})
-		// Only committed replacements trigger completion notices; suppress
-		// webhook events for rejected replacements and keep the local source
-		// intact so the user can retry again later.
-		log.Printf("⚠️  Audio replacement rejected for %s (prior transcript kept): %s", at.ID, outcome.RejectionReason)
+		p.finishRejectedAudioReplacement(job, attempt, stages, metrics, at.ID, outcome.RejectionReason, &published)
 		return nil
 	}
 	if !outcome.Published {
@@ -3367,4 +3382,30 @@ func isLocalizedRecordingName(base string) bool {
 	}
 	parts := localizedRecordingName.FindStringSubmatch(base)
 	return parts != nil && len(recordingNameWord.FindAllString(parts[1], -1)) <= 3
+}
+
+// finishRejectedAudioReplacement records a retry whose candidate was not used
+// because an earlier transcript was kept. Only committed replacements send
+// completion notices, and a rejected candidate is not a new failure of the
+// recording, so no webhook is sent. The local source stays so the user can
+// retry again later.
+func (p *Pool) finishRejectedAudioReplacement(
+	job Job,
+	attempt diagnostics.Attempt,
+	stages diagnostics.StageBreakdown,
+	metrics diagnostics.AttemptMetrics,
+	audioID, reason string,
+	published *bool,
+) {
+	job.markClosed()
+	*published = true
+	attempt.Finish(diagnostics.AttemptUpdate{
+		Stages:        stages,
+		HasStages:     true,
+		Metrics:       metrics,
+		Readable:      false,
+		Outcome:       diagnostics.OutcomeFailed,
+		ErrorCategory: diagnostics.ErrorQualityRejected,
+	})
+	log.Printf("⚠️  Audio replacement rejected for %s (prior transcript kept): %s", audioID, reason)
 }

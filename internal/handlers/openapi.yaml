@@ -175,6 +175,7 @@ components:
         summary_error_message: {type: string}
         user_id: {type: string, format: uuid}
         api_key_id: {type: string, format: uuid}
+        source_revision: {type: integer, minimum: 1, description: Increases each time a verified transcript is published. A rejected or failed retry keeps the earlier revision and its words. Omitted before the first transcript.}
         created_at: {type: string, format: date-time}
     BackfillPreview:
       type: object

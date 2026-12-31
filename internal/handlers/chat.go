@@ -65,7 +65,8 @@ func (h *Handler) loadAudioChatTarget(c *gin.Context) (*chatTarget, *models.Erro
 			Code:    http.StatusNotFound,
 		}, http.StatusNotFound
 	}
-	if at.TranscriptText == "" || (c.Request.Method != http.MethodGet && at.Status != "completed") {
+	// A failed or rejected retry keeps the earlier transcript usable (#150).
+	if at.TranscriptText == "" || (c.Request.Method != http.MethodGet && !at.HasUsableTranscript()) {
 		return nil, &models.ErrorResponse{
 			Error:   "transcription_not_ready",
 			Message: "Audio transcription is not ready for chat",

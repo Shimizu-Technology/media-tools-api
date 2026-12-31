@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { AudioTranscription, LibraryItem } from './api';
 import {
+  canAskAboutAudio,
   canFetchAudioPlaybackUrl,
   canQuickRetryLibraryAudio,
   canonicalTitleForItem,
@@ -252,6 +253,43 @@ describe('partialCoverage', () => {
         playbackFailed: true,
       }),
     ).toBe('unavailable');
+  });
+
+  it('plays a queued retry that kept an earlier transcript and still waits for a first upload', () => {
+    const retained = { ...baseAudio, status: 'pending' as const, transcript_text: 'Earlier verified words.', word_count: 3 };
+    expect(
+      resolveAudioPlaybackState({ audio: retained, currentAudioLoaded: true, currentAudioUrl: 'https://example.test/audio.m4a' }),
+    ).toBe('ready');
+    expect(
+      resolveAudioPlaybackState({ audio: retained, currentAudioLoaded: false, currentAudioUrl: '' }),
+    ).toBe('loading');
+    // A first upload with no earlier words keeps the loading state, even with a URL.
+    expect(
+      resolveAudioPlaybackState({
+        audio: { ...baseAudio, status: 'pending' },
+        currentAudioLoaded: true,
+        currentAudioUrl: 'https://example.test/audio.m4a',
+      }),
+    ).toBe('loading');
+    // Audio still uploading during processing stays loading.
+    expect(
+      resolveAudioPlaybackState({
+        audio: { ...retained, status: 'processing', audio_s3_status: 'pending' },
+        currentAudioLoaded: true,
+        currentAudioUrl: 'https://example.test/audio.m4a',
+      }),
+    ).toBe('loading');
+  });
+
+  it('allows new questions on completed recordings and kept transcripts, not during an active retry', () => {
+    const words = { transcript_text: 'Earlier verified words.' };
+    expect(canAskAboutAudio({ status: 'completed', ...words })).toBe(true);
+    expect(canAskAboutAudio({ status: 'failed', ...words })).toBe(true);
+    expect(canAskAboutAudio({ status: 'pending', ...words })).toBe(false);
+    expect(canAskAboutAudio({ status: 'processing', ...words })).toBe(false);
+    expect(canAskAboutAudio({ status: 'failed', transcript_text: '   ' })).toBe(false);
+    expect(canAskAboutAudio({ status: 'completed', transcript_text: '' })).toBe(false);
+    expect(canAskAboutAudio(undefined)).toBe(false);
   });
 
   it('marks terminal pre-019 pending-storage recordings unavailable while retaining active loading states', () => {

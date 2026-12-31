@@ -450,7 +450,8 @@ func (db *DB) getOwnedCollectionItemContentsBatch(ctx context.Context, items []m
 			SELECT id, COALESCE(original_name, '') AS title, COALESCE(transcript_text, '') AS text
 			FROM audio_transcriptions
 			WHERE id = ANY($1)
-			  AND status = 'completed'
+			  -- A failed or rejected retry keeps its earlier transcript usable (#150).
+			  AND (status = 'completed' OR (status = 'failed' AND btrim(transcript_text) <> ''))
 			  AND (($2::uuid IS NOT NULL AND user_id = $2)
 			    OR ($3::uuid IS NOT NULL AND api_key_id = $3))`,
 			pq.Array(groupedIDs["audio"]), userID, apiKeyID,

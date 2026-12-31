@@ -268,7 +268,9 @@ func TestStoredAudioWaveformDurableJob(t *testing.T) {
 	if err := json.Unmarshal(at.Waveform, &peaks); err != nil {
 		t.Fatal(err)
 	}
-	if len(peaks) != 200 || at.WaveformStatus != "completed" || at.Status != "completed" || at.SummaryStatus != "completed" || at.OriginalName != "Chosen title" {
+	// The concurrent re-transcription is an accepted replacement, so it
+	// clears the stale summary (#150). The waveform must still land.
+	if len(peaks) != 200 || at.WaveformStatus != "completed" || at.Status != "completed" || at.SummaryStatus != "none" || at.OriginalName != "Chosen title" {
 		t.Fatalf("waveform result %+v", at)
 	}
 }
