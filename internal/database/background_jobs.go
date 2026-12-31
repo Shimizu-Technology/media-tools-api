@@ -432,6 +432,8 @@ func (db *DB) ClaimBackgroundJob(ctx context.Context, workerID string, lease tim
 			locked_at = NOW(),
 			lease_expires_at = clock_timestamp() + ($3 * INTERVAL '1 millisecond'),
 			lease_token = gen_random_uuid(),
+			-- A never-started pre-upgrade job has no earlier paid dispatch.
+			usage_months = CASE WHEN started_at IS NULL THEN '{}'::jsonb ELSE usage_months END,
 			started_at = COALESCE(started_at, NOW()),
 			last_error = ''
 		WHERE id = $1
