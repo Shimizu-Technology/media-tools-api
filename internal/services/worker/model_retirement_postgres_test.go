@@ -643,15 +643,27 @@ func TestTextMigrationPreservesChoicesAttributionAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	cleanupRow("DELETE FROM transcripts WHERE id=$1", video.ID)
-	for _, tc := range []struct{ result, requested string }{{"", "openai/gpt-4o"}, {"Previous result", ""}} {
+	for _, tc := range []struct {
+		result, queuedModel       string
+		alreadyQueued, useDefault bool
+	}{
+		{queuedModel: "openai/gpt-4o"},
+		{result: "Previous result", useDefault: true},
+		// The original trigger and pre-upgrade recovery both copied
+		// model_used into model. Leave this job in place across restart.
+		{result: "Previous result", queuedModel: "openai/gpt-4o", alreadyQueued: true, useDefault: true},
+		{queuedModel: "openai/gpt-4o", alreadyQueued: true},
+	} {
 		id := uuid.NewString()
 		if _, err := db.ExecContext(ctx, `INSERT INTO summaries(id,transcript_id,model_used,summary_text,status,length,style)
           VALUES($1,$2,'openai/gpt-4o',$3,'pending','medium','bullet')`, id, video.ID, tc.result); err != nil {
 			t.Fatal(err)
 		}
 		cleanupRow("DELETE FROM background_jobs WHERE resource_id=$1", id)
-		if _, err := db.ExecContext(ctx, `DELETE FROM background_jobs WHERE resource_id=$1 AND job_type='summary_generation'`, id); err != nil {
-			t.Fatal(err)
+		if !tc.alreadyQueued {
+			if _, err := db.ExecContext(ctx, `DELETE FROM background_jobs WHERE resource_id=$1 AND job_type='summary_generation'`, id); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if _, err := pool.RecoverSummaryJobs(ctx, 50); err != nil {
 			t.Fatal(err)
@@ -664,12 +676,12 @@ func TestTextMigrationPreservesChoicesAttributionAndRecovery(t *testing.T) {
 		if err := json.Unmarshal(raw, &recovered); err != nil {
 			t.Fatal(err)
 		}
-		if recovered.Model != tc.requested {
-			t.Fatalf("recovered model=%q, want %q", recovered.Model, tc.requested)
+		if recovered.Model != tc.queuedModel {
+			t.Fatalf("recovered model=%q, want %q", recovered.Model, tc.queuedModel)
 		}
 		runner := pool
 		expectedError := "This AI model is unavailable"
-		if tc.requested == "" {
+		if tc.useDefault {
 			runner = unavailPool
 			expectedError = "AI summaries and answers are unavailable"
 		}
@@ -686,6 +698,24 @@ func TestTextMigrationPreservesChoicesAttributionAndRecovery(t *testing.T) {
 		}
 		if result.Status != models.StatusFailed || !strings.Contains(result.ErrorMessage, expectedError) || result.SummaryText != tc.result || result.ModelUsed != "openai/gpt-4o" || renameCalls != 1 {
 			t.Fatalf("video recovery: status=%s message=%q model=%q text=%q calls=%d", result.Status, result.ErrorMessage, result.ModelUsed, result.SummaryText, renameCalls)
+		}
+	}
+}
+
+func TestTextMigrationKeepsExplicitVideoSelections(t *testing.T) {
+	prior := &models.Summary{SummaryText: "Saved result", ModelUsed: "old"}
+	for _, tc := range []struct {
+		payload SummaryPayload
+		want    string
+	}{
+		{SummaryPayload{Model: "old"}, ""},
+		{SummaryPayload{Model: "old", ExplicitModel: true}, "old"},
+		{SummaryPayload{Model: "old", PendingUsage: json.RawMessage(`{}`)}, "old"},
+		{SummaryPayload{Model: "old", UsageDispatch: json.RawMessage(`{}`)}, "old"},
+		{SummaryPayload{Model: "another"}, "another"},
+	} {
+		if got := tc.payload.modelForDispatch(prior); got != tc.want {
+			t.Errorf("payload %+v selected %q, want %q", tc.payload, got, tc.want)
 		}
 	}
 }

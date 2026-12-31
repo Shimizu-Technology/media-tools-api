@@ -178,10 +178,24 @@ type SummaryPayload struct {
 	UsageDispatch json.RawMessage `json:"usage_dispatch,omitempty"`
 	TranscriptID  string          `json:"transcript_id"`
 	Model         string          `json:"model"`
+	ExplicitModel bool            `json:"explicit_model,omitempty"`
 	Length        string          `json:"length"`
 	Style         string          `json:"style"`
 	ContentType   string          `json:"content_type"`
 	SummaryID     string          `json:"summary_id"`
+}
+
+// Older recovery code and the queue trigger copied the result's model
+// into the request. Only discard that exact copy on a row with output.
+// A new request has its own empty row, a marked choice, or an admission
+// record. Never replace its explicit selection with the current default.
+func (p SummaryPayload) modelForDispatch(s *models.Summary) string {
+	requested := strings.TrimSpace(p.Model)
+	if !p.ExplicitModel && len(p.PendingUsage) == 0 && len(p.UsageDispatch) == 0 &&
+		strings.TrimSpace(s.SummaryText) != "" && requested == strings.TrimSpace(s.ModelUsed) {
+		return ""
+	}
+	return requested
 }
 
 type AudioSummaryPayload struct {
@@ -613,12 +627,13 @@ func (p *Pool) RecoverSummaryJobs(ctx context.Context, limit int) (int, error) {
 			requested = strings.TrimSpace(s.ModelUsed)
 		}
 		payload, err := json.Marshal(SummaryPayload{
-			TranscriptID: s.TranscriptID,
-			Model:        requested,
-			Length:       s.Length,
-			Style:        s.Style,
-			ContentType:  s.ContentType,
-			SummaryID:    s.ID,
+			TranscriptID:  s.TranscriptID,
+			Model:         requested,
+			ExplicitModel: requested != "",
+			Length:        s.Length,
+			Style:         s.Style,
+			ContentType:   s.ContentType,
+			SummaryID:     s.ID,
 		})
 		if err != nil {
 			recoveryErrs = append(recoveryErrs, fmt.Sprintf("marshal %s: %v", s.ID, err))
@@ -1334,7 +1349,7 @@ func (p *Pool) processSummary(job Job) error {
 
 	// Generate the summary
 	opts := summary.Options{
-		Model:       payload.Model,
+		Model:       payload.modelForDispatch(s),
 		Length:      payload.Length,
 		Style:       payload.Style,
 		ContentType: payload.ContentType,

@@ -279,12 +279,13 @@ func (h *Handler) CreateSummary(c *gin.Context) {
 	}
 	// Submit summary generation job
 	payload, err := json.Marshal(worker.SummaryPayload{
-		TranscriptID: req.TranscriptID,
-		Model:        req.Model,
-		Length:       req.Length,
-		Style:        req.Style,
-		ContentType:  req.ContentType,
-		SummaryID:    summaryRecord.ID,
+		TranscriptID:  req.TranscriptID,
+		Model:         req.Model,
+		ExplicitModel: req.Model != "",
+		Length:        req.Length,
+		Style:         req.Style,
+		ContentType:   req.ContentType,
+		SummaryID:     summaryRecord.ID,
 	})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
