@@ -79,9 +79,16 @@ report.
 
 The reference loader rejects overlapping audible excerpts from the same
 speaker, invalid silence ranges and anchors outside the source. Different
-speakers may overlap. Numeric signs matter, including a Unicode minus.
+speakers may overlap. Merge nested spans from one speaker before scoring.
+Keep silence controls separate from audible excerpts and use single-word
+timing anchors so providers can be compared across alignment formats.
 For an alignment entry with several words, the scorer estimates their
 starts at equal intervals between the recorded start and end.
+
+Numeric signs matter. The scorer treats a Unicode minus, hyphen, nonbreaking
+hyphen, figure dash or en dash like an ASCII hyphen in signed numbers, dates
+and ranges. For example, `10–20` matches `10-20` and differs from `1020`.
+For spoken forms such as “minus 300”, pin `-300` as an approved entity alias.
 
 A reviewer can list a shorter equivalent on a reference entity. If the
 transcript uses that form in the checked excerpt, the word and coverage
@@ -89,7 +96,8 @@ scores accept each occurrence separately. The inspection keeps the verbatim
 reference. One alias cannot replace multiple occurrences in an excerpt.
 If the reference contains both “2027” and “twenty twenty seven”, the scorer
 reserves one “2027” for the literal before using any extra matches to shorten
-the spoken phrase. An isolated “2027” cannot cover both. A standalone
+the spoken phrase. An isolated “2027” cannot cover both. An extra alias also
+cannot shorten a phrase already present in the transcript. A standalone
 `figure_aliases` entry only exempts that figure from the invented-number check.
 
 Each output word contributes once to WER/entity scoring when it falls inside

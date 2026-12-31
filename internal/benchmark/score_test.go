@@ -900,3 +900,36 @@ func TestMixedLiteralAndAliasOmission(t *testing.T) {
 		}
 	}
 }
+
+func TestNumericDashVariants(t *testing.T) {
+	// A typographic change must not disqualify a candidate for inventing
+	// a figure. Losing the sign or collapsing a range is still an error.
+	for _, pair := range [][2]string{{"-300", "300"}, {"10-20", "1020"}, {"2027-01-02", "20270102"}} {
+		for _, dash := range []string{"-", "−", "\u2010", "\u2011", "\u2012", "\u2013"} {
+			variant := strings.ReplaceAll(pair[0], "-", dash)
+			for _, inputs := range [][2]string{{pair[0], variant}, {variant, pair[0]}, {variant, pair[1]}} {
+				want, heard := inputs[0], inputs[1]
+				ref := Reference{DurationSec: 3, Excerpts: []Excerpt{{End: 3, Text: want}}, Entities: []Entity{{Text: want, Critical: true}}}
+				s := ScoreSample(ref, Hypothesis{Segments: []Segment{{End: 3, Text: heard}}}, Capabilities{}, testScoring)
+				if heard == pair[1] {
+					if s.WER == 0 || len(s.Disqualify) == 0 {
+						t.Errorf("%q -> %q: changed figure accepted", want, heard)
+					}
+				} else if s.WER != 0 || len(s.Disqualify) > 0 || len(s.Critical) > 0 {
+					t.Errorf("%q -> %q: WER=%g disqualified=%v", want, heard, s.WER, s.Disqualify)
+				}
+			}
+		}
+	}
+}
+
+func TestExtraAliasCannotMaskOmission(t *testing.T) {
+	const phrase = "twenty twenty seven"
+	ref := Reference{DurationSec: 5, Excerpts: []Excerpt{{End: 5, Text: phrase + " a b c d e f"}}, Entities: []Entity{{Text: phrase, Aliases: []string{"2027"}}}}
+	for _, heard := range []string{"2027 " + phrase, phrase + " 2027"} {
+		s := ScoreSample(ref, Hypothesis{Segments: []Segment{{End: 5, Text: heard}}}, Capabilities{}, testScoring)
+		if s.HiddenOmission == 0 || len(s.Disqualify) == 0 {
+			t.Errorf("%q: extra alias hid missing words", heard)
+		}
+	}
+}

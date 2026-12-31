@@ -106,7 +106,9 @@ func normalize(text string) []string {
 			switch {
 			case unicode.IsLetter(r) || unicode.IsDigit(r):
 				b.WriteRune(r)
-			case r == '-' || r == '−':
+			case r == '-' || r == '−' || (r >= '\u2010' && r <= '\u2013'):
+				// Treat typographic hyphens, figure dashes and en dashes
+				// like ASCII hyphens when they precede a number.
 				// Keep negative amounts (including -$300) and preserve
 				// digit separators so 10-20 cannot become 1020.
 				next := i + 1
@@ -753,13 +755,16 @@ func applyAliases(words, heard []string, forms [][]string) []string {
 			hyp = hyp[1:]
 			continue
 		}
-		if match.form != 0 || surplus[next] <= 0 {
+		// Never shorten a phrase already present in the transcript.
+		// An extra alias must not lower the expected word count.
+		if match.form != 0 || surplus[0] >= 0 || surplus[next] <= 0 {
 			continue
 		}
 		result = append(result, words[start:match.start]...)
 		result = append(result, forms[next]...)
 		start = match.start + len(forms[0])
 		surplus[next]--
+		surplus[0]++
 		hyp = hyp[1:]
 	}
 	return append(result, words[start:]...)
