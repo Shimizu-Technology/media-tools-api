@@ -67,11 +67,14 @@ the `openai-gpt-transcribe-local-align` candidate.
 ## 3. Matched Generated-Fixture Pack (Offline)
 
 The offline generator lives at
-[`scripts/generate-speech156-fixtures.py`](../scripts/generate-speech156-fixtures.py)
+[`tools/generate-speech156-fixtures.py`](../tools/generate-speech156-fixtures.py)
 with cross-platform stub-synthesis regression tests in
-[`scripts/test_generate_speech156_fixtures.py`](../scripts/test_generate_speech156_fixtures.py).
+[`tools/test_generate_speech156_fixtures.py`](../tools/test_generate_speech156_fixtures.py).
 
-It synthesizes local audio offline using macOS `say` + `ffmpeg`/`ffprobe` with
+Run `make test-speech-fixtures` to test the generator and CLI without
+macOS voices. Both `make gate` and backend CI run this check.
+
+The generator synthesizes local audio offline using macOS `say` + `ffmpeg`/`ffprobe` with
 zero network calls and enforces strict path safety:
 - Creates an owner-only directory outside Git. Intermediate audio stays
   inside it even if the system temporary directory points into a checkout.
@@ -169,7 +172,7 @@ qualifying cost score or a ranking.
 ```bash
 # The generator creates a new owner-only directory outside any Git checkout.
 OUT="$(mktemp -d)/speech156-pack"
-python3 scripts/generate-speech156-fixtures.py --out "$OUT"
+python3 tools/generate-speech156-fixtures.py --out "$OUT"
 (cd "$OUT" && shasum -a 256 outputs/*/*/*.json > attempts.sha256)
 
 # Before later replays, compare against the saved inventory.

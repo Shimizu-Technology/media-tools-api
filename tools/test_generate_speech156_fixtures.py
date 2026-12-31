@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression tests for scripts/generate-speech156-fixtures.py.
+"""Regression tests for tools/generate-speech156-fixtures.py.
 
 Runs on both Linux and macOS using stub synthesis (no macOS `say` or `ffmpeg`
 required) to verify path safety, sentinel preservation, manifest honesty,

@@ -9,7 +9,6 @@ echo "Running credential scan"
 ./scripts/scan-secrets.sh
 
 echo "Running backend checks"
-python3 -B -m unittest scripts/test_generate_speech156_fixtures.py
 unformatted="$(find cmd internal -name '*.go' -type f -print0 | xargs -0 gofmt -l)"
 if [[ -n "$unformatted" ]]; then
   echo "Go files require formatting:"
