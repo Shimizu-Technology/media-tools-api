@@ -10,7 +10,8 @@ Issue: [#149](https://github.com/Shimizu-Technology/media-tools-api/issues/149) 
 
 `replaceMediaSegmentsTx` in `internal/database/media_segments.go` now batches non-blank passages into multi-row `INSERT` statements of up to **500 rows** (`mediaSegmentBatchSize = 500`):
 
-- **Existing locks and transaction boundaries preserved**: Every caller (`CompleteAudioTranscriptionWithSegmentsWithLease`, `CompleteTranscriptWithSegmentsWithLease`, `CompleteTranscriptWithSegments`, `CreatePDFExtractionWithSegments`, `EnsureLegacyMediaSegments`) runs inside its existing transaction, parent lock, job lease lock, and `source_revision` increment. `replaceMediaSegmentsTx` continues to acquire `pg_advisory_xact_lock(hashtextextended($1, 0))`, set transaction-local `app.segment_parent`, and delete prior rows for the item before inserting.
+- All callers replace segments inside the caller's transaction. The replacement takes a per-item advisory lock, sets transaction-local `app.segment_parent`, then deletes and inserts rows. Readers see the old rows until commit.
+- Audio finalization checks the job lease and increments `source_revision`. Transcript completion checks a lease on its leased path. PDF creation inserts its parent in the same transaction without a job lease. Legacy backfill locks the parent, verifies its text and checks for existing segments. It checks the job lease when a worker supplies one.
 - **Database fencing preserved**: `enforce_media_segments_fence` continues to fire on every `DELETE` and `INSERT`, enforcing `app.segment_parent`, active audio `app.job_lease_token`, and deletion precedence.
 - **Blank skipping and ordinal gaps**: Whitespace-only passages are skipped before batching and are never mutated; non-blank passages keep their original slice index as `ordinal` so gaps and playback/page ordering remain identical.
 - **Ordinal-keyed `RETURNING` mapping**: Each batch returns `ordinal, id, created_at` and maps returned metadata back to `&segments[ordinal]` strictly by `ordinal`, rejecting unexpected, duplicate, or missing ordinals.
@@ -19,7 +20,7 @@ Issue: [#149](https://github.com/Shimizu-Technology/media-tools-api/issues/149) 
 
 ## Before vs. After Measurements
 
-Measured on the real Go audio finalization path (`DB.CompleteAudioTranscriptionWithSegmentsWithLease`) against an isolated local PostgreSQL 16.11 instance using generated ~10-word, 3-second synthetic passages, both directly (0 ms RTT) and through a loopback TCP proxy adding 20 ms RTT once per client-to-server request turn:
+Measured on the real Go audio finalization path (`DB.CompleteAudioTranscriptionWithSegmentsWithLease`) against an isolated local PostgreSQL 16.11 instance using generated ~10-word, 3-second synthetic passages, through a loopback TCP proxy adding either 0 or 20 ms once per client-to-server direction change. Each cell is one observation. Each protocol and delay pair starts with a fresh pool and a warm connection. The 100, 1,000 and 3,000 row runs share that pool in order, so prepared statements can be reused across sizes. These measurements cover the final database transaction only. The proxy does not limit bandwidth. The generated passages are about 80 bytes each, so the timings do not predict performance for page-sized PDF passages.
 
 | Protocol | RTT | Rows | Before Elapsed | After Elapsed | Speedup | Before SQL Queries / Turns | After SQL Queries / Turns |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -42,10 +43,18 @@ Notes:
 
 ## Reproducing Measurements
 
+Use isolated checkouts of `75887257675d047e15be28566afa3cd22c81510c` (before) and `356e4ddf2db0f9f1b788e8eedb7d10d736de67a2` (after). In the before checkout only, copy the measurement harness from the after revision with the following command. This leaves the original writer unchanged.
+
+```bash
+git show 356e4ddf2db0f9f1b788e8eedb7d10d736de67a2:internal/database/media_segments_bench_test.go > internal/database/media_segments_bench_test.go
+```
+
+Use a fresh, disposable Media Tools test database on local PostgreSQL 16 for each run. Verify the target before running the command below in each checkout. The harness applies migrations and creates synthetic records.
+
 ```bash
 RUN_MEDIA_SEGMENT_BENCH=1 \
 TEST_DATABASE_URL="postgres://postgres@127.0.0.1:<port>/media_tools_test_149?sslmode=disable" \
-go test -v -run TestMeasureMediaSegmentFinalization ./internal/database
+go test -count=1 -v -run TestMeasureMediaSegmentFinalization ./internal/database
 ```
 
 ## Rollout and Risk

@@ -92,6 +92,7 @@ func (db *DB) EnsureLegacyMediaSegments(ctx context.Context, itemType, itemID, t
 	return tx.Commit()
 }
 
+// Keep the original position even when a blank passage is omitted.
 type pendingMediaSegment struct {
 	ordinal int
 	text    string
@@ -160,6 +161,8 @@ func insertMediaSegmentBatchTx(
 	args := make([]any, 0, 2+len(batch)*5)
 	args = append(args, itemType, itemID)
 
+	// RETURNING has no ordering guarantee. Match by the original ordinal
+	// so each citation receives the ID of its own passage.
 	expected := make(map[int]string, len(batch))
 	for i, item := range batch {
 		if i > 0 {
@@ -183,6 +186,7 @@ func insertMediaSegmentBatchTx(
 	if err != nil {
 		return fmt.Errorf("insert media segment batch [%d..%d]: %w", batch[0].ordinal, batch[len(batch)-1].ordinal, err)
 	}
+	// Release the transaction connection even on a scan or validation error.
 	defer rows.Close()
 
 	returned := 0

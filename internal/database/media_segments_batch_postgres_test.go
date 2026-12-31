@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
 )
@@ -24,32 +25,11 @@ func openPostgresProtocolDB(t *testing.T, simple bool) *DB {
 	if databaseURL == "" {
 		t.Skip("TEST_DATABASE_URL is not set")
 	}
-	cfg, err := pgx.ParseConfig(databaseURL)
-	if err != nil {
-		t.Fatalf("parse TEST_DATABASE_URL: %v", err)
-	}
+	mode := pgx.QueryExecModeCacheStatement
 	if simple {
-		cfg.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
-	} else {
-		cfg.DefaultQueryExecMode = pgx.QueryExecModeCacheStatement
+		mode = pgx.QueryExecModeSimpleProtocol
 	}
-	db, err := NewWithSimpleProtocol(databaseURL, simple)
-	if err != nil {
-		t.Fatalf("connect PostgreSQL (simple=%t): %v", simple, err)
-	}
-	// If TEST_DATABASE_URL has no explicit mode and simple=false, NewWithSimpleProtocol
-	// already uses pgx's default cache_statement mode. If TEST_DATABASE_URL set a mode,
-	// open directly with the requested protocol so both protocols are always exercised.
-	if strings.Contains(databaseURL, "default_query_exec_mode=") {
-		db.Close()
-		db, _ = openTracedPostgresDB(t, databaseURL, cfg.DefaultQueryExecMode)
-	} else {
-		t.Cleanup(func() {
-			if err := db.Close(); err != nil {
-				t.Errorf("close PostgreSQL connection: %v", err)
-			}
-		})
-	}
+	db, _ := openTracedPostgresDB(t, databaseURL, mode)
 	if err := db.RunMigrations(filepath.Join("..", "..", "migrations")); err != nil {
 		t.Fatalf("run migrations: %v", err)
 	}
@@ -82,22 +62,20 @@ func insertTestTranscriptWithJob(t *testing.T, db *DB) (string, JobLease) {
 		t.Fatalf("insert transcript background job: %v", err)
 	}
 	t.Cleanup(func() {
-		_, _ = db.ExecContext(context.Background(), `DELETE FROM background_jobs WHERE resource_id = $1`, id)
-		_, _ = db.ExecContext(context.Background(), `DELETE FROM transcripts WHERE id = $1`, id)
+		if _, err := db.ExecContext(context.Background(), `DELETE FROM background_jobs WHERE resource_id = $1`, id); err != nil {
+			t.Errorf("clean up segment fixture: %v", err)
+		}
+		if _, err := db.ExecContext(context.Background(), `DELETE FROM transcripts WHERE id = $1`, id); err != nil {
+			t.Errorf("clean up segment fixture: %v", err)
+		}
 	})
 	return id, JobLease{JobID: job.ID, Owner: owner, Token: *job.LeaseToken}
 }
 
 func TestMediaSegmentsBatchBlanksGapsCitationsBothProtocols(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		simple bool
-	}{
-		{name: "simple_protocol", simple: true},
-		{name: "cache_statement", simple: false},
-	} {
+	for _, tc := range segmentProtocols {
 		t.Run(tc.name, func(t *testing.T) {
-			db := openPostgresProtocolDB(t, tc.simple)
+			db := openPostgresProtocolDB(t, tc.mode == pgx.QueryExecModeSimpleProtocol)
 			ctx := context.Background()
 
 			// 1. Audio with >2 batches (1,120 entries), blanks at edges and batch
@@ -249,7 +227,9 @@ func TestMediaSegmentsBatchBlanksGapsCitationsBothProtocols(t *testing.T) {
 				t.Fatalf("create PDF with segments: %v", err)
 			}
 			t.Cleanup(func() {
-				_, _ = db.ExecContext(context.Background(), `DELETE FROM pdf_extractions WHERE id = $1`, pdfDoc.ID)
+				if _, err := db.ExecContext(context.Background(), `DELETE FROM pdf_extractions WHERE id = $1`, pdfDoc.ID); err != nil {
+					t.Errorf("clean up segment fixture: %v", err)
+				}
 			})
 			pdfListed, err := db.ListMediaSegments(ctx, "pdf", pdfDoc.ID)
 			if err != nil {
@@ -327,9 +307,8 @@ func TestMediaSegmentsBatchBlanksGapsCitationsBothProtocols(t *testing.T) {
 	}
 }
 
-func TestMediaSegmentsBatchRollbackPreservesPriorResult(t *testing.T) {
-	db := openPostgresProtocolDB(t, false)
-	ctx := context.Background()
+func startSegmentReplacement(t *testing.T, ctx context.Context, db *DB) (string, JobLease, []models.MediaSegment, string) {
+	t.Helper()
 
 	// Publish a complete v1 audio item with 10 valid segments.
 	audioID := insertTestAudio(t, db, "pending")
@@ -338,18 +317,9 @@ func TestMediaSegmentsBatchRollbackPreservesPriorResult(t *testing.T) {
 		t.Fatalf("start v1: started=%t err=%v", started, err)
 	}
 	v1Segments, v1Text := generateSyntheticAudioSegments(10)
-	v1Audio := &models.AudioTranscription{
-		ID:                 audioID,
-		Duration:           30,
-		Language:           "en",
-		TranscriptText:     v1Text,
-		WordCount:          100,
-		Status:             "completed",
-		ProcessingStage:    "completed",
-		ProcessingProgress: 100,
-		OmittedRanges:      json.RawMessage(`[]`),
-		FormattingStatus:   "none",
-	}
+	v1Segments[9].Text += " oldcitation"
+	v1Text += " oldcitation"
+	v1Audio := completedSegmentAudio(audioID, v1Text, 10)
 	if updated, err := db.CompleteAudioTranscriptionWithSegmentsWithLease(ctx, leaseV1, v1Audio, v1Segments); err != nil || !updated {
 		t.Fatalf("complete v1: updated=%t err=%v", updated, err)
 	}
@@ -358,7 +328,6 @@ func TestMediaSegmentsBatchRollbackPreservesPriorResult(t *testing.T) {
 		t.Fatalf("list v1 segments = (%d, %v), want (10, nil)", len(v1Before), err)
 	}
 
-	// Simulate an active retry whose 2nd batch violates media_segments_time_check (end_ms < start_ms).
 	// Moving audio back to 'pending' triggers automatic enqueue of a new audio_transcription job.
 	if _, err := db.ExecContext(ctx, `
 		UPDATE audio_transcriptions SET status = 'pending', processing_stage = 'queued' WHERE id = $1`, audioID); err != nil {
@@ -370,29 +339,56 @@ func TestMediaSegmentsBatchRollbackPreservesPriorResult(t *testing.T) {
 		t.Fatalf("start retry v2: started=%t err=%v", started, err)
 	}
 
+	return audioID, leaseV2, v1Before, v1Text
+}
+
+func requirePriorCitation(t *testing.T, ctx context.Context, db *DB, id string, old []models.MediaSegment) {
+	t.Helper()
+	hits, err := db.SearchMediaSegments(ctx, "audio", id, "oldcitation", 2)
+	// Search returns neighboring rows for context, ordered by ordinal.
+	if err != nil || len(hits) != 2 || hits[1].ID != old[9].ID || hits[1].StartMS == nil || *hits[1].StartMS != 27000 {
+		t.Fatalf("prior citation changed: hits=%v err=%v", hits, err)
+	}
+}
+
+func requireSegmentConstraint(t *testing.T, err error, name string, segments []models.MediaSegment) {
+	t.Helper()
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "23514" || pgErr.ConstraintName != name {
+		t.Fatalf("wanted second batch check violation %s, got %v", name, err)
+	}
+	if segments[mediaSegmentBatchSize-1].ID == "" {
+		t.Fatal("first batch never returned its IDs")
+	}
+}
+
+func TestMediaSegmentsBatchRollbackPreservesPriorResult(t *testing.T) {
+	for _, proto := range segmentProtocols {
+		t.Run(proto.name, func(t *testing.T) {
+			checkBatchRollbackPreservesPriorResult(t, openPostgresProtocolDB(t, proto.mode == pgx.QueryExecModeSimpleProtocol))
+		})
+	}
+}
+
+func checkBatchRollbackPreservesPriorResult(t *testing.T, db *DB) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	audioID, leaseV2, v1Before, v1Text := startSegmentReplacement(t, ctx, db)
+	requirePriorCitation(t, ctx, db, audioID, v1Before)
 	v2Segments, v2Text := generateSyntheticAudioSegments(650)
 	badStart := int64(5000)
 	badEnd := int64(1000) // Violates CHECK (end_ms >= start_ms) in batch 2 (ordinal 600).
 	v2Segments[600].StartMS = &badStart
 	v2Segments[600].EndMS = &badEnd
 
-	v2Audio := &models.AudioTranscription{
-		ID:                 audioID,
-		Duration:           1950,
-		Language:           "en",
-		TranscriptText:     v2Text,
-		WordCount:          6500,
-		Status:             "completed",
-		ProcessingStage:    "completed",
-		ProcessingProgress: 100,
-		OmittedRanges:      json.RawMessage(`[]`),
-		FormattingStatus:   "none",
-	}
+	v2Audio := completedSegmentAudio(audioID, v2Text, 650)
 	updated, err := db.CompleteAudioTranscriptionWithSegmentsWithLease(ctx, leaseV2, v2Audio, v2Segments)
 	if err == nil || updated {
 		t.Fatalf("expected second-batch constraint failure to fail and roll back, got updated=%t err=%v", updated, err)
 	}
 
+	requireSegmentConstraint(t, err, "media_segments_time_check", v2Segments)
+	requirePriorCitation(t, ctx, db, audioID, v1Before)
 	// Prior complete transcript text, source_revision, and exact v1 segment UUIDs must be intact.
 	var savedText string
 	var rev int64
@@ -439,9 +435,8 @@ func TestMediaSegmentsBatchRollbackPreservesPriorResult(t *testing.T) {
 		WordCount:    620,
 		Status:       "completed",
 	}
-	if err := db.CreatePDFExtractionWithSegments(ctx, badPDF, pdfSegs); err == nil {
-		t.Fatal("expected PDF second-batch constraint failure to roll back")
-	}
+	err = db.CreatePDFExtractionWithSegments(ctx, badPDF, pdfSegs)
+	requireSegmentConstraint(t, err, "media_segments_page_check", pdfSegs)
 	var pdfCount int
 	if err := db.GetContext(ctx, &pdfCount, `SELECT COUNT(*) FROM pdf_extractions WHERE filename = $1`, badPDF.Filename); err != nil {
 		t.Fatalf("count rolled-back pdf: %v", err)
@@ -451,8 +446,99 @@ func TestMediaSegmentsBatchRollbackPreservesPriorResult(t *testing.T) {
 	}
 }
 
+// Hold a real transaction between its two INSERTs. A second finalizer
+// must wait on the claim, while an independent reader sees only v1.
+func TestMediaSegmentsConcurrentReplacement(t *testing.T) {
+	reader := openPostgresProtocolDB(t, false)
+	writer, tracer := openTracedPostgresDB(t, os.Getenv("TEST_DATABASE_URL"), pgx.QueryExecModeCacheStatement)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	var workers sync.WaitGroup
+	defer func() { cancel(); workers.Wait() }()
+	id, lease, old, _ := startSegmentReplacement(t, ctx, reader)
+	paused := make(chan int, 1)
+	resume := make(chan struct{})
+	inserts := 0
+	tracer.beforeQuery = func(ctx context.Context, conn *pgx.Conn, sql string) {
+		if !strings.HasPrefix(strings.TrimSpace(sql), "INSERT INTO media_segments") {
+			return
+		}
+		inserts++
+		if inserts == 2 {
+			paused <- int(conn.PgConn().PID())
+			select {
+			case <-resume:
+			case <-ctx.Done():
+			}
+		}
+	}
+	publish := func(db *DB, count int) <-chan error {
+		done := make(chan error, 1)
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			segs, text := generateSyntheticAudioSegments(count)
+			audio := completedSegmentAudio(id, text, count)
+			updated, err := db.CompleteAudioTranscriptionWithSegmentsWithLease(ctx, lease, audio, segs)
+			if updated != (err == nil) {
+				err = fmt.Errorf("unexpected completion state updated=%t err=%v", updated, err)
+			}
+			done <- err
+		}()
+		return done
+	}
+	first := publish(writer, 650)
+	var pid int
+	select {
+	case pid = <-paused:
+	case err := <-first:
+		t.Fatalf("writer finished before second batch: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	second := publish(reader, 710)
+	waitForFixtureLock(t, ctx, reader, pid, second)
+	during, err := reader.ListMediaSegments(ctx, "audio", id)
+	if err != nil || len(during) != len(old) {
+		t.Fatalf("partial replacement visible: %d rows, %v", len(during), err)
+	}
+	for i := range during {
+		if during[i].ID != old[i].ID {
+			t.Fatalf("uncommitted row %d visible", i)
+		}
+	}
+	requirePriorCitation(t, ctx, reader, id, old)
+	close(resume)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-second; !errors.Is(err, ErrJobLeaseLost) {
+		t.Fatalf("duplicate writer: %v", err)
+	}
+	after, err := reader.ListMediaSegments(ctx, "audio", id)
+	if err != nil || len(after) != 650 || after[649].Ordinal != 649 {
+		t.Fatalf("replacement has %d rows: %v", len(after), err)
+	}
+	var rev int64
+	if err := reader.GetContext(ctx, &rev, "SELECT source_revision FROM audio_transcriptions WHERE id=$1", id); err != nil || rev != 2 {
+		t.Fatalf("revision=%d, err=%v", rev, err)
+	}
+	if err := reader.DeleteAudioTranscription(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := reader.ListMediaSegments(ctx, "audio", id); err != nil || len(rows) != 0 {
+		t.Fatalf("after deletion %d rows: %v", len(rows), err)
+	}
+}
+
 func TestMediaSegmentsBatchLeaseFenceDuplicateAndDeletion(t *testing.T) {
-	db := openPostgresProtocolDB(t, true)
+	for _, proto := range segmentProtocols {
+		t.Run(proto.name, func(t *testing.T) {
+			checkBatchLeaseFenceDuplicateAndDeletion(t, openPostgresProtocolDB(t, proto.mode == pgx.QueryExecModeSimpleProtocol))
+		})
+	}
+}
+
+func checkBatchLeaseFenceDuplicateAndDeletion(t *testing.T, db *DB) {
 	ctx := context.Background()
 
 	audioID := insertTestAudio(t, db, "pending")
@@ -469,11 +555,7 @@ func TestMediaSegmentsBatchLeaseFenceDuplicateAndDeletion(t *testing.T) {
 
 	// Stale lease1 tries to publish 600 segments -> rejected with ErrJobLeaseLost.
 	staleSegs, staleText := generateSyntheticAudioSegments(600)
-	staleAudio := &models.AudioTranscription{
-		ID: audioID, Duration: 1800, Language: "en", TranscriptText: staleText,
-		WordCount: 6000, Status: "completed", ProcessingStage: "completed", ProcessingProgress: 100,
-		OmittedRanges: json.RawMessage(`[]`), FormattingStatus: "none",
-	}
+	staleAudio := completedSegmentAudio(audioID, staleText, 600)
 	if updated, err := db.CompleteAudioTranscriptionWithSegmentsWithLease(ctx, lease1, staleAudio, staleSegs); !errors.Is(err, ErrJobLeaseLost) || updated {
 		t.Fatalf("stale lease1 publish = (%t, %v), want (false, ErrJobLeaseLost)", updated, err)
 	}
@@ -483,11 +565,7 @@ func TestMediaSegmentsBatchLeaseFenceDuplicateAndDeletion(t *testing.T) {
 
 	// Active lease2 publishes 600 segments cleanly.
 	liveSegs, liveText := generateSyntheticAudioSegments(600)
-	liveAudio := &models.AudioTranscription{
-		ID: audioID, Duration: 1800, Language: "en", TranscriptText: liveText,
-		WordCount: 6000, Status: "completed", ProcessingStage: "completed", ProcessingProgress: 100,
-		OmittedRanges: json.RawMessage(`[]`), FormattingStatus: "none",
-	}
+	liveAudio := completedSegmentAudio(audioID, liveText, 600)
 	if updated, err := db.CompleteAudioTranscriptionWithSegmentsWithLease(ctx, lease2, liveAudio, liveSegs); err != nil || !updated {
 		t.Fatalf("active lease2 publish = (%t, %v), want (true, nil)", updated, err)
 	}
@@ -532,7 +610,9 @@ func TestMediaSegmentsConcurrentLegacyBackfillNoCollision(t *testing.T) {
 		t.Fatalf("create empty-segment pdf: %v", err)
 	}
 	t.Cleanup(func() {
-		_, _ = db.ExecContext(context.Background(), `DELETE FROM pdf_extractions WHERE id = $1`, pdfDoc.ID)
+		if _, err := db.ExecContext(context.Background(), `DELETE FROM pdf_extractions WHERE id = $1`, pdfDoc.ID); err != nil {
+			t.Errorf("clean up segment fixture: %v", err)
+		}
 	})
 
 	const count = 600
@@ -572,21 +652,14 @@ func TestMediaSegmentsBatchFinalizationUnderLatency(t *testing.T) {
 		t.Skip("TEST_DATABASE_URL is not set")
 	}
 
-	migrator := openPostgresProtocolDB(t, true)
-	_ = migrator
+	openPostgresProtocolDB(t, true) // Migrate before introducing proxy latency.
 
 	_, origHostPort := rewriteDatabaseURLHost(t, databaseURL, "127.0.0.1:0")
 	const rtt = 20 * time.Millisecond
 	proxy := startLatencyProxy(t, origHostPort, rtt)
 	proxiedURL, _ := rewriteDatabaseURLHost(t, databaseURL, proxy.Addr())
 
-	for _, proto := range []struct {
-		name string
-		mode pgx.QueryExecMode
-	}{
-		{name: "simple", mode: pgx.QueryExecModeSimpleProtocol},
-		{name: "cache_statement", mode: pgx.QueryExecModeCacheStatement},
-	} {
+	for _, proto := range segmentProtocols {
 		t.Run(proto.name, func(t *testing.T) {
 			db, tracer := openTracedPostgresDB(t, proxiedURL, proto.mode)
 			ctx := context.Background()
@@ -602,18 +675,7 @@ func TestMediaSegmentsBatchFinalizationUnderLatency(t *testing.T) {
 
 			const rows = 3000
 			segments, fullText := generateSyntheticAudioSegments(rows)
-			audio := &models.AudioTranscription{
-				ID:                 audioID,
-				Duration:           float64(rows * 3),
-				Language:           "en",
-				TranscriptText:     fullText,
-				WordCount:          rows * 10,
-				Status:             "completed",
-				ProcessingStage:    "completed",
-				ProcessingProgress: 100,
-				OmittedRanges:      json.RawMessage(`[]`),
-				FormattingStatus:   "none",
-			}
+			audio := completedSegmentAudio(audioID, fullText, rows)
 
 			qBefore := tracer.queries.Load()
 			start := time.Now()

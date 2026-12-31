@@ -23,12 +23,30 @@ import (
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
 )
 
-type queryCountTracer struct {
-	queries atomic.Int64
+var segmentProtocols = []struct {
+	name string
+	mode pgx.QueryExecMode
+}{
+	{name: "simple", mode: pgx.QueryExecModeSimpleProtocol},
+	{name: "cache_statement", mode: pgx.QueryExecModeCacheStatement},
 }
 
-func (q *queryCountTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+func completedSegmentAudio(id, text string, n int) *models.AudioTranscription {
+	return &models.AudioTranscription{ID: id, Duration: float64(n * 3), Language: "en", TranscriptText: text,
+		WordCount: n * 10, Status: "completed", ProcessingStage: "completed", ProcessingProgress: 100,
+		OmittedRanges: json.RawMessage(`[]`), FormattingStatus: "none"}
+}
+
+type queryCountTracer struct {
+	queries     atomic.Int64
+	beforeQuery func(context.Context, *pgx.Conn, string)
+}
+
+func (q *queryCountTracer) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
 	q.queries.Add(1)
+	if q.beforeQuery != nil {
+		q.beforeQuery(ctx, conn, data.SQL)
+	}
 	return ctx
 }
 
@@ -152,14 +170,18 @@ func openTracedPostgresDB(t *testing.T, databaseURL string, mode pgx.QueryExecMo
 	cfg.Tracer = tracer
 	sqlDB := stdlib.OpenDB(*cfg)
 	db := sqlx.NewDb(sqlDB, "pgx")
-	if err := db.Ping(); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := db.PingContext(ctx); err != nil {
 		sqlDB.Close()
 		t.Fatalf("ping traced db: %v", err)
 	}
 	db.SetMaxOpenConns(4)
 	db.SetMaxIdleConns(2)
 	t.Cleanup(func() {
-		_ = db.Close()
+		if err := db.Close(); err != nil {
+			t.Errorf("close traced db: %v", err)
+		}
 	})
 	return &DB{db}, tracer
 }
@@ -233,18 +255,11 @@ func TestMeasureMediaSegmentFinalization(t *testing.T) {
 
 	_, origHostPort := rewriteDatabaseURLHost(t, databaseURL, "127.0.0.1:0")
 
-	protocols := []struct {
-		name string
-		mode pgx.QueryExecMode
-	}{
-		{name: "simple", mode: pgx.QueryExecModeSimpleProtocol},
-		{name: "cache_statement", mode: pgx.QueryExecModeCacheStatement},
-	}
 	latencies := []time.Duration{0, 20 * time.Millisecond}
 	sizes := []int{100, 1000, 3000}
 
 	ctx := context.Background()
-	for _, proto := range protocols {
+	for _, proto := range segmentProtocols {
 		for _, rtt := range latencies {
 			proxy := startLatencyProxy(t, origHostPort, rtt)
 			proxiedURL, _ := rewriteDatabaseURLHost(t, databaseURL, proxy.Addr())
@@ -265,18 +280,7 @@ func TestMeasureMediaSegmentFinalization(t *testing.T) {
 					t.Fatalf("start audio transcription: started=%t err=%v", started, err)
 				}
 				segments, fullText := generateSyntheticAudioSegments(n)
-				audio := &models.AudioTranscription{
-					ID:                 audioID,
-					Duration:           float64(n * 3),
-					Language:           "en",
-					TranscriptText:     fullText,
-					WordCount:          n * 10,
-					Status:             "completed",
-					ProcessingStage:    "completed",
-					ProcessingProgress: 100,
-					OmittedRanges:      json.RawMessage(`[]`),
-					FormattingStatus:   "none",
-				}
+				audio := completedSegmentAudio(audioID, fullText, n)
 
 				qBefore := tracer.queries.Load()
 				tBefore := proxy.turns.Load()
