@@ -479,6 +479,7 @@ function ItemDetail({ itemType, itemId }: { itemType?: string; itemId?: string }
               onExpired={fetchAudioURL}
               onTime={onPlaybackTime}
               onPlaybackError={() => setPlaybackFailed(true)}
+              onPlaying={() => setPlaybackFailed(false)}
             />
           </div>
         )}

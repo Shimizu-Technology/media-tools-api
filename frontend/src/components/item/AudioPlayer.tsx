@@ -35,7 +35,7 @@ const TOUCH_SLOP_PX = 6;
  * The element keeps its position when the page refreshes the item in the
  * background, because the source only changes when the item does.
  */
-export function AudioPlayer({ src, fallbackDuration, waveform, handleRef, onExpired, onTime, onPlaybackError }: {
+export function AudioPlayer({ src, fallbackDuration, waveform, handleRef, onExpired, onTime, onPlaybackError, onPlaying }: {
   src: string;
   fallbackDuration?: number;
   waveform?: number[];
@@ -44,10 +44,12 @@ export function AudioPlayer({ src, fallbackDuration, waveform, handleRef, onExpi
   onExpired: () => Promise<AudioExpiredResult>;
   onTime?: (seconds: number, playing: boolean) => void;
   onPlaybackError?: () => void;
+  onPlaying?: () => void;
 }) {
   const audioRef = useRef<HTMLAudioElement>(null);
   const pendingSeekRef = useRef<PendingSeek | null>(null);
   const refreshed = useRef(false);
+  const retryPosition = useRef<number | null>(null);
   const expiresAt = useRef<number | null>(null);
   useEffect(() => { expiresAt.current = refreshDeadline(src); }, [src]);
   const refreshInFlightRef = useRef(false);
@@ -87,7 +89,7 @@ export function AudioPlayer({ src, fallbackDuration, waveform, handleRef, onExpi
     applyImmediateSeek(audio, pending.seconds, pending.play);
   }, [applyImmediateSeek]);
 
-  async function handleAudioError() {
+  async function handleAudioError(retryFromPlay = false) {
     const audio = audioRef.current;
     if (!audio || refreshInFlightRef.current) return;
     // A stale link can fail after metadata loads. At expiry, retry even a
@@ -95,23 +97,28 @@ export function AudioPlayer({ src, fallbackDuration, waveform, handleRef, onExpi
     // even if the replacement plays briefly before failing on the same bytes.
     const code = audio.error?.code;
     const stale = expiresAt.current !== null && Date.now() >= expiresAt.current;
-    if (code !== 1 && (stale || (code !== 3 && !refreshed.current))) {
+    // A failed signing request leaves the same expired URL mounted. Wait
+    // for an explicit Play tap before retrying, even on repeated errors.
+    if (retryPosition.current !== null && !retryFromPlay) return;
+    if (code !== 1 && (stale || (code !== 3 && (!refreshed.current || retryFromPlay)))) {
       refreshed.current = true;
-      expiresAt.current = refreshDeadline(src);
       refreshInFlightRef.current = true;
       // Save the seek before asking for a new source. Even a cached response
       // can deliver metadata before a React effect watching src would run.
-      pendingSeekRef.current ??= { seconds: audio.currentTime, play: !audio.paused };
+      if (retryFromPlay) {
+        pendingSeekRef.current = { seconds: pendingSeekRef.current?.seconds ?? retryPosition.current ?? audio.currentTime, play: true };
+      } else {
+        pendingSeekRef.current ??= { seconds: audio.currentTime, play: !audio.paused };
+      }
       try {
         const result = await onExpired();
         if (audioRef.current !== audio) return;
         if (result.status === 'refreshed' && result.url) {
           // S3 may sign the exact same URL twice in one second. A changed
           // src reloads automatically, an identical one needs an explicit load.
-          if (result.url === src) {
-            expiresAt.current = refreshDeadline(src);
-            audio.load();
-          }
+          retryPosition.current = null;
+          expiresAt.current = refreshDeadline(result.url);
+          if (result.url === src) audio.load();
           return;
         }
       } catch {
@@ -119,11 +126,14 @@ export function AudioPlayer({ src, fallbackDuration, waveform, handleRef, onExpi
       } finally {
         refreshInFlightRef.current = false;
       }
+      retryPosition.current = pendingSeekRef.current?.seconds ?? audio.currentTime;
     }
     if (audioRef.current !== audio) return;
     pendingSeekRef.current = null;
     setPlaying(false);
-    setPlaybackError('This recording could not be played. Try reloading the page.');
+    setPlaybackError(retryPosition.current !== null
+      ? 'Could not refresh the recording. Press Play to try again.'
+      : 'This recording could not be played. Try reloading the page.');
     onPlaybackError?.();
   }
 
@@ -161,6 +171,10 @@ export function AudioPlayer({ src, fallbackDuration, waveform, handleRef, onExpi
     const audio = audioRef.current;
     if (!audio) return;
     setPlaybackError('');
+    if (retryPosition.current !== null) {
+      void handleAudioError(true);
+      return;
+    }
     if (audio.paused) {
       void audio.play().catch((err: unknown) => {
         const msg = formatAudioPlaybackError(err);
@@ -249,13 +263,18 @@ export function AudioPlayer({ src, fallbackDuration, waveform, handleRef, onExpi
         onLoadedMetadata={(event) => {
           if (Number.isFinite(event.currentTarget.duration)) setDuration(event.currentTarget.duration);
           event.currentTarget.playbackRate = speed;
-          setPlaybackError('');
+          if (retryPosition.current === null) setPlaybackError('');
           flushPendingSeek(event.currentTarget);
         }}
         onCanPlay={(event) => {
           flushPendingSeek(event.currentTarget);
         }}
-        onError={handleAudioError}
+        onPlaying={() => {
+          retryPosition.current = null;
+          setPlaybackError('');
+          onPlaying?.();
+        }}
+        onError={() => void handleAudioError()}
       />
       {peaks ? (
         <div

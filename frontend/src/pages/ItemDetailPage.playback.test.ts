@@ -299,5 +299,12 @@ describe('ItemDetailPage audio playback route-switch and recovery regressions', 
     expect(apiMocks.getAudioPlaybackUrl).toHaveBeenCalledTimes(2);
     expect(dom.container.textContent).toContain('Audio playback is unavailable');
     expect(dom.container.textContent).not.toContain('Select a missing section to listen');
+
+    await act(async () => { audioEl.dispatchEvent(new Event('loadedmetadata')); });
+    expect(dom.container.textContent).toContain('Audio playback is unavailable');
+    await act(async () => { audioEl.dispatchEvent(new Event('playing')); });
+    expect(dom.container.textContent).not.toContain('Audio playback is unavailable');
+    expect(dom.container.textContent).toContain('Select a missing section to listen');
+    expect(apiMocks.getAudioPlaybackUrl).toHaveBeenCalledTimes(2);
   });
 });

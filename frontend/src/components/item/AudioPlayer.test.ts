@@ -216,7 +216,36 @@ describe('AudioPlayer recovery and lifecycle regressions', () => {
 
     expect(onExpired).toHaveBeenCalledTimes(1);
     expect(onPlaybackError).toHaveBeenCalledTimes(1);
-    expect(dom.container.textContent).toContain('could not be played');
+    expect(dom.container.textContent).toContain('Press Play to try again');
+  });
+
+  it('lets Play retry a failed renewal without looping on duplicate errors', async () => {
+    dom = createTestDom();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    const src = 'https://example.test/audio.wav?X-Amz-Expires=60';
+    const onExpired = vi.fn<() => Promise<AudioExpiredResult>>()
+      .mockResolvedValueOnce({ status: 'failed' })
+      .mockResolvedValueOnce({ status: 'refreshed', url: src });
+    await dom.render(createElement(AudioPlayer, { src, handleRef: { current: null }, onExpired }));
+    const audio = dom.container.querySelector('audio')!;
+    Object.defineProperty(audio, 'error', { value: { code: 3 } });
+    now.mockReturnValue(61000);
+    audio.currentTime = 18;
+    await act(async () => { audio.dispatchEvent(new Event('error')); });
+    await act(async () => { audio.dispatchEvent(new Event('error')); });
+    expect(onExpired).toHaveBeenCalledOnce();
+    // An error may reset the media element before the network recovers.
+    audio.currentTime = 0;
+    const play = dom.container.querySelector<HTMLButtonElement>('[aria-label="Play recording"]')!;
+    await act(async () => { play.click(); });
+    expect(onExpired).toHaveBeenCalledTimes(2);
+    expect(dom.load).toHaveBeenCalledOnce();
+    audio.currentTime = 0;
+    await act(async () => { audio.dispatchEvent(new Event('loadedmetadata')); });
+    expect(audio.currentTime).toBe(18);
+    expect(dom.play).toHaveBeenCalledOnce();
+    await act(async () => { audio.dispatchEvent(new Event('error')); });
+    expect(onExpired).toHaveBeenCalledTimes(2);
   });
 
   it('ignores stale onExpired results after unmount so cross-route switches never leak errors', async () => {
