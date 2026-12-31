@@ -6,6 +6,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -219,6 +220,7 @@ func (h *Handler) CreateSummary(c *gin.Context) {
 		return
 	}
 
+	req.Model = strings.TrimSpace(req.Model)
 	if !h.allowTextProcessing(c, req.Model, h.Summarizer.CheckSummary) {
 		return
 	}
@@ -262,6 +264,9 @@ func (h *Handler) CreateSummary(c *gin.Context) {
 		return
 	}
 
+	// Each video summary has its own row. Until an output exists, keep
+	// the requested model here too so a missing queue entry can be rebuilt.
+	// Completion writes the actual provider attribution atomically.
 	summaryRecord := &models.Summary{
 		ID:           uuid.NewString(),
 		TranscriptID: req.TranscriptID,
@@ -274,12 +279,13 @@ func (h *Handler) CreateSummary(c *gin.Context) {
 	}
 	// Submit summary generation job
 	payload, err := json.Marshal(worker.SummaryPayload{
-		TranscriptID: req.TranscriptID,
-		Model:        req.Model,
-		Length:       req.Length,
-		Style:        req.Style,
-		ContentType:  req.ContentType,
-		SummaryID:    summaryRecord.ID,
+		TranscriptID:  req.TranscriptID,
+		Model:         req.Model,
+		ExplicitModel: req.Model != "",
+		Length:        req.Length,
+		Style:         req.Style,
+		ContentType:   req.ContentType,
+		SummaryID:     summaryRecord.ID,
 	})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse{

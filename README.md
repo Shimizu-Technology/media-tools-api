@@ -224,15 +224,14 @@ curl -X POST http://localhost:8080/api/v1/summaries \
   -d '{
     "transcript_id": "UUID",
     "length": "medium",
-    "style": "bullet",
-    "model": "openai/gpt-4.1-mini"
+    "style": "bullet"
   }'
 ```
 
 Options:
 - `length`: short, medium, detailed
 - `style`: bullet, narrative, academic
-- `model`: `openai/gpt-4o`, `openai/gpt-4o-mini`, or `openai/gpt-4.1-mini`. Other models return `400 invalid_model` unless the account is exempt.
+- `model` (optional): omit to use the server's current qualified default model. Explicit overrides must be allowlisted (or requested by an exempt owner account) and available under active model retirement rules. Unsupported overrides return `400 invalid_model`; retired explicit choices return `400 model_unavailable`; unavailable default routes return `422 model_unavailable`.
 
 ## Product Roadmap
 

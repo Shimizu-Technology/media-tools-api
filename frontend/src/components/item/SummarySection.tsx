@@ -8,7 +8,7 @@ import { Notice } from '../ui/Field';
 import { getSummaryErrorMessage, type AIContentReportTargetType, type Citation, type SummaryEvidence } from '../../lib/api';
 
 export type SummaryView = {
-  status: 'none' | 'pending' | 'processing' | 'completed' | 'failed';
+  status: 'none' | 'pending' | 'processing' | 'completed' | 'failed' | 'skipped';
   text: string;
   keyPoints: string[];
   actionItems: string[];
@@ -62,6 +62,14 @@ export function SummarySection({ summary, onSummarize, busy, onCitationClick, au
         <div className="mt-3">
           <Notice tone="error" action={canSummarize ? <Button variant="plain" onClick={onSummarize} busy={busy}>Try again</Button> : undefined}>
             {getSummaryErrorMessage(summary.errorMessage)}{hasSummary && ' The earlier summary is below.'}
+          </Notice>
+        </div>
+      )}
+      {summary.status === 'skipped' && (
+        <div className="mt-3">
+          <Notice tone="info" action={canSummarize ? <Button variant="plain" onClick={onSummarize} busy={busy}>Summarize</Button> : undefined}>
+            {summary.errorMessage?.trim() || (automaticSummaries === false ? 'Automatic summaries are off for this account.' : 'Summary was skipped.')}
+            {hasSummary && ' The earlier summary is below.'}
           </Notice>
         </div>
       )}

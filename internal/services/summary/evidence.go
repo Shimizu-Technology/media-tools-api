@@ -412,7 +412,8 @@ func (s *Service) sendJSONCompletion(
 	fallback, code, body, fallbackErr := s.sendOpenAICompletion(ctx, reqBody)
 	// The cutoff can pass between the precheck and the dispatch guard.
 	// Only a refusal of the fallback itself leaves the primary retryable.
-	if refused, ok := fallbackErr.(*modelpolicy.Unavailable); ok && !refused.ExplicitSelection {
+	var refused *modelpolicy.Unavailable
+	if errors.As(fallbackErr, &refused) && !refused.ExplicitSelection {
 		return completion, status, responseBody, err
 	}
 	// A refused fallback must not redirect subsequent retries to the

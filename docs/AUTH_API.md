@@ -212,21 +212,29 @@ Formatting requeue checks the cap at the database boundary as well as over HTTP.
 Workers initialize missing policies from the server defaults and exact owner
 configuration, so pre-rollout queued enrichment also counts.
 
-All client-supplied `model` overrides are allowlisted server-side. Omit the model
-to use the operator's default, or use `openai/gpt-4o`, `openai/gpt-4o-mini`, or
-`openai/gpt-4.1-mini`. Each needs a zero-data-retention endpoint on OpenRouter,
-because every request requires one. This covers the choices on current main:
-iOS sends nil, web defaults to no override and documents GPT-4o, and CLI defaults
-to no override. CLI's arbitrary `--model` is intentionally restricted for capped
-accounts. Unknown choices return 400 `invalid_model` before provider work. Only
-the owner account, identified by `OWNER_USER_ID` or exact `OWNER_API_KEY_ID`, may
-request any model. A matching key prefix never grants this permission.
+All client-supplied `model` overrides are allowlisted server-side and checked
+against active model retirement cutoffs before provider dispatch. Omit `model`
+to use the operator's current qualified default. Explicit overrides must be on
+the public allowlist unless the account is exempt. Configuring a default does
+not add a public override. Each OpenRouter request enforces zero data retention
+(`data_collection: "deny"`, `zdr: true`). Historical results retain their
+recorded `model_used` / `summary_model` attribution separately from new request
+choices. Unknown overrides return `400 invalid_model` unless the account is the
+exact configured owner (`OWNER_USER_ID` or exact `OWNER_API_KEY_ID`; a matching
+key prefix never grants exemption). Retired explicit choices return `400
+model_unavailable` for every account, including exempt accounts. When no
+qualified default text route is available, new requests return `422
+model_unavailable` without provider calls or usage charges. Activating a new
+default text route requires completing the offline/permitted comparison gate
+(p1.03) first.
 
 ## Stable errors
 
 | HTTP | `error` | Client action |
 | --- | --- | --- |
 | 400 | `invalid_model` | Choose an allowed model or omit it |
+| 400 | `model_unavailable` | Choose an available model or omit it to use the default |
+| 422 | `model_unavailable` | Keep saved work visible and retry explicitly after text processing is restored |
 | 400 | `invalid_request` | Correct the payload |
 | 400 | `weak_password` | Use 12–128 characters |
 | 400 | `password_compromised` | Choose a different password |

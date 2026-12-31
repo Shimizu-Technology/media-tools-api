@@ -355,6 +355,11 @@ func (db *DB) ReserveAutomaticAIRequest(ctx context.Context, userID, apiKeyID *s
 			return err
 		}
 	}
+	if guard, ok := ctx.Value(titleGuardKey{}).(titleGuard); ok {
+		if err := guard.check(ctx, tx, true); err != nil {
+			return err
+		}
+	}
 	modelpolicy.OnRefusal(ctx, func(cleanup context.Context) error {
 		return db.withAccountUsageTx(cleanup, account, func(tx *sqlx.Tx) error {
 			_, err := tx.ExecContext(cleanup, `WITH kept AS (

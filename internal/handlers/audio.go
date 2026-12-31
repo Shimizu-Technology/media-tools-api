@@ -987,6 +987,7 @@ func (h *Handler) SummarizeAudio(c *gin.Context) {
 	// Parse request body
 	var req models.SummarizeAudioRequest
 	c.ShouldBindJSON(&req) // Optional body — ok if empty
+	req.Model = strings.TrimSpace(req.Model)
 
 	if !h.allowTextProcessing(c, req.Model, h.Summarizer.CheckSummary) {
 		return

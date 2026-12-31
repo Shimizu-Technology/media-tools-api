@@ -165,6 +165,7 @@ func (h *Handler) getChatResponse(c *gin.Context, target *chatTarget) {
 }
 
 func (h *Handler) postChatResponse(c *gin.Context, target *chatTarget, req models.CreateChatMessageRequest) {
+	req.Model = strings.TrimSpace(req.Model)
 
 	if !h.allowTextProcessing(c, req.Model, h.Summarizer.CheckChat) {
 		return

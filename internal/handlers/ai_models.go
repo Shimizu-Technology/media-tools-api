@@ -23,7 +23,8 @@ var publicAIModels = map[string]bool{
 }
 
 func (h *Handler) allowAIModel(c *gin.Context, model string) bool {
-	if strings.TrimSpace(model) == "" || publicAIModels[strings.TrimSpace(model)] {
+	trimmed := strings.TrimSpace(model)
+	if trimmed == "" || publicAIModels[trimmed] {
 		return true
 	}
 	account := usageAccount(c)

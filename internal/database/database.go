@@ -665,6 +665,7 @@ const audioTranscriptionSelectColumns = `
 	id,
 	filename,
 	original_name,
+	title_manually_set,
 	COALESCE(audio_s3_key, '') AS audio_s3_key,
 	COALESCE(audio_s3_status, 'pending') AS audio_s3_status,
 	COALESCE(audio_s3_size, 0) AS audio_s3_size,
