@@ -279,20 +279,7 @@ func (db *DB) DeleteTranscript(ctx context.Context, id string) error {
 	}
 	defer tx.Rollback()
 
-	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.job_control', 'delete', true)`); err != nil {
-		return fmt.Errorf("configure transcript delete control: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE background_jobs
-		SET status = 'failed',
-			completed_at = NOW(),
-			locked_by = NULL,
-			locked_at = NULL,
-			lease_expires_at = NULL,
-			lease_token = NULL,
-			last_error = 'Resource was deleted.'
-		WHERE status IN ('queued', 'running')
-		  AND (
+	if err := revokeDeletedJobs(ctx, tx, `(
 			(job_type = 'transcript_extraction' AND resource_id = $1)
 			OR (job_type = 'summary_generation' AND resource_id IN (SELECT id FROM summaries WHERE transcript_id = $1))
 		  )`, id); err != nil {
@@ -1204,21 +1191,8 @@ func (db *DB) DeleteAudioTranscription(ctx context.Context, id string) error {
 	}
 	defer tx.Rollback()
 
-	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.job_control', 'delete', true)`); err != nil {
-		return fmt.Errorf("configure audio delete control: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE background_jobs
-		SET status = 'failed',
-			completed_at = NOW(),
-			locked_by = NULL,
-			locked_at = NULL,
-			lease_expires_at = NULL,
-			lease_token = NULL,
-			last_error = 'Resource was deleted.'
-		WHERE resource_id = $1
-		  AND job_type IN ('audio_transcription', 'audio_summary', 'audio_transcript_formatting', 'audio_waveform')
-		  AND status IN ('queued', 'running')`, id); err != nil {
+	if err := revokeDeletedJobs(ctx, tx, `resource_id = $1
+		  AND job_type IN ('audio_transcription', 'audio_summary', 'audio_transcript_formatting', 'audio_waveform')`, id); err != nil {
 		return fmt.Errorf("revoke audio jobs on delete: %w", err)
 	}
 	result, err := tx.ExecContext(ctx, `DELETE FROM audio_transcriptions WHERE id = $1`, id)

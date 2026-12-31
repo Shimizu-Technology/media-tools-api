@@ -35,14 +35,18 @@ Media Tools enforces single-owner control for durable background processing atte
 - **Hold order**: Release #174 (model retirement cutoffs & billing guards) first, then #176 (server timing diagnostics), then this change (#148).
 - **Production frontend**: No frontend files changed; no Netlify production rebuild is expected.
 
-### Forward Rollout (Mixed Deployment)
-1. **Recommended**: Drain or pause older unfenced worker instances before applying migration `061` and starting the fenced binary.
-2. **Mixed-version safety**: If an older unfenced binary is still finishing an in-flight job when migration `061` is applied and a newer fenced binary reclaims the expired job (or the user cancels/deletes the item), PostgreSQL triggers reject the older binary's unguarded SQL (`ERRCODE 40001`), rolling back its writes and preventing duplicate publication, checkpoint corruption, or derivative scheduling.
+### Forward rollout
 
-### Rollback Boundaries
-- **Rollback floor**: Never roll back below the #174 cutoff-guarded release.
-- **Rolling back the Go binary while keeping migration `061` active**: Older unfenced binaries do not present `app.job_lease_token`, so their audio processing mutations will be rejected by the database triggers until either the fenced binary is restored or migration `061` is rolled back.
-- **Rolling back migration `061` (`migrations/061_fence_processing_attempts.down.sql`)**:
-  1. Drain active workers so no in-flight worker assumes database-enforced lease-token fencing.
-  2. Apply `061_fence_processing_attempts.down.sql`, which drops the four fencing triggers/functions and removes `background_jobs.lease_token` and `audio_transcriptions.source_revision` without data loss to transcripts, audio, or usage tables.
-  3. Deploy the prior (#176) binary.
+Migration 061 requires a maintenance window and separate production schema approval. Even an unexpired older worker cannot supply the new token. Its checkpoint or publication can fail after the provider has already billed the request. Do not use a rolling deployment with active work.
+
+1. Record the current #176-or-later build, database version 60, all instances and any separate consumers. Confirm there is no active upload or unfinished work. Pause public admission, verify both API paths are blocked and drain the queue, including deferred jobs. Verify again before merging. Keep older consumers idle or stopped. Abandon the rollout before migration if this cannot be established.
+2. The new binary runs migration 061 on startup. Verify clean version 61, the running revision and database readiness. Wait until all old consumers have exited before restoring admission. A public maintenance page alone does not stop background workers.
+3. Verify health, processing, cancellation and retry on authorized inputs. Inspect usage and notification counts. A late callback cannot publish after cancellation. Delete returns unused manual summary slots in the same transaction. An exact revoked claim can settle a refusal that crossed the cutoff during commit. The duration refund token prevents that cleanup from removing a newer attempt's charge.
+
+### Rollback
+
+The #176 binary declines to start against a newer schema. Never roll back only the binary while version 61 is active.
+
+1. Keep admission closed, stop automatic restarts of version 61, and drain or stop all consumers. Check for in-flight dispatch and reconcile uncertain charges before restarting.
+2. With schema rollback authorization, use the migration runner to step down exactly one migration to version 60. Verify the version is clean. This removes the processing triggers, lease and refund tokens, and source revision counter. Retain the job history, audio, transcripts, and usage totals.
+3. Start the verified #176 build, confirm readiness and worker inventory, and reopen admission. Never roll back below the #174 cutoff protections.

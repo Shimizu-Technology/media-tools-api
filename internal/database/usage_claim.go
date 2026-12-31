@@ -28,7 +28,8 @@ func WithUsageClaimLease(ctx context.Context, lease JobLease) context.Context {
 // Lock the claim in the same transaction as the ledger mutation. A separate
 // ownership read would let the replacement consume the charge between the
 // read and DELETE. A refund is safe after expiry only while this exact claim
-// still owns the row. A new dispatch always needs a live lease.
+// still owns the row or Stop/Delete recorded its token for cleanup only.
+// A new dispatch always needs a live lease.
 func lockUsageClaim(ctx context.Context, tx *sqlx.Tx, refund bool) error {
 	claim, ok := ctx.Value(usageClaimKey{}).(usageClaim)
 	if !ok {
@@ -41,7 +42,10 @@ func lockUsageClaim(ctx context.Context, tx *sqlx.Tx, refund bool) error {
 	var err error
 	if claim.token != "" {
 		err = tx.GetContext(ctx, &active, `SELECT COALESCE(lease_expires_at>clock_timestamp(),false)
-			FROM background_jobs WHERE id=$1 AND status='running' AND locked_by=$2 AND lease_token=$3::uuid FOR UPDATE`, claim.jobID, claim.owner, claim.token)
+			FROM background_jobs WHERE id=$1 AND (
+				(status='running' AND locked_by=$2 AND lease_token=$3::uuid)
+				OR ($4::boolean AND status='failed' AND revoked_lease_token=$3::uuid)
+			) FOR UPDATE`, claim.jobID, claim.owner, claim.token, refund)
 	} else {
 		err = tx.GetContext(ctx, &active, `SELECT COALESCE(lease_expires_at>clock_timestamp(),false)
 			FROM background_jobs WHERE id=$1 AND status='running' AND locked_by=$2 FOR UPDATE`, claim.jobID, claim.owner)
@@ -52,7 +56,7 @@ func lockUsageClaim(ctx context.Context, tx *sqlx.Tx, refund bool) error {
 	return err
 }
 
-func (db *DB) refundClaimUsage(ctx context.Context, query string, args ...any) error {
+func (db *DB) refundClaimUsage(ctx context.Context, account, query string, args ...any) error {
 	tx, err := db.BeginTxx(ctx, nil)
 	if err != nil {
 		return err
@@ -61,7 +65,12 @@ func (db *DB) refundClaimUsage(ctx context.Context, query string, args ...any) e
 	if err := lockUsageClaim(ctx, tx, true); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+	// A retry can use a different job for the same recording. Serialize
+	// refunds with reserve_transcription_usage before it reads prior usage.
+	if _, err := tx.ExecContext(ctx, `SELECT 1 FROM account_usage_policies WHERE user_id=$1 FOR UPDATE`, account); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, query, append([]any{account}, args...)...); err != nil {
 		return err
 	}
 	return tx.Commit()

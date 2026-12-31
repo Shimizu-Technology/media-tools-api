@@ -5,7 +5,13 @@
 -- during a mixed deployment.
 
 ALTER TABLE background_jobs
-    ADD COLUMN IF NOT EXISTS lease_token UUID;
+    ADD COLUMN IF NOT EXISTS lease_token UUID,
+    ADD COLUMN IF NOT EXISTS revoked_lease_token UUID;
+
+-- Stop followed by an explicit retry creates a different job for the same
+-- recording. Tie any final pre-dispatch refund to the original charge.
+ALTER TABLE account_transcription_usage
+    ADD COLUMN IF NOT EXISTS refund_token UUID;
 
 UPDATE background_jobs
 SET lease_token = gen_random_uuid()
@@ -29,6 +35,14 @@ BEGIN
             NEW.lease_token := NULL;
         END IF;
         RETURN NEW;
+    END IF;
+
+    -- An exact, revoked claim can undo an undispatched reservation, never
+    -- dispatch or write results. A replacement must not inherit this right.
+    IF NEW.status = 'running' THEN
+        NEW.revoked_lease_token := NULL;
+    ELSIF OLD.status = 'running' AND NEW.status = 'failed' AND ctrl IN ('cancel', 'delete') THEN
+        NEW.revoked_lease_token := OLD.lease_token;
     END IF;
 
     -- Leaving running always clears the active lease token.
@@ -177,7 +191,11 @@ BEGIN
         IF NEW.status = OLD.status
            AND (
                NEW.retry_count IS DISTINCT FROM OLD.retry_count
-               OR NEW.processing_progress IS DISTINCT FROM OLD.processing_progress
+               OR (
+                   NEW.processing_progress IS DISTINCT FROM OLD.processing_progress
+                   AND NOT (OLD.status = 'failed' AND NEW.processing_stage = 'invalid_source'
+                            AND NEW.processing_progress = 100 AND OLD.processing_stage IS DISTINCT FROM 'invalid_source')
+               )
                OR (
                    NEW.processing_stage IS DISTINCT FROM OLD.processing_stage
                    AND NOT (OLD.status = 'failed' AND NEW.processing_stage = 'invalid_source')

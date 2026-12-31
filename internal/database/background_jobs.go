@@ -42,6 +42,30 @@ func marshalAudioTranscriptFormattingPayload(audioID string) (string, error) {
 	return string(payload), nil
 }
 
+// Revoke jobs before deleting their source. Only rows transitioned here
+// can own an unused manual reservation. Never refund a dispatched request.
+// Callers supply a fixed SQL predicate and bind all resource and actor IDs.
+func revokeDeletedJobs(ctx context.Context, tx *sqlx.Tx, predicate string, args ...any) error {
+	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.job_control','delete',true)`); err != nil {
+		return err
+	}
+	var jobs []models.BackgroundJob
+	if err := tx.SelectContext(ctx, &jobs, `
+  UPDATE background_jobs
+  SET status='failed',completed_at=NOW(),locked_by=NULL,locked_at=NULL,
+      lease_expires_at=NULL,lease_token=NULL,last_error='Resource was deleted.'
+  WHERE status IN ('queued','running') AND (`+predicate+`)
+  RETURNING job_type,payload`, args...); err != nil {
+		return err
+	}
+	for _, job := range jobs {
+		if err := releaseSummarySlot(ctx, tx, job); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // EnqueueBackgroundJob persists work before waking an in-process worker.
 // An active partial unique index makes repeated recovery/submission idempotent.
 // If a database trigger already created a queued outbox row, this call refreshes

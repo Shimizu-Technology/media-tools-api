@@ -57,21 +57,7 @@ func (db *DB) DeleteTranscriptForActor(ctx context.Context, id string, userID, a
 	}
 	defer tx.Rollback()
 
-	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.job_control', 'delete', true)`); err != nil {
-		return fmt.Errorf("configure transcript delete control: %w", err)
-	}
-	// Lock and revoke active jobs before deleting the resource (canonical lock order).
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE background_jobs
-		SET status = 'failed',
-			completed_at = NOW(),
-			locked_by = NULL,
-			locked_at = NULL,
-			lease_expires_at = NULL,
-			lease_token = NULL,
-			last_error = 'Resource was deleted.'
-		WHERE status IN ('queued', 'running')
-		  AND (
+	if err := revokeDeletedJobs(ctx, tx, `(
 			(job_type = 'transcript_extraction' AND resource_id = $1)
 			OR (job_type = 'summary_generation' AND resource_id IN (SELECT id FROM summaries WHERE transcript_id = $1))
 		  )
@@ -129,23 +115,8 @@ func (db *DB) DeleteAudioTranscriptionForActor(ctx context.Context, id string, u
 	}
 	defer tx.Rollback()
 
-	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.job_control', 'delete', true)`); err != nil {
-		return fmt.Errorf("configure audio delete control: %w", err)
-	}
-	// Revoke all active jobs for this item before deleting it so late workers
-	// cannot publish, checkpoint, schedule derivative work, or notify.
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE background_jobs
-		SET status = 'failed',
-			completed_at = NOW(),
-			locked_by = NULL,
-			locked_at = NULL,
-			lease_expires_at = NULL,
-			lease_token = NULL,
-			last_error = 'Resource was deleted.'
-		WHERE resource_id = $1
+	if err := revokeDeletedJobs(ctx, tx, `resource_id = $1
 		  AND job_type IN ('audio_transcription', 'audio_summary', 'audio_transcript_formatting', 'audio_waveform')
-		  AND status IN ('queued', 'running')
 		  AND EXISTS (
 			SELECT 1 FROM audio_transcriptions
 			WHERE id = $1
@@ -191,6 +162,16 @@ func (db *DB) RenameAudioTranscriptionForActor(ctx context.Context, id string, u
 		return nil, fmt.Errorf("audio transcription not found: %w", err)
 	}
 	return &at, nil
+}
+
+// NormalizeInvalidAudioSource updates only the legacy error still observed by
+// the caller. A concurrent replacement or retry must keep its own state.
+func (db *DB) NormalizeInvalidAudioSource(ctx context.Context, id, previous string) error {
+	_, err := db.ExecContext(ctx, `UPDATE audio_transcriptions
+		SET processing_stage='invalid_source', processing_progress=100, error_message=$3
+		WHERE id=$1 AND status='failed' AND error_message=$2
+		  AND processing_stage IS DISTINCT FROM 'invalid_source'`, id, previous, InvalidAudioSourcePublicMessage)
+	return err
 }
 
 func (db *DB) CancelAudioTranscriptionForActor(ctx context.Context, id string, userID, apiKeyID *string, message string) (*models.AudioTranscription, error) {

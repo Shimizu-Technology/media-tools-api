@@ -122,7 +122,28 @@ func (db *DB) ConsumeSummarySlotWithLease(ctx context.Context, lease JobLease) e
 		if err != nil {
 			return err
 		}
-		if n != 1 {
+		if n == 0 && token != "" {
+			// Deletion won after consumption but before the final cutoff
+			// check. The worker cannot run again to release this slot.
+			// Consume the revoked claim once, only for this exact attempt.
+			var revoked string
+			err := rtx.GetContext(cleanup, &revoked, `UPDATE background_jobs
+				SET revoked_lease_token=NULL WHERE id=$1 AND status='failed'
+				AND revoked_lease_token=$2::uuid RETURNING id`, lease.JobID, token)
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrSummaryLeaseLost
+			}
+			if err != nil {
+				return err
+			}
+			var slot summarySlot
+			if err := json.Unmarshal([]byte(row.Marker), &slot); err != nil {
+				return err
+			}
+			if err := refundSummarySlot(cleanup, rtx, slot); err != nil {
+				return err
+			}
+		} else if n != 1 {
 			return ErrSummaryLeaseLost
 		}
 		return rtx.Commit()
@@ -130,7 +151,7 @@ func (db *DB) ConsumeSummarySlotWithLease(ctx context.Context, lease JobLease) e
 	return commitUsage(ctx, tx)
 }
 
-// Run only inside the transaction that changed a running job to failed.
+// Run only inside the transaction that changed an active job to failed.
 // The state transition and the refund either both commit or both roll back.
 func releaseSummarySlot(ctx context.Context, tx *sqlx.Tx, job models.BackgroundJob) error {
 	if job.JobType != "summary_generation" && job.JobType != "audio_summary" {
@@ -145,7 +166,11 @@ func releaseSummarySlot(ctx context.Context, tx *sqlx.Tx, job models.BackgroundJ
 	if payload.Pending == nil {
 		return nil
 	}
+	return refundSummarySlot(ctx, tx, *payload.Pending)
+}
+
+func refundSummarySlot(ctx context.Context, tx *sqlx.Tx, slot summarySlot) error {
 	_, err := tx.ExecContext(ctx, `UPDATE account_monthly_usage SET ai_requests=ai_requests-1
-		WHERE user_id=$1 AND month=$2::date AND ai_requests>0`, payload.Pending.Account, payload.Pending.Month)
+		WHERE user_id=$1 AND month=$2::date AND ai_requests>0`, slot.Account, slot.Month)
 	return err
 }

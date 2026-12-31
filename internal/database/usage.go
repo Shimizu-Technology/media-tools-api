@@ -175,13 +175,21 @@ func (db *DB) applyDuration(ctx context.Context, userID, apiKeyID *string, resou
 	if preview {
 		return tx.Rollback()
 	}
+	// A retry may reuse this exact duration under another job ID. Rotate
+	// ownership even when the amount is unchanged, before releasing the
+	// account lock. An older refusal must not erase the retry's charge.
+	var refundToken string
+	if err := tx.GetContext(ctx, &refundToken, `UPDATE account_transcription_usage SET refund_token=gen_random_uuid()
+		WHERE user_id=$1 AND resource_id=$2 AND month=$3 RETURNING refund_token`, account, resourceID, month); err != nil {
+		return err
+	}
 	if !paid {
 		modelpolicy.OnRefusal(ctx, func(cleanup context.Context) error {
-			return db.refundClaimUsage(cleanup, `WITH released AS (
-                DELETE FROM account_transcription_usage WHERE user_id=$1 AND resource_id=$2 AND month=$3 AND seconds=$4 AND NOT provisional
+			return db.refundClaimUsage(cleanup, account, `WITH released AS (
+                DELETE FROM account_transcription_usage WHERE user_id=$1 AND resource_id=$2 AND month=$3 AND seconds=$4 AND NOT provisional AND refund_token=$5::uuid
                 RETURNING user_id,month,seconds)
                 UPDATE account_monthly_usage m SET transcription_seconds=m.transcription_seconds-r.seconds
-                FROM released r WHERE m.user_id=r.user_id AND m.month=r.month`, account, resourceID, month, amount)
+                FROM released r WHERE m.user_id=r.user_id AND m.month=r.month`, resourceID, month, amount, refundToken)
 		})
 	}
 	return commitUsage(ctx, tx)
@@ -281,10 +289,10 @@ func (db *DB) ReserveAutomaticAIRequest(ctx context.Context, userID, apiKeyID *s
 		return err
 	}
 	modelpolicy.OnRefusal(ctx, func(cleanup context.Context) error {
-		return db.refundClaimUsage(cleanup, `WITH released AS (
+		return db.refundClaimUsage(cleanup, account, `WITH released AS (
             DELETE FROM account_ai_request_reservations WHERE user_id=$1 AND reservation_key=$2 AND month=$3 RETURNING user_id,month)
             UPDATE account_monthly_usage m SET ai_requests=ai_requests-1
-            FROM released r WHERE m.user_id=r.user_id AND m.month=r.month`, account, key, month)
+            FROM released r WHERE m.user_id=r.user_id AND m.month=r.month`, key, month)
 	})
 	return commitUsage(ctx, tx)
 }

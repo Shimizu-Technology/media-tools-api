@@ -17,5 +17,9 @@ DROP FUNCTION IF EXISTS enforce_background_job_lease();
 ALTER TABLE audio_transcriptions
     DROP COLUMN IF EXISTS source_revision;
 
+ALTER TABLE account_transcription_usage
+    DROP COLUMN IF EXISTS refund_token;
+
 ALTER TABLE background_jobs
+    DROP COLUMN IF EXISTS revoked_lease_token,
     DROP COLUMN IF EXISTS lease_token;

@@ -707,10 +707,7 @@ func (h *Handler) RetryAudioTranscription(c *gin.Context) {
 			// Older workers stored raw ffmpeg diagnostics under the generic
 			// `failed` stage. Normalize those records when they next reach the
 			// retry boundary so clients stop offering a futile action.
-			at.ProcessingStage = "invalid_source"
-			at.ProcessingProgress = 100
-			at.ErrorMessage = worker.InvalidAudioSourceMessage()
-			if err := h.DB.UpdateAudioTranscription(c.Request.Context(), at); err != nil {
+			if err := h.DB.NormalizeInvalidAudioSource(c.Request.Context(), at.ID, at.ErrorMessage); err != nil {
 				log.Printf("Failed to normalize invalid audio source %s: %v", at.ID, err)
 				c.JSON(http.StatusInternalServerError, models.ErrorResponse{
 					Error:   "database_error",
