@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"testing"
 	"time"
@@ -17,12 +18,15 @@ const workerCurrUTCMonthSQL = `date_trunc('month', NOW() AT TIME ZONE 'UTC')::da
 
 func workerMonthlyUsage(t *testing.T, db *database.DB, userID, monthExpr string) (seconds, aiRequests int64) {
 	t.Helper()
-	err := db.QueryRowContext(context.Background(), `
+	err := db.QueryRowContext(t.Context(), `
 		SELECT COALESCE(transcription_seconds, 0), COALESCE(ai_requests, 0)
 		FROM account_monthly_usage
 		WHERE user_id = $1 AND month = `+monthExpr, userID).Scan(&seconds, &aiRequests)
-	if err != nil {
+	if errors.Is(err, sql.ErrNoRows) {
 		return 0, 0
+	}
+	if err != nil {
+		t.Fatalf("read monthly usage: %v", err)
 	}
 	return seconds, aiRequests
 }
@@ -32,14 +36,18 @@ func workerMonthlyUsage(t *testing.T, db *database.DB, userID, monthExpr string)
 // and automatic title reservations.
 func TestWorkerRestartMonthEndUsageSingleCharge(t *testing.T) {
 	db := backfillDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	userID := uuid.NewString()
 	if _, err := db.ExecContext(ctx, `INSERT INTO users(id, email, password_hash) VALUES($1, $2, 'unused')`, userID, userID+"@month-end.test"); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_, _ = db.ExecContext(context.Background(), `DELETE FROM users WHERE id = $1`, userID)
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := db.ExecContext(cleanup, `DELETE FROM users WHERE id = $1`, userID); err != nil {
+			t.Errorf("clean up month-end fixture: %v", err)
+		}
 	})
 	if err := db.EnsureUsagePolicy(ctx, userID, 5, 2, "", ""); err != nil {
 		t.Fatal(err)
@@ -62,8 +70,14 @@ func TestWorkerRestartMonthEndUsageSingleCharge(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_, _ = db.ExecContext(context.Background(), `DELETE FROM background_jobs WHERE resource_id = $1`, audio.ID)
-		_, _ = db.ExecContext(context.Background(), `DELETE FROM audio_transcriptions WHERE id = $1`, audio.ID)
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := db.ExecContext(cleanup, `DELETE FROM background_jobs WHERE resource_id = $1`, audio.ID); err != nil {
+			t.Errorf("clean up month-end fixture: %v", err)
+		}
+		if _, err := db.ExecContext(cleanup, `DELETE FROM audio_transcriptions WHERE id = $1`, audio.ID); err != nil {
+			t.Errorf("clean up month-end fixture: %v", err)
+		}
 	})
 	if _, err := db.ExecContext(ctx, `UPDATE account_transcription_usage SET month = `+workerPrevUTCMonthSQL+` WHERE user_id = $1 AND resource_id = $2`, userID, audio.ID); err != nil {
 		t.Fatal(err)
@@ -129,7 +143,11 @@ func TestWorkerRestartMonthEndUsageSingleCharge(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_, _ = db.ExecContext(context.Background(), `DELETE FROM background_jobs WHERE id = $1`, summaryJobID)
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := db.ExecContext(cleanup, `DELETE FROM background_jobs WHERE id = $1`, summaryJobID); err != nil {
+			t.Errorf("clean up month-end fixture: %v", err)
+		}
 	})
 
 	jobA := Job{QueueID: summaryJobID, ID: audio.ID, leaseOwner: poolA.instanceID, leaseToken: sumTokenA}
@@ -158,6 +176,12 @@ func TestWorkerRestartMonthEndUsageSingleCharge(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Move the job's durable period markers along with the artificial ledger dates.
+	if _, err := db.ExecContext(ctx, `UPDATE background_jobs SET payload=jsonb_set(payload,'{usage_months}',
+		(SELECT jsonb_object_agg(k,to_char(`+workerPrevUTCMonthSQL+`,'YYYY-MM-DD'))
+		 FROM jsonb_object_keys(payload->'usage_months') k)) WHERE id=$1`, summaryJobID); err != nil {
+		t.Fatal(err)
+	}
 	// Pool A crashes; Pool B reclaims the same durable audio_summary job in the new UTC month.
 	if err := db.ExpireBackgroundJobLeaseWithLease(ctx, database.JobLease{JobID: summaryJobID, Owner: poolA.instanceID, Token: sumTokenA}); err != nil {
 		t.Fatal(err)
@@ -199,7 +223,11 @@ func TestWorkerRestartMonthEndUsageSingleCharge(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_, _ = db.ExecContext(context.Background(), `DELETE FROM background_jobs WHERE id = $1`, newSummaryJobID)
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := db.ExecContext(cleanup, `DELETE FROM background_jobs WHERE id = $1`, newSummaryJobID); err != nil {
+			t.Errorf("clean up month-end fixture: %v", err)
+		}
 	})
 	newJob := Job{QueueID: newSummaryJobID, ID: audio.ID, leaseOwner: poolB.instanceID, leaseToken: newToken}
 	if err := modelpolicy.ReserveForDispatch(poolB.withJobUsage(ctx, newJob, &userID, nil, "summary"), func() error { return nil }); err != nil {
@@ -210,5 +238,4 @@ func TestWorkerRestartMonthEndUsageSingleCharge(t *testing.T) {
 	if prevAI != 2 || currAI != 1 {
 		t.Fatalf("after genuinely new summary job: prev=%d curr=%d, want prev=2 curr=1", prevAI, currAI)
 	}
-	_ = time.UTC
 }

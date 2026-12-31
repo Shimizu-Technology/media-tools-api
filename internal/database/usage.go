@@ -147,7 +147,8 @@ func (db *DB) applyDuration(ctx context.Context, userID, apiKeyID *string, resou
 		return err
 	}
 	defer tx.Rollback()
-	if err := lockUsageClaim(ctx, tx); err != nil {
+	period, err := lockUsagePeriod(ctx, tx, "speech")
+	if err != nil {
 		return err
 	}
 	var exempt bool
@@ -158,64 +159,68 @@ func (db *DB) applyDuration(ctx context.Context, userID, apiKeyID *string, resou
 	if exempt {
 		return nil
 	}
-	if seconds <= 0 || math.IsNaN(seconds) || math.IsInf(seconds, 0) {
+	if seconds <= 0 || math.IsNaN(seconds) || seconds >= float64(math.MaxInt64) {
 		return ErrMonthlyUsageCap
 	}
-	// Anchor this resource to the UTC month of its first durable usage
-	// reservation (paid row first, otherwise an unreleased provisional row).
-	// Released provisional rows (seconds=0) leave no active reservation, so a
-	// fresh retry after failure starts in the current UTC month without editing
-	// historical totals.
+	// The policy lock serializes admissions, reclaims and refunds. Read the
+	// anchor after obtaining it so we see any reservation the last holder made.
+	// Admission never creates a provisional hold after a paid row. An old
+	// hold next to a paid row is legacy history, not a new job's reservation.
+	// A zeroed provisional row was released and cannot anchor a fresh retry.
 	var month time.Time
-	var previous int64
+	var previous, used int64
 	var paid bool
 	err = tx.QueryRowContext(ctx, `
-		SELECT month, seconds, NOT provisional
-		FROM account_transcription_usage
-		WHERE user_id=$1 AND resource_id=$2
-		  AND (NOT provisional OR seconds>0)
-		ORDER BY provisional ASC, month ASC
-		LIMIT 1`, account, resourceID).Scan(&month, &previous, &paid)
-	if errors.Is(err, sql.ErrNoRows) {
-		if err := tx.GetContext(ctx, &month, `SELECT date_trunc('month', NOW() AT TIME ZONE 'UTC')::date`); err != nil {
-			return err
-		}
-		previous = 0
-		paid = false
-	} else if err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO account_monthly_usage(user_id,month) VALUES($1,$2) ON CONFLICT DO NOTHING`, account, month); err != nil {
-		return err
-	}
-	var used int64
-	if err := tx.GetContext(ctx, &used, `SELECT transcription_seconds FROM account_monthly_usage WHERE user_id=$1 AND month=$2 FOR UPDATE`, account, month); err != nil {
+		WITH ledger AS (
+			SELECT month, seconds, NOT provisional AS paid
+			FROM account_transcription_usage
+			WHERE user_id=$1 AND resource_id=$2 AND (NOT provisional OR seconds>0)
+		), anchor AS (
+			SELECT * FROM ledger
+			WHERE CASE
+				WHEN $3::date IS NOT NULL THEN month=$3::date
+				WHEN paid THEN month>=COALESCE($4::date,date_trunc('month',NOW() AT TIME ZONE 'UTC')::date)
+				ELSE NOT EXISTS(SELECT 1 FROM ledger WHERE paid)
+			END
+			ORDER BY month LIMIT 1
+		), period AS (
+			SELECT COALESCE($3::date,(SELECT month FROM anchor), date_trunc('month',NOW() AT TIME ZONE 'UTC')::date) AS month
+		)
+		SELECT p.month, COALESCE(a.seconds,0), COALESCE(a.paid,FALSE), COALESCE(m.transcription_seconds,0)
+		FROM period p LEFT JOIN anchor a USING(month)
+		LEFT JOIN account_monthly_usage m ON m.user_id=$1 AND m.month=p.month`,
+		account, resourceID, period.month, period.started).Scan(&month, &previous, &paid, &used)
+	if err != nil {
 		return err
 	}
 	amount := int64(math.Ceil(seconds))
-	if used-previous+amount > limit {
+	// Subtract before adding to keep even a very large probe from wrapping.
+	if used < previous || used-previous > limit-amount {
 		return ErrMonthlyUsageCap
 	}
 	if preview {
 		return tx.Rollback()
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE account_monthly_usage SET transcription_seconds=$3 WHERE user_id=$1 AND month=$2`, account, month, used-previous+amount); err != nil {
-		return err
-	}
-	// A new or provisional-upgraded charge has one reference. Reusing a paid
-	// charge for another attempt must protect it from a late refusal by the
-	// original worker.
 	if paid {
+		// A repeat can observe a different duration. Only count its dispatch
+		// reference, never reprice an already metered call on a later probe.
 		if _, err := tx.ExecContext(ctx, `UPDATE account_transcription_usage
-			SET seconds=$4, provisional=FALSE, unrefused_attempts=unrefused_attempts+1
-			WHERE user_id=$1 AND resource_id=$2 AND month=$3`, account, resourceID, month, amount); err != nil {
+			SET unrefused_attempts=unrefused_attempts+1
+			WHERE user_id=$1 AND resource_id=$2 AND month=$3`, account, resourceID, month); err != nil {
 			return err
 		}
 	} else {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO account_transcription_usage(user_id,resource_id,month,seconds,provisional,unrefused_attempts)
+		// Replace only the provisional amount. Keep both ledger writes atomic
+		// and avoid a separate database round trip for the monthly total.
+		if _, err := tx.ExecContext(ctx, `WITH charge AS (
+			INSERT INTO account_transcription_usage(user_id,resource_id,month,seconds,provisional,unrefused_attempts)
 			VALUES($1,$2,$3,$4,FALSE,1)
 			ON CONFLICT(user_id,resource_id,month) DO UPDATE
-			SET seconds=EXCLUDED.seconds, provisional=FALSE, unrefused_attempts=1`, account, resourceID, month, amount); err != nil {
+			SET seconds=EXCLUDED.seconds, provisional=FALSE, unrefused_attempts=1
+		)
+		INSERT INTO account_monthly_usage(user_id,month,transcription_seconds)
+		VALUES($1,$3,$5) ON CONFLICT(user_id,month) DO UPDATE
+		SET transcription_seconds=EXCLUDED.transcription_seconds`, account, resourceID, month, amount, used-previous+amount); err != nil {
 			return err
 		}
 	}
@@ -235,7 +240,7 @@ func (db *DB) applyDuration(ctx context.Context, userID, apiKeyID *string, resou
 			return err
 		})
 	})
-	return commitUsage(ctx, tx)
+	return period.commit(ctx, tx, month)
 }
 
 // CreateBatchWithTranscripts makes the whole admission atomic. A quota failure
@@ -300,7 +305,8 @@ func (db *DB) ReserveAutomaticAIRequest(ctx context.Context, userID, apiKeyID *s
 		return err
 	}
 	defer tx.Rollback()
-	if err := lockUsageClaim(ctx, tx); err != nil {
+	period, err := lockUsagePeriod(ctx, tx, "automatic:"+key)
+	if err != nil {
 		return err
 	}
 	var exempt bool
@@ -312,32 +318,21 @@ func (db *DB) ReserveAutomaticAIRequest(ctx context.Context, userID, apiKeyID *s
 	if exempt {
 		return nil
 	}
-	// Keep one durable reservation per logical operation across UTC month-end.
-	// Serialized by the account_usage_policies row lock above.
+	// Resolve the original month inside the existing upsert. The policy
+	// lock above serializes first use even on opposite sides of midnight.
 	var month time.Time
 	var attempts int64
-	err = tx.QueryRowContext(ctx, `
-		SELECT month FROM account_ai_request_reservations
-		WHERE user_id=$1 AND reservation_key=$2
-		ORDER BY month ASC
-		LIMIT 1`, account, key).Scan(&month)
-	if err == nil {
-		err = tx.QueryRowContext(ctx, `
-			UPDATE account_ai_request_reservations
-			SET unrefused_attempts=unrefused_attempts+1
-			WHERE user_id=$1 AND reservation_key=$2 AND month=$3
-			RETURNING month, unrefused_attempts`, account, key, month).Scan(&month, &attempts)
-		if err != nil {
-			return err
-		}
-	} else if errors.Is(err, sql.ErrNoRows) {
-		err = tx.QueryRowContext(ctx, `
-			INSERT INTO account_ai_request_reservations(user_id,reservation_key,month,unrefused_attempts)
-			VALUES($1,$2,date_trunc('month',NOW() AT TIME ZONE 'UTC')::date,1)
-			RETURNING month, unrefused_attempts`, account, key).Scan(&month, &attempts)
-		if err != nil {
-			return err
-		}
+	err = tx.QueryRowContext(ctx, `INSERT INTO account_ai_request_reservations(user_id,reservation_key,month)
+		VALUES($1,$2,COALESCE($3::date,
+			(SELECT min(month) FROM account_ai_request_reservations WHERE user_id=$1 AND reservation_key=$2),
+			date_trunc('month',NOW() AT TIME ZONE 'UTC')::date))
+		ON CONFLICT(user_id,reservation_key,month) DO UPDATE
+		SET unrefused_attempts=account_ai_request_reservations.unrefused_attempts+1
+		RETURNING month,unrefused_attempts`, account, key, period.month).Scan(&month, &attempts)
+	if err != nil {
+		return err
+	}
+	if attempts == 1 {
 		var count int64
 		err = tx.QueryRowContext(ctx, `INSERT INTO account_monthly_usage(user_id,month,ai_requests)
 			VALUES($1,$2,1) ON CONFLICT(user_id,month) DO UPDATE
@@ -349,8 +344,6 @@ func (db *DB) ReserveAutomaticAIRequest(ctx context.Context, userID, apiKeyID *s
 		if err != nil {
 			return err
 		}
-	} else {
-		return err
 	}
 	modelpolicy.OnRefusal(ctx, func(cleanup context.Context) error {
 		return db.withAccountUsageTx(cleanup, account, func(tx *sqlx.Tx) error {
@@ -367,5 +360,5 @@ func (db *DB) ReserveAutomaticAIRequest(ctx context.Context, userID, apiKeyID *s
 			return err
 		})
 	})
-	return commitUsage(ctx, tx)
+	return period.commit(ctx, tx, month)
 }
