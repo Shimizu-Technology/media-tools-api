@@ -702,3 +702,72 @@ func TestTiedTimingKeepsDirectMatchesAndUnrelatedOmissions(t *testing.T) {
 		t.Fatalf("missing third turn must still disqualify: %+v", s)
 	}
 }
+
+func TestPartlyRecognizedAdjacentTurnWithTiedSpeakers(t *testing.T) {
+	a := Excerpt{End: 10, Speaker: "A", Text: "one two three four"}
+	b := Excerpt{End: 10, Speaker: "B", Text: "hafa adai"}
+	next := Excerpt{Start: 10, End: 12, Speaker: "A", Text: "five six seven eight"}
+	for _, turns := range [][]Excerpt{{a, b, next}, {next, b, a}, {b, a, next}} {
+		ref := Reference{DurationSec: 12, Speakers: 2, Excerpts: turns}
+		for _, separate := range []bool{false, true} {
+			for _, timed := range []bool{false, true} {
+				segs := []Segment{{End: 10, Text: a.Text}}
+				if separate {
+					segs = append(segs, Segment{End: 10, Text: b.Text})
+				}
+				merged := Segment{End: 12, Text: "hoffa a day five six sevan ate"}
+				if timed {
+					starts := []float64{1, 4, 8, 10, 10.5, 11, 11.5}
+					for i, w := range strings.Fields(merged.Text) {
+						merged.Words = append(merged.Words, Word{W: w, Start: starts[i]})
+					}
+				}
+				h := Hypothesis{Segments: append(segs, merged)}
+				s := ScoreSample(ref, h, Capabilities{}, testScoring)
+				if s.HiddenOmission != 0 || len(s.Disqualify) != 0 || s.WER == 0 || s.OverlapUnclear != (!timed || !separate) {
+					t.Errorf("separate=%v timed=%v hidden=%d unclear=%v WER=%v disqualified=%v", separate, timed, s.HiddenOmission, s.OverlapUnclear, s.WER, s.Disqualify)
+				}
+				counts, _, _ := allocateCoverage(turns, extractSpeechUnits(h), nil)
+				want := 2
+				if timed {
+					want = 4
+				}
+				if n := counts[slices.IndexFunc(turns, func(e Excerpt) bool { return e.Start == 10 })]; n != want {
+					t.Errorf("timed=%v assigned %d words to adjacent speaker, want %d", timed, n, want)
+				}
+			}
+		}
+	}
+}
+
+func TestAdjacentTurnEquidistantWithTiedSpeakers(t *testing.T) {
+	ref := Reference{DurationSec: 20, Speakers: 3, Excerpts: []Excerpt{
+		{End: 10, Speaker: "A", Text: "one two"},
+		{Start: 10, End: 20, Speaker: "B", Text: "three four"},
+		{Start: 10, End: 20, Speaker: "C", Text: "five six"},
+	}}
+	h := Hypothesis{Segments: []Segment{{End: 20, Text: "wun too tree for fife sicks"}}}
+	s := ScoreSample(ref, h, Capabilities{}, testScoring)
+	if !s.OverlapUnclear || s.HiddenOmission != 0 || len(s.Disqualify) > 0 {
+		t.Fatalf("equally plausible adjacent turn must be reviewed: %+v", s)
+	}
+}
+
+func TestLongAdjacentTurnCannotWinByDurationAlone(t *testing.T) {
+	a := Excerpt{End: 4, Speaker: "A", Text: "one two three four"}
+	b := Excerpt{End: 4, Speaker: "B", Text: "hafa adai"}
+	next := Excerpt{Start: 4, End: 12, Speaker: "A", Text: "five six seven eight"}
+	for _, turns := range [][]Excerpt{{a, b, next}, {next, b, a}} {
+		ref := Reference{DurationSec: 12, Speakers: 2, Excerpts: turns}
+		h := Hypothesis{Segments: []Segment{{End: 4, Text: a.Text}, {End: 12, Text: "hoffa a day five six seven eight"}}}
+		s := ScoreSample(ref, h, Capabilities{}, testScoring)
+		if !s.OverlapUnclear || s.HiddenOmission != 0 || len(s.Disqualify) > 0 {
+			t.Errorf("merged segment must leave the interjection unclear: %+v", s)
+		}
+		h.Segments = []Segment{{End: 4, Text: a.Text}, {End: 4, Text: b.Text}, {End: 12, Text: "hoffa a day"}}
+		s = ScoreSample(ref, h, Capabilities{}, testScoring)
+		if !s.OverlapUnclear || s.Categories[CatReliable] >= 100 {
+			t.Errorf("unmatched words cannot prove the longer turn: %+v", s)
+		}
+	}
+}
