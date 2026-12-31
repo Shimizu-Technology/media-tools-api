@@ -1061,6 +1061,17 @@ func (p *Pool) processTranscript(job Job) error {
 	return nil
 }
 
+// A worker may have saved a terminal result but exited before closing the
+// queue row. Only a reservation that never reached dispatch is still present.
+// Finish through FailBackgroundJob so the refund is atomic with queue closure.
+// Its conditional resource update leaves the existing result and reason intact.
+func finishSkippedSummary(pending json.RawMessage) error {
+	if len(pending) > 0 {
+		return errors.New("summary ended before provider dispatch")
+	}
+	return nil
+}
+
 // processSummary handles AI summary generation jobs.
 func (p *Pool) processSummary(job Job) error {
 	ctx := p.ctx
@@ -1076,7 +1087,7 @@ func (p *Pool) processSummary(job Job) error {
 		return fmt.Errorf("summary job not found: %w", err)
 	}
 	if s.Status == models.StatusCompleted || s.Status == models.StatusFailed {
-		return nil
+		return finishSkippedSummary(payload.PendingUsage)
 	}
 	s.Status = models.StatusProcessing
 	s.ErrorMessage = ""
@@ -1176,11 +1187,11 @@ func (p *Pool) processAudioSummary(job Job) error {
 		if payload.Automatic && payload.TitleSource != "" {
 			payload.TitleOnly = true
 		} else {
-			return nil
+			return finishSkippedSummary(payload.PendingUsage)
 		}
 	}
 	if !payload.Automatic && at.SummaryStatus == "failed" {
-		return nil
+		return finishSkippedSummary(payload.PendingUsage)
 	}
 	if at.Status != "completed" || strings.TrimSpace(at.TranscriptText) == "" {
 		return fmt.Errorf("audio transcription is not ready for summarization")

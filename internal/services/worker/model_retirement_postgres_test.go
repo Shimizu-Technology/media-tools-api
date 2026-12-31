@@ -139,7 +139,8 @@ func TestModelRetirementSummaryAdmissionAcrossRollout(t *testing.T) {
 		return nil, context.Canceled
 	})
 	t.Cleanup(func() { http.DefaultTransport = original })
-	for _, legacy := range []bool{true, false} {
+	for _, scenario := range []string{"legacy", "guarded", "interrupted"} {
+		legacy := scenario == "legacy"
 		if legacy {
 			// The original writer relied on the database trigger's bare payload.
 			if _, err := db.ExecContext(ctx, `UPDATE audio_transcriptions SET summary_status='pending' WHERE id=$1`, id); err != nil {
@@ -172,6 +173,14 @@ func TestModelRetirementSummaryAdmissionAcrossRollout(t *testing.T) {
 			lease_expires_at=NOW()+INTERVAL '1 minute',attempts=1 WHERE resource_id=$1 AND job_type='audio_summary' AND status='queued' RETURNING *`, id, pool.instanceID); err != nil {
 			t.Fatal(err)
 		}
+		if scenario == "interrupted" {
+			// The previous worker saved the visible refusal, then exited before
+			// marking the queue row failed and releasing its reservation.
+			if _, err := db.ExecContext(ctx, `UPDATE audio_transcriptions SET summary_status='failed',
+                summary_error_message='Service unavailable' WHERE id=$1`, id); err != nil {
+				t.Fatal(err)
+			}
+		}
 		pool.runClaimedJob(0, &claimed)
 		saved, err := db.GetAudioTranscription(ctx, id)
 		if err != nil || saved.SummaryStatus != "failed" || saved.SummaryText != "Earlier summary" || !strings.Contains(saved.SummaryErrorMessage, "unavailable") {
@@ -179,7 +188,7 @@ func TestModelRetirementSummaryAdmissionAcrossRollout(t *testing.T) {
 		}
 		usage, err := db.AccountUsage(ctx, user)
 		if err != nil || usage.AIRequests != 1 {
-			t.Fatalf("legacy=%t: changed historical usage: %+v, %v", legacy, usage, err)
+			t.Fatalf("scenario=%s: changed historical usage: %+v, %v", scenario, usage, err)
 		}
 	}
 }

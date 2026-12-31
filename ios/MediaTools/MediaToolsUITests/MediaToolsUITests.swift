@@ -1421,6 +1421,31 @@ final class MediaToolsUITests: XCTestCase {
         )
     }
 
+    func testSavedAudioPlaysDuringSpeechOutageAndRetryClearsTheNotice() {
+        let app = XCUIApplication()
+        app.launchArguments = signedInFixture + [
+            "-ui-test-rich-content", "-ui-test-notification-route", "-ui-test-reset-recordings",
+            "-ui-test-ai-consent", "-ui-test-playable-audio", "-ui-test-speech-outage",
+        ]
+        app.launch()
+
+        let reason = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Speech transcription is unavailable")).firstMatch
+        XCTAssertTrue(reason.waitForExistence(timeout: 12))
+        let play = app.buttons["Play"]
+        guard play.waitForExistence(timeout: 5) else { return XCTFail("Missing saved audio") }
+        play.tap()
+        let pause = app.buttons["Pause"].firstMatch
+        XCTAssertTrue(pause.waitForExistence(timeout: 5))
+        pause.tap()
+
+        let retry = app.buttons["Retry Transcription"]
+        if !retry.isHittable { app.swipeUp() }
+        retry.tap()
+        XCTAssertTrue(reason.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(retry.exists)
+        XCTAssertTrue(play.exists)
+    }
+
     func testAudioSummaryStylesMatchWhatTheServerAccepts() {
         let app = XCUIApplication()
         app.launchArguments = signedInFixture + [

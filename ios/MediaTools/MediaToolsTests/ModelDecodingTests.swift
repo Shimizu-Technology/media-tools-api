@@ -1557,6 +1557,18 @@ final class ModelDecodingTests: XCTestCase {
         XCTAssertEqual(stopOutcome, .stopped)
     }
 
+    func testSavedRecordingPlaybackDoesNotDependOnTranscriptionSuccess() throws {
+        func playable(_ json: String) throws -> Bool {
+            try APIClient.makeDecoder().decode(AudioTranscription.self, from: Data(json.utf8)).canPlayRecording
+        }
+
+        XCTAssertTrue(try playable(#"{"id":"a","status":"failed","audio_s3_status":"uploaded"}"#))
+        XCTAssertTrue(try playable(#"{"id":"a","status":"processing","audio_s3_status":"uploaded"}"#))
+        XCTAssertTrue(try playable(#"{"id":"a","status":"completed"}"#))
+        XCTAssertFalse(try playable(#"{"id":"a","status":"failed","audio_s3_status":"pending"}"#))
+        XCTAssertFalse(try playable(#"{"id":"a","status":"failed"}"#))
+    }
+
     func testAudioProcessingStateDecodesIntoUsefulProgressCopy() throws {
         let data = Data(
             #"{"id":"audio-1","status":"processing","processing_stage":"splitting","processing_progress":35}"#
