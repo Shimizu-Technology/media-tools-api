@@ -41,13 +41,13 @@ import { formatClock, formatDuration, formatItemDate, pluralize } from '../lib/f
 import { notifyLibraryActivityChanged } from '../lib/libraryActivityEvents';
 import { clearLibraryPageCache } from '../lib/libraryPageCache';
 import { addVideoLink } from '../lib/mediaUpload';
-import { evaluateAudioRetry, getPartialCoverage, resolveAudioPlaybackState, type AudioPlaybackState } from '../lib/partialCoverage';
+import { canFetchAudioPlaybackUrl, evaluateAudioRetry, getPartialCoverage, resolveAudioPlaybackState, type AudioPlaybackState } from '../lib/partialCoverage';
 import { parseKeyPoints } from '../lib/summaries';
 import { activeSegmentId } from '../lib/waveform';
 import { useAIProcessingConsent } from '../contexts/useAIProcessingConsent';
 import { AddToCollectionModal } from '../components/AddToCollectionModal';
 import { ChatPanel } from '../components/ChatPanel';
-import { AudioPlayer, type PlayerHandle } from '../components/item/AudioPlayer';
+import { AudioPlayer, type AudioExpiredResult, type PlayerHandle } from '../components/item/AudioPlayer';
 import { SummarySection, type SummaryView } from '../components/item/SummarySection';
 import { TranscriptSection } from '../components/item/TranscriptSection';
 import { Menu, type MenuItem } from '../components/ui/Menu';
@@ -111,7 +111,16 @@ export function ItemDetailPage() {
   const backLabel = (location.state as { from?: string } | null)?.from ?? 'Library';
   const [searchParams, setSearchParams] = useSearchParams();
   const { requestConsent } = useAIProcessingConsent();
-  const [item, setItem] = useState<DetailItem | null>(null);
+  const routeKey = itemId && validType ? `${type}:${itemId}` : '';
+  const [itemState, setItemState] = useState<{ key: string; item: DetailItem } | null>(null);
+  const item = itemState && itemState.key === routeKey ? itemState.item : null;
+  const setItem = useCallback((next: DetailItem | null) => {
+    if (!next || !routeKey) {
+      setItemState(null);
+      return;
+    }
+    setItemState({ key: routeKey, item: next });
+  }, [routeKey]);
   const [loadError, setLoadError] = useState('');
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
@@ -133,39 +142,63 @@ export function ItemDetailPage() {
   const [dialog, setDialog] = useState<'collection' | 'rename' | 'tags' | 'summarize' | 'ask' | 'export' | null>(null);
   const playerRef = useRef<PlayerHandle | null>(null);
   const videoRef = useRef<HTMLIFrameElement | null>(null);
+  const consumedLink = useRef('');
+  const landingRef = useRef<Citation | null>(null);
+  const activeRouteKeyRef = useRef(routeKey);
+  const loadSeqRef = useRef(0);
+  const audioRequestSeqRef = useRef(0);
   const setActiveDialog = useCallback((next: 'collection' | 'rename' | 'tags' | 'summarize' | 'ask' | 'export' | null) => {
     setError('');
     setDialog(next);
   }, []);
 
+  useEffect(() => {
+    activeRouteKeyRef.current = routeKey;
+    loadSeqRef.current += 1;
+    audioRequestSeqRef.current += 1;
+    landingRef.current = null;
+    return () => {
+      loadSeqRef.current += 1;
+      audioRequestSeqRef.current += 1;
+    };
+  }, [routeKey]);
+
   const load = useCallback(async () => {
-    if (!itemId || !validType) return;
+    if (!itemId || !validType || !routeKey) return;
+    const requestKey = routeKey;
+    const seq = ++loadSeqRef.current;
     try {
       const next = type === 'transcript' ? await getTranscript(itemId) : type === 'audio' ? await getAudioTranscription(itemId) : await getPDFExtraction(itemId);
-      setItem(next);
+      if (activeRouteKeyRef.current !== requestKey || loadSeqRef.current !== seq) return;
+      setItemState({ key: requestKey, item: next });
       setLoadError('');
     } catch (err) {
+      if (activeRouteKeyRef.current !== requestKey || loadSeqRef.current !== seq) return;
       setLoadError(getErrorMessage(err));
     }
-  }, [itemId, type, validType]);
+  }, [itemId, routeKey, type, validType]);
 
   const loadVideoSummary = useCallback(async () => {
-    if (type !== 'transcript' || !itemId) return;
+    if (type !== 'transcript' || !itemId || !routeKey) return;
+    const requestKey = routeKey;
     try {
       const summaries = await getSummaries(itemId);
+      if (activeRouteKeyRef.current !== requestKey) return;
       setVideoSummaries(summaries);
     } catch {
+      if (activeRouteKeyRef.current !== requestKey) return;
       setVideoSummaries((current) => current ?? []);
     }
-  }, [itemId, type]);
+  }, [itemId, routeKey, type]);
 
   useEffect(() => {
-    queueMicrotask(() => { setItem(null); setLoadError(''); setError(''); setMessage(''); setVideoSummaries(undefined); setShowVideo(false); setTab('summary'); setPlayback({ segment: null, playing: false }); });
+    queueMicrotask(() => { setLoadError(''); setError(''); setMessage(''); setVideoSummaries(undefined); setShowVideo(false); setTab('summary'); setPlayback({ segment: null, playing: false }); });
     void load();
-    if (!itemId || !validType) return;
-    getLibraryPreferences(type, itemId).then(setPreferences).catch(() => undefined);
+    if (!itemId || !validType || !routeKey) return;
+    const requestKey = routeKey;
+    getLibraryPreferences(type, itemId).then((value) => { if (activeRouteKeyRef.current === requestKey) setPreferences(value); }).catch(() => undefined);
     getProcessingPreferences().then((value) => setAutomaticSummaries(value.automatic_summaries)).catch(() => undefined);
-  }, [itemId, load, type, validType]);
+  }, [itemId, load, routeKey, type, validType]);
 
   const status = item?.status ?? '';
   const audio = type === 'audio' ? (item as AudioTranscription | null) : null;
@@ -198,22 +231,34 @@ export function ItemDetailPage() {
 
   // The playback URL is fetched once per recording, not on every refresh of
   // the item, so background polling never resets the player.
-  const playable = type === 'audio'
-    && Boolean(audio)
-    && status !== 'pending'
-    && audio?.audio_s3_status !== 'pending'
-    && audio?.audio_s3_status !== 'not_configured'
-    && audio?.audio_s3_status !== 'failed'
-    && Boolean(audio?.audio_s3_key || audio?.audio_s3_status === 'uploaded');
-  const fetchAudioURL = useCallback(() => {
-    if (!itemId) return;
-    getAudioPlaybackUrl(itemId)
-      .then((result) => {
-        setAudioPlaybackFailed((current) => (current?.id === itemId ? null : current));
-        setAudioSource({ id: itemId, url: result.url });
-      })
-      .catch(() => setAudioSource({ id: itemId, url: '' }));
-  }, [itemId]);
+  const playable = type === 'audio' && canFetchAudioPlaybackUrl(audio);
+  const fetchAudioURL = useCallback(async (): Promise<AudioExpiredResult> => {
+    if (!itemId || type !== 'audio' || !routeKey) return { status: 'aborted' };
+    const targetId = itemId;
+    const targetRouteKey = routeKey;
+    const seq = ++audioRequestSeqRef.current;
+    try {
+      const result = await getAudioPlaybackUrl(targetId);
+      if (activeRouteKeyRef.current !== targetRouteKey || audioRequestSeqRef.current !== seq) {
+        return { status: 'aborted' };
+      }
+      if (!result.url) {
+        setAudioSource({ id: targetId, url: '' });
+        setAudioPlaybackFailed({ id: targetId, failed: true });
+        return { status: 'failed' };
+      }
+      setAudioPlaybackFailed((current) => (current?.id === targetId ? null : current));
+      setAudioSource({ id: targetId, url: result.url });
+      return { status: 'refreshed', url: result.url };
+    } catch {
+      if (activeRouteKeyRef.current !== targetRouteKey || audioRequestSeqRef.current !== seq) {
+        return { status: 'aborted' };
+      }
+      setAudioSource({ id: targetId, url: '' });
+      setAudioPlaybackFailed({ id: targetId, failed: true });
+      return { status: 'failed' };
+    }
+  }, [itemId, routeKey, type]);
   const currentAudio = audioSource && audioSource.id === itemId ? audioSource : null;
   const audioURL = currentAudio?.url ?? '';
   const playbackFailed = Boolean(audioPlaybackFailed && audioPlaybackFailed.id === itemId && audioPlaybackFailed.failed);
@@ -222,7 +267,7 @@ export function ItemDetailPage() {
     [audio, audioURL, currentAudio, playbackFailed],
   );
   const audioUnavailable = audioPlaybackState === 'unavailable';
-  useEffect(() => { if (playable) fetchAudioURL(); }, [fetchAudioURL, playable]);
+  useEffect(() => { if (playable) void fetchAudioURL(); }, [fetchAudioURL, playable]);
 
   const itemActive = isActive(status) || isActive(audio?.summary_status) || isActive(audio?.formatting_status);
   useBackoffRefresh(itemActive, load);
@@ -261,8 +306,6 @@ export function ItemDetailPage() {
   // A deep link (?t= or ?page=) lands once the item is ready and the thing it
   // points at (player, video, page text) exists. It is used up once per item and
   // place, so a second citation to another spot is followed too.
-  const consumedLink = useRef('');
-  const landingRef = useRef<Citation | null>(null);
   const isCurrentItem = Boolean(item && item.id === itemId);
   const hasVideo = type === 'transcript' && Boolean((item as Transcript | null)?.youtube_id);
   useEffect(() => {
@@ -272,7 +315,7 @@ export function ItemDetailPage() {
     if (consumedLink.current === link.key || !item || !isCurrentItem || (!canRead && !isAudioTimeLink)) return;
     const action = deepLinkAction(link, {
       type,
-      audioPlayerReady: Boolean(audioURL) && playerRef.current !== null,
+      audioPlayerReady: Boolean(audioURL) && playerRef.current !== null && audioPlaybackState === 'ready',
       audioUnavailable,
       hasVideo,
       segmentsLoaded,
@@ -287,7 +330,7 @@ export function ItemDetailPage() {
         : { segment_id: 'link', item_type: type, item_id: item.id, page_number: link.target.page };
     }
     setSearchParams({}, { replace: true });
-  }, [audioURL, audioUnavailable, canRead, hasVideo, isCurrentItem, item, itemId, searchParams, segmentsLoaded, setSearchParams, type]);
+  }, [audioPlaybackState, audioURL, audioUnavailable, canRead, hasVideo, isCurrentItem, item, itemId, searchParams, segmentsLoaded, setSearchParams, type]);
 
   useEffect(() => {
     if (!landingRef.current || searchParams.has('t') || searchParams.has('page')) return;
@@ -469,13 +512,18 @@ export function ItemDetailPage() {
         {type === 'audio' && audioURL && (
           <div id="player">
             <AudioPlayer
+              key={itemId}
               src={audioURL}
               fallbackDuration={audio?.duration}
               waveform={audio?.waveform}
               handleRef={playerRef}
               onExpired={fetchAudioURL}
               onTime={onPlaybackTime}
-              onPlaybackError={() => { if (itemId) setAudioPlaybackFailed({ id: itemId, failed: true }); }}
+              onPlaybackError={() => {
+                if (itemId && activeRouteKeyRef.current === routeKey) {
+                  setAudioPlaybackFailed({ id: itemId, failed: true });
+                }
+              }}
             />
           </div>
         )}

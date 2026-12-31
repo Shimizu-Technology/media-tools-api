@@ -184,8 +184,24 @@ export function evaluateAudioRetry(audio: AudioTranscription | null | undefined)
 }
 
 /**
+ * True when the audio item is eligible to request a signed playback URL.
+ * Shared between ItemDetailPage's fetch effect and resolveAudioPlaybackState
+ * so UI loading states and deep links never wait on a URL that will not be fetched.
+ */
+export function canFetchAudioPlaybackUrl(audio: AudioTranscription | null | undefined): boolean {
+  if (!audio) return false;
+  if (audio.status === 'pending') return false;
+  if (audio.audio_s3_status === 'pending' || audio.audio_s3_status === 'not_configured' || audio.audio_s3_status === 'failed') {
+    return false;
+  }
+  return Boolean(audio.audio_s3_key || audio.audio_s3_status === 'uploaded');
+}
+
+/**
  * Resolves playback availability without conflating loading with unavailable
  * or treating missing server duration metadata as unplayable.
+ * Only reports `loading` when polling is active for an in-flight recording
+ * or when a playback URL fetch is actually eligible and still pending.
  */
 export function resolveAudioPlaybackState({
   audio,
@@ -202,10 +218,11 @@ export function resolveAudioPlaybackState({
   if (audio.audio_s3_status === 'not_configured' || audio.audio_s3_status === 'failed') {
     return 'unavailable';
   }
-  if (audio.status === 'pending' || audio.audio_s3_status === 'pending') {
+  const activeRecording = audio.status === 'pending' || audio.status === 'processing';
+  if (audio.status === 'pending' || (activeRecording && audio.audio_s3_status === 'pending')) {
     return 'loading';
   }
-  if (!audio.audio_s3_key && audio.audio_s3_status !== 'uploaded' && !currentAudioUrl) {
+  if (!canFetchAudioPlaybackUrl(audio) && !currentAudioUrl) {
     return 'unavailable';
   }
   if (playbackFailed) return 'unavailable';

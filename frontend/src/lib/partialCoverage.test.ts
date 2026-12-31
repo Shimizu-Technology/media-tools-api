@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { AudioTranscription, LibraryItem } from './api';
 import {
+  canFetchAudioPlaybackUrl,
   canQuickRetryLibraryAudio,
   canonicalTitleForItem,
   evaluateAudioRetry,
@@ -11,6 +12,7 @@ import {
   resolveAudioPlaybackState,
   stripServerPartialDecoration,
 } from './partialCoverage';
+import { deepLinkAction, parseDeepLink } from './deepLink';
 
 const SERVER_DECORATED = '\u2060\u200C[Partial transcript]\u200C\u2060 Board meeting.m4a';
 
@@ -248,5 +250,106 @@ describe('partialCoverage', () => {
         playbackFailed: true,
       }),
     ).toBe('unavailable');
+  });
+
+  it('marks terminal pre-019 pending-storage recordings unavailable while retaining active loading states', () => {
+    const pre019Completed: AudioTranscription = {
+      ...baseAudio,
+      status: 'completed',
+      audio_s3_status: 'pending',
+      audio_s3_key: '',
+    };
+    const pre019Failed: AudioTranscription = {
+      ...baseAudio,
+      status: 'failed',
+      audio_s3_status: 'pending',
+      audio_s3_key: undefined,
+    };
+
+    // Terminal recordings with audio_s3_status='pending' and no key are neither
+    // polled nor eligible for URL fetch, so they must not stall in 'loading' or
+    // leave ?t= deep links waiting forever.
+    expect(canFetchAudioPlaybackUrl(pre019Completed)).toBe(false);
+    expect(
+      resolveAudioPlaybackState({
+        audio: pre019Completed,
+        currentAudioLoaded: false,
+        currentAudioUrl: '',
+      }),
+    ).toBe('unavailable');
+
+    const link = parseDeepLink(new URLSearchParams('t=30'), 'audio', pre019Completed.id)!;
+    expect(
+      deepLinkAction(link, {
+        type: 'audio',
+        audioPlayerReady: false,
+        audioUnavailable: true,
+        hasVideo: false,
+        segmentsLoaded: true,
+      }),
+    ).toBe('skip');
+
+    expect(canFetchAudioPlaybackUrl(pre019Failed)).toBe(false);
+    expect(
+      resolveAudioPlaybackState({
+        audio: pre019Failed,
+        currentAudioLoaded: false,
+        currentAudioUrl: '',
+      }),
+    ).toBe('unavailable');
+
+    // Active recordings that ARE still polling retain the 'loading' state.
+    const activePending: AudioTranscription = {
+      ...baseAudio,
+      status: 'pending',
+      audio_s3_status: 'pending',
+      audio_s3_key: '',
+    };
+    const activeProcessingPendingStorage: AudioTranscription = {
+      ...baseAudio,
+      status: 'processing',
+      audio_s3_status: 'pending',
+      audio_s3_key: '',
+    };
+    const activeProcessingUploaded: AudioTranscription = {
+      ...baseAudio,
+      status: 'processing',
+      audio_s3_status: 'uploaded',
+      audio_s3_key: 'audio/in-progress.m4a',
+    };
+
+    expect(canFetchAudioPlaybackUrl(activePending)).toBe(false);
+    expect(
+      resolveAudioPlaybackState({
+        audio: activePending,
+        currentAudioLoaded: false,
+        currentAudioUrl: '',
+      }),
+    ).toBe('loading');
+
+    expect(canFetchAudioPlaybackUrl(activeProcessingPendingStorage)).toBe(false);
+    expect(
+      resolveAudioPlaybackState({
+        audio: activeProcessingPendingStorage,
+        currentAudioLoaded: false,
+        currentAudioUrl: '',
+      }),
+    ).toBe('loading');
+
+    expect(canFetchAudioPlaybackUrl(activeProcessingUploaded)).toBe(true);
+    expect(
+      resolveAudioPlaybackState({
+        audio: activeProcessingUploaded,
+        currentAudioLoaded: false,
+        currentAudioUrl: '',
+      }),
+    ).toBe('loading');
+    expect(
+      resolveAudioPlaybackState({
+        audio: activeProcessingUploaded,
+        currentAudioLoaded: true,
+        currentAudioUrl: 'https://example.test/in-progress.m4a',
+      }),
+    ).toBe('ready');
   });
 });
