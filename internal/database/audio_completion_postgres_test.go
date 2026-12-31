@@ -116,6 +116,7 @@ func TestQueueAudioTranscriptFormattingInPostgres(t *testing.T) {
 	db := openPostgresIntegrationDB(t)
 	ctx := context.Background()
 	id := insertTestAudio(t, db, "completed")
+	cleanupLeaseFixture(t, db, `DELETE FROM background_jobs WHERE resource_id = $1`, id)
 	if _, err := db.ExecContext(ctx, `UPDATE audio_transcriptions SET transcript_text = 'Ready.' WHERE id = $1`, id); err != nil {
 		t.Fatalf("prepare completed audio: %v", err)
 	}

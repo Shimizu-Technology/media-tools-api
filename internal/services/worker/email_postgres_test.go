@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -150,7 +151,7 @@ func TestFormattingJobsChargeCapAndCannotRequeueWhenCapped(t *testing.T) {
 	if err != nil {
 		t.Fatal("connect local database")
 	}
-	defer db.Close()
+	t.Cleanup(func() { _ = db.Close() })
 	if err = db.RunMigrations("../../../migrations"); err != nil {
 		t.Fatal(err)
 	}
@@ -181,13 +182,20 @@ func TestFormattingJobsChargeCapAndCannotRequeueWhenCapped(t *testing.T) {
 		t.Fatal(err)
 	}
 	var ids []string
+	t.Cleanup(func() {
+		for _, id := range ids {
+			_, _ = db.Exec(`DELETE FROM background_jobs WHERE resource_id=$1`, id)
+			_, _ = db.Exec(`DELETE FROM audio_transcriptions WHERE id=$1`, id)
+		}
+	})
 	for i := 0; i < 2; i++ {
 		var audioID string
 		if err = db.QueryRow(`INSERT INTO audio_transcriptions(filename,original_name,status,transcript_text,formatting_status,user_id) VALUES('quota.m4a','Quota fixture','completed','Synthetic quota fixture.','pending',$1) RETURNING id`, userID).Scan(&audioID); err != nil {
 			t.Fatal(err)
 		}
 		ids = append(ids, audioID)
-		job := Job{ID: audioID, leaseOwner: uuid.NewString()}
+		var closed atomic.Bool
+		job := Job{ID: audioID, leaseOwner: uuid.NewString(), alreadyClosed: &closed}
 		if err = db.QueryRow(`INSERT INTO background_jobs(job_type,resource_id,status,attempts,locked_by,lease_expires_at,priority)
 			VALUES('audio_transcript_formatting',$1,'running',1,$2,NOW()+interval '1 minute',3) RETURNING id,lease_token`, audioID, job.leaseOwner).Scan(&job.QueueID, &job.leaseToken); err != nil {
 			t.Fatal(err)
@@ -195,8 +203,12 @@ func TestFormattingJobsChargeCapAndCannotRequeueWhenCapped(t *testing.T) {
 		if err = pool.processAudioTranscriptFormatting(job); err != nil {
 			t.Fatal(err)
 		}
-		if err = db.CompleteBackgroundJob(context.Background(), job.QueueID, job.leaseOwner); err != nil {
-			t.Fatal(err)
+		if !closed.Load() {
+			t.Fatalf("expected atomic lease close for formatting job %s", job.QueueID)
+		}
+		var jobStatus string
+		if err = db.QueryRow(`SELECT status FROM background_jobs WHERE id=$1`, job.QueueID).Scan(&jobStatus); err != nil || jobStatus != "completed" {
+			t.Fatalf("formatting job status = %q (err=%v), want completed", jobStatus, err)
 		}
 	}
 	usage, err := db.AccountUsage(context.Background(), userID)

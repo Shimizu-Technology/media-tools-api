@@ -39,6 +39,7 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/database"
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
@@ -234,6 +235,11 @@ type Pool struct {
 	nextBackgroundJobWake   func(context.Context) (*time.Time, error)
 	failBackgroundJob       func(context.Context, database.JobLease, string) (database.FailedJobResult, error)
 	failAudioAfterSaveError func(context.Context, database.JobLease, string, string) (*models.AudioTranscription, error)
+	getAudioForFormatting   func(context.Context, string) (*models.AudioTranscription, error)
+	startAudioFormatting    func(context.Context, database.JobLease, string) (bool, error)
+	completeAudioFormatting func(context.Context, database.JobLease, string, string, string, string) error
+	failAudioFormatting     func(context.Context, database.JobLease, string, string) error
+	formatTranscript        func(context.Context, string) (*transcriptformat.Result, error)
 	dispatchOverride        func(Job) error
 	notifyWebhook           func(event string, userID, apiKeyID *string, data interface{})
 	claimRetryInitialDelay  time.Duration
@@ -1042,6 +1048,8 @@ func (p *Pool) runClaimedJob(workerNumber int, claimed *models.BackgroundJob) {
 			failureMessage = summary.PublicErrorMessage(err)
 		case JobAudioTranscription:
 			failureMessage = publicAudioFailureMessage(err)
+		case JobAudioTranscriptFormat:
+			failureMessage = "Paragraph layout could not finish. The original transcript is still available."
 		}
 		if isRetryableError(err) || job.Type == JobAudioWaveform {
 			delay := time.Duration(1<<min(claimed.Attempts, 8)) * time.Second
@@ -2080,12 +2088,45 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 	return nil
 }
 
+func isRetryableLocalFormattingDBError(err error) bool {
+	if err == nil || isLeaseLostError(err) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, transcriptformat.ErrUnsafeRewrite) ||
+		errors.Is(err, transcriptformat.ErrInvalidResponse) ||
+		errors.Is(err, database.ErrAudioFormattingNotActive) {
+		return false
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		if pgErr.ConstraintName == "processing_lease_fence" {
+			return false
+		}
+		return pgErr.Code == "40P01" || pgErr.Code == "40001"
+	}
+	return false
+}
+
+func localFormattingRetryDelay(attempt int) time.Duration {
+	return time.Duration(1<<min(max(attempt, 1), 8)) * time.Second
+}
+
 func (p *Pool) processAudioTranscriptFormatting(job Job) error {
 	ctx := job.context(p.ctx)
 	lease := job.lease()
-	at, err := p.db.GetAudioTranscription(ctx, job.ID)
+	getAudio := p.getAudioForFormatting
+	if getAudio == nil {
+		getAudio = p.db.GetAudioTranscription
+	}
+	at, err := getAudio(ctx, job.ID)
 	if err != nil {
-		return fmt.Errorf("failed to get audio for transcript formatting: %w", err)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		wrapped := fmt.Errorf("failed to get audio for transcript formatting: %w", err)
+		if isRetryableLocalFormattingDBError(wrapped) {
+			return &retryableJobError{err: wrapped, delay: localFormattingRetryDelay(job.claimNumber)}
+		}
+		return wrapped
 	}
 	if at.FormattingStatus == "completed" && strings.TrimSpace(at.FormattedTranscript) != "" {
 		return nil
@@ -2094,21 +2135,44 @@ func (p *Pool) processAudioTranscriptFormatting(job Job) error {
 		return nil
 	}
 
-	started, err := p.db.StartAudioTranscriptFormattingWithLease(ctx, lease, at.ID)
+	startFormatting := p.startAudioFormatting
+	if startFormatting == nil {
+		startFormatting = p.db.StartAudioTranscriptFormattingWithLease
+	}
+	started, err := startFormatting(ctx, lease, at.ID)
 	if err != nil {
+		if isLeaseLostError(err) {
+			return err
+		}
+		if isRetryableLocalFormattingDBError(err) {
+			return &retryableJobError{err: err, delay: localFormattingRetryDelay(job.claimNumber)}
+		}
 		return err
 	}
 	if !started {
 		return nil
 	}
 
-	formatter := p.transcriptFormatter
-	if formatter == nil {
-		formatter = transcriptformat.New()
+	formatFn := p.formatTranscript
+	if formatFn == nil {
+		formatter := p.transcriptFormatter
+		if formatter == nil {
+			formatter = transcriptformat.New()
+		}
+		formatFn = formatter.Format
 	}
+	failFormatting := p.failAudioFormatting
+	if failFormatting == nil {
+		failFormatting = p.db.FailAudioTranscriptFormattingWithLease
+	}
+	completeFormatting := p.completeAudioFormatting
+	if completeFormatting == nil {
+		completeFormatting = p.db.CompleteAudioTranscriptFormattingWithLease
+	}
+
 	// Deterministic local paragraph layout makes zero remote calls and zero AI
 	// reservations, while still respecting lease cancellation on ctx.
-	result, err := formatter.Format(ctx, at.TranscriptText)
+	result, err := formatFn(ctx, at.TranscriptText)
 	if isLeaseLostError(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
@@ -2117,27 +2181,53 @@ func (p *Pool) processAudioTranscriptFormatting(job Job) error {
 		if errors.Is(err, transcriptformat.ErrUnsafeRewrite) {
 			message = "Paragraph layout was skipped because the result did not exactly preserve the original words. The original transcript is still available."
 		}
-		if saveErr := p.db.FailAudioTranscriptFormattingWithLease(ctx, lease, at.ID, message); saveErr != nil {
+		if saveErr := failFormatting(ctx, lease, at.ID, message); saveErr != nil {
 			if isLeaseLostError(saveErr) {
 				return saveErr
 			}
-			return fmt.Errorf("format transcript: %v; save failure: %w", err, saveErr)
+			if errors.Is(saveErr, database.ErrAudioFormattingNotActive) {
+				return nil
+			}
+			wrapped := fmt.Errorf("format transcript: %v; save failure: %w", err, saveErr)
+			if isRetryableLocalFormattingDBError(saveErr) {
+				return &retryableJobError{err: wrapped, delay: localFormattingRetryDelay(job.claimNumber)}
+			}
+			return wrapped
 		}
-		return fmt.Errorf("format transcript: %w", err)
+		job.markClosed()
+		return &jobAlreadyFailedError{err: fmt.Errorf("format transcript: %w", err)}
 	}
-	if strings.TrimSpace(result.Text) == "" {
+	if result == nil || strings.TrimSpace(result.Text) == "" {
 		message := "Paragraph layout could not produce saved output. The original transcript is still available."
-		if saveErr := p.db.FailAudioTranscriptFormattingWithLease(ctx, lease, at.ID, message); saveErr != nil {
+		if saveErr := failFormatting(ctx, lease, at.ID, message); saveErr != nil {
 			if isLeaseLostError(saveErr) {
 				return saveErr
 			}
-			return fmt.Errorf("format transcript: empty output; save failure: %w", saveErr)
+			if errors.Is(saveErr, database.ErrAudioFormattingNotActive) {
+				return nil
+			}
+			wrapped := fmt.Errorf("format transcript: empty output; save failure: %w", saveErr)
+			if isRetryableLocalFormattingDBError(saveErr) {
+				return &retryableJobError{err: wrapped, delay: localFormattingRetryDelay(job.claimNumber)}
+			}
+			return wrapped
 		}
-		return fmt.Errorf("format transcript: %w", transcriptformat.ErrInvalidResponse)
+		job.markClosed()
+		return &jobAlreadyFailedError{err: fmt.Errorf("format transcript: %w", transcriptformat.ErrInvalidResponse)}
 	}
-	if err := p.db.CompleteAudioTranscriptFormattingWithLease(ctx, lease, at.ID, result.Text, result.Model, result.Version); err != nil {
+	if err := completeFormatting(ctx, lease, at.ID, result.Text, result.Model, result.Version); err != nil {
+		if isLeaseLostError(err) {
+			return err
+		}
+		if errors.Is(err, database.ErrAudioFormattingNotActive) {
+			return nil
+		}
+		if isRetryableLocalFormattingDBError(err) {
+			return &retryableJobError{err: err, delay: localFormattingRetryDelay(job.claimNumber)}
+		}
 		return err
 	}
+	job.markClosed()
 	log.Printf("✨ Transcript readability formatting completed: %s (model=%s, version=%s)", at.ID, result.Model, result.Version)
 	return nil
 }
