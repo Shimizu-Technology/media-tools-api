@@ -119,7 +119,6 @@ func TestWorkerExpiryReclaimSinglePublicationAndSingleWebhook(t *testing.T) {
 	}
 	defer func() {
 		_, _ = db.ExecContext(context.Background(), `DELETE FROM background_jobs WHERE resource_id = $1`, audioID)
-		_, _ = db.ExecContext(context.Background(), `DELETE FROM media_segments WHERE item_type = 'audio' AND item_id = $1`, audioID)
 		_, _ = db.ExecContext(context.Background(), `DELETE FROM audio_transcriptions WHERE id = $1`, audioID)
 	}()
 
@@ -303,7 +302,6 @@ func checkReplacedAudioWorker(t *testing.T, waitHeartbeat bool) {
 	}
 	defer func() {
 		_, _ = db.ExecContext(context.Background(), `DELETE FROM background_jobs WHERE resource_id = $1`, audioID)
-		_, _ = db.ExecContext(context.Background(), `DELETE FROM media_segments WHERE item_type = 'audio' AND item_id = $1`, audioID)
 		_, _ = db.ExecContext(context.Background(), `DELETE FROM audio_transcriptions WHERE id = $1`, audioID)
 	}()
 

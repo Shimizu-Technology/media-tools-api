@@ -92,7 +92,7 @@ func TestDeleteDirectLocalUploadCleansTrustedSourceAcrossStatesAndProtocols(t *t
 				case "running":
 					if _, err := db.ExecContext(ctx, `
 						UPDATE background_jobs
-						SET status = 'running', attempts = 1, locked_by = 'worker-a',
+						SET status = 'running', attempts = 1, lease_token=gen_random_uuid(), locked_by = 'worker-a',
 						    lease_expires_at = NOW() + interval '5 minutes'
 						WHERE job_type = 'audio_transcription' AND resource_id = $1::uuid`, at.ID); err != nil {
 						t.Fatal(err)

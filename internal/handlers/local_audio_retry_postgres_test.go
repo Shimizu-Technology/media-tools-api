@@ -150,7 +150,7 @@ func TestLocalAudioRetryLifecyclePostgres(t *testing.T) {
 			}
 			defer tx.Rollback()
 			var token string
-			if err := tx.GetContext(ctx, &token, `UPDATE background_jobs SET status='running',
+			if err := tx.GetContext(ctx, &token, `UPDATE background_jobs SET status='running', lease_token=gen_random_uuid(),
 				attempts=1, locked_by='local-fixture', lease_expires_at=NOW()+INTERVAL '1 minute'
 				WHERE job_type='audio_transcription' AND resource_id=$1 AND status='queued'
 				RETURNING lease_token`, created.ID); err != nil {

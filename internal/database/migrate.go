@@ -19,6 +19,7 @@ import (
 	"github.com/golang-migrate/migrate/v4"
 	"github.com/golang-migrate/migrate/v4/database/postgres"
 	_ "github.com/golang-migrate/migrate/v4/source/file" // File source driver
+	"github.com/jmoiron/sqlx"
 )
 
 // Render briefly overlaps old and new instances during a zero-downtime deploy.
@@ -64,6 +65,15 @@ func (db *DB) RunMigrations(migrationsPath string) error {
 		)
 	}
 
+	// Check before golang-migrate marks 061 dirty. The migration repeats
+	// this check under lock in case an old worker claimed a local file
+	// after preflight. An expired lease does not cancel a deferred unlink.
+	if tableExists && !dirty && currentVersion == 60 && latestVersion >= 61 {
+		if err := checkLocalAudioDrain(ctx, db); err != nil {
+			return err
+		}
+	}
+
 	// Create a postgres driver instance for golang-migrate
 	driver, err := postgres.WithInstance(db.DB.DB, &postgres.Config{})
 	if err != nil {
@@ -94,6 +104,22 @@ func (db *DB) RunMigrations(migrationsPath string) error {
 		log.Printf("📦 Database: migrated to version %d (dirty: %v)", version, dirty)
 	}
 
+	return nil
+}
+
+func checkLocalAudioDrain(ctx context.Context, q sqlx.QueryerContext) error {
+	var runningLocal bool
+	if err := sqlx.GetContext(ctx, q, &runningLocal, `SELECT EXISTS (
+			SELECT FROM background_jobs
+			WHERE status='running' AND job_type='audio_transcription'
+			  AND COALESCE(payload->>'temp_file_path', '') <> ''
+			  AND COALESCE(payload->>'audio_s3_key', '') = ''
+		)`); err != nil {
+		return fmt.Errorf("check local audio workers before migration 061: %w", err)
+	}
+	if runningLocal {
+		return fmt.Errorf("drain local audio workers before migration 061")
+	}
 	return nil
 }
 

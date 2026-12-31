@@ -10,6 +10,21 @@ ALTER TABLE batches ADD COLUMN IF NOT EXISTS completion_claimed BOOLEAN NOT NULL
 ALTER TABLE background_jobs
     ADD COLUMN IF NOT EXISTS lease_token UUID;
 
+-- An old worker may have deferred unlinking a shared input, even if
+-- its lease has expired. Recheck under the ALTER lock after preflight.
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT FROM background_jobs
+        WHERE status = 'running' AND job_type = 'audio_transcription'
+          AND COALESCE(payload->>'temp_file_path', '') <> ''
+          AND COALESCE(payload->>'audio_s3_key', '') = ''
+    ) THEN
+        RAISE EXCEPTION 'drain local audio workers before migration 061';
+    END IF;
+END;
+$$;
+
 -- A pre-061 charge may have reached a provider. Give it one permanent
 -- reference. New provisional durations start at one on first dispatch.
 ALTER TABLE account_transcription_usage
@@ -32,6 +47,18 @@ DECLARE
     lease_expired BOOLEAN := FALSE;
     is_reclaim BOOLEAN := FALSE;
 BEGIN
+    -- Never let a pre-061 worker claim a local file. It would unlink
+    -- the only copy on return, regardless of any later database refusal.
+    IF NEW.status = 'running' AND NEW.job_type = 'audio_transcription'
+       AND COALESCE(NEW.payload->>'temp_file_path', '') <> ''
+       AND COALESCE(NEW.payload->>'audio_s3_key', '') = ''
+       AND (TG_OP = 'INSERT' OR OLD.status <> 'running'
+            OR NEW.attempts > OLD.attempts OR NEW.locked_by IS DISTINCT FROM OLD.locked_by)
+       AND (NEW.lease_token IS NULL OR NEW.lease_token IS NOT DISTINCT FROM OLD.lease_token) THEN
+        RAISE EXCEPTION 'local audio requires a fresh worker lease token'
+            USING ERRCODE = '40001', CONSTRAINT = 'processing_lease_fence';
+    END IF;
+
     -- started_at survives requeue, even when the retry budget is reset.
     -- A queued retry has no authorized writer until its next live claim.
     IF NEW.status = 'running' THEN
@@ -259,7 +286,17 @@ DECLARE
     active_token UUID;
     active_expires_at TIMESTAMPTZ;
 BEGIN
-    IF target_type <> 'audio' OR ctrl = 'delete' THEN
+    -- Parent deletion triggers from 036 also remove their evidence.
+    -- A pre-061 summary has no locked parent and can resume even after
+    -- all jobs and the parent itself have disappeared.
+    IF TG_OP = 'DELETE' AND (ctrl = 'delete' OR pg_trigger_depth() > 1) THEN
+        RETURN OLD;
+    END IF;
+    IF current_setting('app.segment_parent', true) IS DISTINCT FROM (target_type || ':' || target_id::text) THEN
+        RAISE EXCEPTION 'media segment write requires a locked parent'
+            USING ERRCODE = '40001', CONSTRAINT = 'processing_lease_fence';
+    END IF;
+    IF target_type <> 'audio' THEN
         RETURN COALESCE(NEW, OLD);
     END IF;
 

@@ -69,7 +69,7 @@ func testResumedSpeechRefusal(t *testing.T, storageKey string) {
 	// The pending insert must enqueue through the real trigger. Simulate an
 	// older worker stopping after it acquired the job, before any paid work.
 	var legacy database.JobLease
-	if err := db.QueryRowContext(ctx, `UPDATE background_jobs SET status='running', locked_by='legacy-worker', attempts=1,
+	if err := db.QueryRowContext(ctx, `UPDATE background_jobs SET status='running', locked_by='legacy-worker', attempts=1, lease_token=gen_random_uuid(),
 		lease_expires_at=NOW()+INTERVAL '1 minute'
 		WHERE job_type='audio_transcription' AND resource_id=$1 RETURNING id,locked_by,lease_token`, id).Scan(
 		&legacy.JobID, &legacy.Owner, &legacy.Token); err != nil {
@@ -88,7 +88,7 @@ func testResumedSpeechRefusal(t *testing.T, storageKey string) {
 	// Other package tests may have left eligible jobs in this database.
 	// Reclaim only this fixture, without mutating their leases or priority.
 	var claimed models.BackgroundJob
-	if err := db.GetContext(ctx, &claimed, `UPDATE background_jobs SET locked_by=$2,
+	if err := db.GetContext(ctx, &claimed, `UPDATE background_jobs SET locked_by=$2, lease_token=gen_random_uuid(),
 		lease_expires_at=NOW()+INTERVAL '1 minute', attempts=attempts+1
 		WHERE resource_id=$1 AND job_type='audio_transcription' AND status='running'
 		AND lease_expires_at < NOW() RETURNING *`, id, pool.instanceID); err != nil {

@@ -309,7 +309,6 @@ func TestTerminalLocalAudioSourceCleanupSerializationPostgres(t *testing.T) {
 				t.Fatalf("CreateAudioTranscriptionWithJob(%s): %v", label, err)
 			}
 			cleanupLeaseFixture(t, db, `DELETE FROM background_jobs WHERE resource_id = $1`, at.ID)
-			cleanupLeaseFixture(t, db, `DELETE FROM media_segments WHERE item_type = 'audio' AND item_id = $1`, at.ID)
 			cleanupLeaseFixture(t, db, `DELETE FROM audio_transcriptions WHERE id = $1`, at.ID)
 			return at, tempPath
 		}
@@ -319,7 +318,7 @@ func TestTerminalLocalAudioSourceCleanupSerializationPostgres(t *testing.T) {
 			var job models.BackgroundJob
 			if err := db.GetContext(ctx, &job, `
 				UPDATE background_jobs
-				SET status = 'running', attempts = attempts + 1, locked_by = $2,
+				SET status = 'running', attempts = attempts + 1, lease_token=gen_random_uuid(), locked_by = $2,
 					locked_at = NOW(), lease_expires_at = NOW() + INTERVAL '1 minute'
 				WHERE resource_id = $1::uuid AND job_type = 'audio_transcription' AND status = 'queued'
 				RETURNING `+backgroundJobColumns, audioID, owner); err != nil {

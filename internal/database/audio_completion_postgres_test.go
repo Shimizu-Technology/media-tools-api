@@ -46,7 +46,6 @@ func insertTestAudio(t *testing.T, db *DB, status string) string {
 	t.Cleanup(func() {
 		cleanupQueries := []string{
 			`DELETE FROM background_jobs WHERE resource_id = $1`,
-			`DELETE FROM media_segments WHERE item_type = 'audio' AND item_id = $1`,
 			`DELETE FROM audio_transcriptions WHERE id = $1`,
 		}
 		for _, query := range cleanupQueries {

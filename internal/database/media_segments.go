@@ -91,8 +91,10 @@ func replaceMediaSegmentsTx(ctx context.Context, tx *sqlx.Tx, itemType, itemID s
 	// triggered by chat and summary requests at the same time; without this
 	// transaction-scoped lock both could delete, then collide on ordinal 0.
 	if _, err := tx.ExecContext(ctx,
-		`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,
-		itemType+":"+itemID,
+		// All callers have locked or created the parent in this transaction.
+		// Mark only that item so the trigger can reject older writers.
+		`SELECT pg_advisory_xact_lock(hashtextextended($1, 0)), set_config('app.segment_parent', $1, true)`,
+		itemType+":"+strings.ToLower(itemID),
 	); err != nil {
 		return fmt.Errorf("lock media segment replacement: %w", err)
 	}
