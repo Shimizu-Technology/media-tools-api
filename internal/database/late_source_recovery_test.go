@@ -77,6 +77,7 @@ func TestTrustedLocalAudioSourcePathValidation(t *testing.T) {
 		expected  string
 	}{
 		{"empty", "", validName},
+		{"extra whitespace", validPath + " ", validName},
 		{"relative", validName, validName},
 		{"traversal", filepath.Clean(os.TempDir()) + "/nested/../" + validName, validName},
 		{"nested subdir", nestedPath, validName},
@@ -112,7 +113,11 @@ func TestCleanupTrustedLocalAudioSourcesOnlyRemovesRegularFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cleanupTrustedLocalAudioSources([]string{target, symlink, filepath.Join(os.TempDir(), "missing.wav")})
+	cleanupTrustedLocalAudioSources([]localAudioSource{
+		{Filename: filepath.Base(target), Path: target},
+		{Filename: filepath.Base(symlink), Path: symlink},
+		{Filename: filepath.Base(target), Path: filepath.Join(os.TempDir(), "missing.wav")},
+	})
 
 	if _, err := os.Stat(target); !os.IsNotExist(err) {
 		t.Fatalf("expected trusted target to be removed, stat err = %v", err)

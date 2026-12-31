@@ -133,8 +133,8 @@ func TestBatchCompletionClaimAfterReadAndConcurrentFinishes(t *testing.T) {
 	if err := db.CreateBatch(ctx, &b); err != nil {
 		t.Fatal(err)
 	}
-	defer db.Exec("DELETE FROM batches WHERE id=$1", b.ID)
-	defer db.Exec("DELETE FROM transcripts WHERE batch_id=$1", b.ID)
+	cleanupLeaseFixture(t, db, "DELETE FROM batches WHERE id=$1", b.ID)
+	cleanupLeaseFixture(t, db, "DELETE FROM transcripts WHERE batch_id=$1", b.ID)
 	if _, err := db.ExecContext(ctx, `INSERT INTO transcripts(youtube_id,youtube_url,batch_id,status)
  SELECT left(gen_random_uuid()::text,11),'generated',$1,s FROM (VALUES ('completed'),('failed')) test(s)`, b.ID); err != nil {
 		t.Fatal(err)
@@ -180,8 +180,8 @@ func TestBackfillLeaseAndLegacyEvidenceAfterReclaim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Exec("DELETE FROM backfill_runs WHERE id=$1", run)
-	defer db.Exec("DELETE FROM background_jobs WHERE resource_id=$1", run)
+	cleanupLeaseFixture(t, db, "DELETE FROM backfill_runs WHERE id=$1", run)
+	cleanupLeaseFixture(t, db, "DELETE FROM background_jobs WHERE resource_id=$1", run)
 	claim := func(kind, source string) JobLease {
 		t.Helper()
 		l := JobLease{Owner: "worker-a"}

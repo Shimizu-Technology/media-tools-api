@@ -198,6 +198,21 @@ func (db *DB) RequestAccountDeletionWithReceipt(
 		}
 	}
 
+	// The bulk purge removes the durable job payloads too. Snapshot just
+	// the local uploads owned by this account before dropping those rows.
+	var uploads []localAudioSource
+	if err := tx.SelectContext(ctx, &uploads, `
+		SELECT DISTINCT a.filename, j.payload->>'temp_file_path' AS path
+		FROM delete_audio d
+		JOIN audio_transcriptions a ON a.id = d.id
+		JOIN background_jobs j ON j.resource_id = a.id
+		WHERE j.job_type = 'audio_transcription'
+		  AND COALESCE(a.audio_s3_key, '') = ''
+		  AND COALESCE(j.payload->>'audio_s3_key', '') = ''
+		  AND COALESCE(j.payload->>'temp_file_path', '') <> ''`); err != nil {
+		return nil, fmt.Errorf("collect account local uploads: %w", err)
+	}
+
 	purgeStatements := []string{
 		`DELETE FROM background_jobs WHERE
 			(job_type = 'transcript_extraction' AND resource_id IN (SELECT id FROM delete_transcripts))
@@ -255,6 +270,7 @@ func (db *DB) RequestAccountDeletionWithReceipt(
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit account deletion: %w", err)
 	}
+	cleanupTrustedLocalAudioSources(uploads)
 	return request, nil
 }
 

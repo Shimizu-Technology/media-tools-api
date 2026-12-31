@@ -97,7 +97,11 @@ func TestWorkerExpiryReclaimSinglePublicationAndSingleWebhook(t *testing.T) {
 		RETURNING id`).Scan(&userID); err != nil {
 		t.Fatal(err)
 	}
-	defer db.ExecContext(ctx, `DELETE FROM users WHERE id = $1`, userID)
+	t.Cleanup(func() {
+		if _, err := db.ExecContext(context.Background(), `DELETE FROM users WHERE id = $1`, userID); err != nil {
+			t.Errorf("clean up worker fixture user: %v", err)
+		}
+	})
 
 	wh := registerLeaseTestWebhook(t, db, userID)
 
@@ -185,7 +189,27 @@ func TestWorkerExpiryReclaimSinglePublicationAndSingleWebhook(t *testing.T) {
 		poolA.runClaimedJob(0, &jobA)
 	}()
 
-	<-workerAInProvider
+	// Release the stub even if an assertion fails before the reclaim.
+	defer func() {
+		select {
+		case <-releaseWorkerA:
+		default:
+			close(releaseWorkerA)
+		}
+		poolA.cancel()
+		select {
+		case <-workerADone:
+		case <-time.After(5 * time.Second):
+			t.Error("worker A did not stop after cancellation")
+		}
+	}()
+	select {
+	case <-workerAInProvider:
+	case <-workerADone:
+		t.Fatal("worker A stopped before entering provider")
+	case <-time.After(10 * time.Second):
+		t.Fatal("worker A did not enter provider")
+	}
 
 	// Expire Worker A's lease and let Worker B reclaim the same durable job row.
 	if err := db.ExpireBackgroundJobLeaseWithLease(ctx, database.JobLease{
@@ -209,7 +233,11 @@ func TestWorkerExpiryReclaimSinglePublicationAndSingleWebhook(t *testing.T) {
 
 	// Now release stalled Worker A so it attempts to stitch, publish, and notify.
 	close(releaseWorkerA)
-	<-workerADone
+	select {
+	case <-workerADone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("worker A did not finish after provider release")
+	}
 
 	events := leaseTestEvents(t, db, wh, whSvc, poolA, poolB)
 
@@ -255,7 +283,11 @@ func checkReplacedAudioWorker(t *testing.T, waitHeartbeat bool) {
 		RETURNING id`).Scan(&userID); err != nil {
 		t.Fatal(err)
 	}
-	defer db.ExecContext(ctx, `DELETE FROM users WHERE id = $1`, userID)
+	t.Cleanup(func() {
+		if _, err := db.ExecContext(context.Background(), `DELETE FROM users WHERE id = $1`, userID); err != nil {
+			t.Errorf("clean up worker fixture user: %v", err)
+		}
+	})
 
 	wh := registerLeaseTestWebhook(t, db, userID)
 

@@ -1211,7 +1211,7 @@ func (db *DB) DeleteAudioTranscription(ctx context.Context, id string) error {
 	if err != nil {
 		return fmt.Errorf("failed to delete audio transcription: %w", err)
 	}
-	var localSources []string
+	var localSources []localAudioSource
 	if deleted.AudioS3Key == "" {
 		localSources, err = collectLocalAudioSourcesForDelete(ctx, tx, id, deleted.Filename)
 		if err != nil {

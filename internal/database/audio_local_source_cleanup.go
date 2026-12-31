@@ -36,8 +36,8 @@ func isTrustedLocalAudioFilename(name string) bool {
 		return false
 	}
 	stem := strings.TrimSuffix(name, filepath.Ext(name))
-	_, err := uuid.Parse(stem)
-	return err == nil
+	id, err := uuid.Parse(stem)
+	return err == nil && id.String() == stem
 }
 
 // trustedLocalAudioSourcePath returns the cleaned path only when candidate
@@ -48,7 +48,6 @@ func trustedLocalAudioSourcePath(candidate, expectedFilename string) (string, bo
 	if !isTrustedLocalAudioFilename(expectedFilename) {
 		return "", false
 	}
-	candidate = strings.TrimSpace(candidate)
 	if candidate == "" || !filepath.IsAbs(candidate) {
 		return "", false
 	}
@@ -61,70 +60,45 @@ func trustedLocalAudioSourcePath(candidate, expectedFilename string) (string, bo
 		return "", false
 	}
 	info, err := os.Lstat(cleanCandidate)
-	if err != nil || !info.Mode().IsRegular() {
+	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Printf("Could not inspect local audio source: %v", err)
+		}
+		return "", false
+	}
+	if !info.Mode().IsRegular() {
 		return "", false
 	}
 	return cleanCandidate, true
 }
 
-// collectLocalAudioSourcesForDelete captures exact trusted local upload paths
-// recorded in durable background_jobs rows inside the same deletion transaction.
-// It covers queued, running, and already-stopped jobs for local-only uploads.
-func collectLocalAudioSourcesForDelete(
-	ctx context.Context,
-	tx *sqlx.Tx,
-	audioID, expectedFilename string,
-) ([]string, error) {
-	if !isTrustedLocalAudioFilename(expectedFilename) {
-		return nil, nil
-	}
-	var rawPaths []string
-	if err := tx.SelectContext(ctx, &rawPaths, `
-		SELECT DISTINCT payload->>'temp_file_path'
+type localAudioSource struct {
+	Filename string `db:"filename"`
+	Path     string `db:"path"`
+}
+
+// Include stopped jobs. Stop preserves the source for the recording owner.
+func collectLocalAudioSourcesForDelete(ctx context.Context, tx *sqlx.Tx, audioID, expectedFilename string) ([]localAudioSource, error) {
+	var uploads []localAudioSource
+	err := tx.SelectContext(ctx, &uploads, `
+		SELECT DISTINCT $2::text AS filename, payload->>'temp_file_path' AS path
 		FROM background_jobs
 		WHERE job_type = 'audio_transcription'
 		  AND resource_id = $1::uuid
 		  AND COALESCE(payload->>'audio_s3_key', '') = ''
-		  AND COALESCE(payload->>'temp_file_path', '') <> ''`,
-		audioID,
-	); err != nil {
-		return nil, err
-	}
-	if len(rawPaths) == 0 {
-		return nil, nil
-	}
-	seen := make(map[string]struct{}, len(rawPaths))
-	trusted := make([]string, 0, len(rawPaths))
-	for _, raw := range rawPaths {
-		path, ok := trustedLocalAudioSourcePath(raw, expectedFilename)
+		  AND COALESCE(payload->>'temp_file_path', '') <> ''`, audioID, expectedFilename)
+	return uploads, err
+}
+
+// Only inspect or remove files after the authorized deletion has committed.
+func cleanupTrustedLocalAudioSources(uploads []localAudioSource) {
+	for _, upload := range uploads {
+		path, ok := trustedLocalAudioSourcePath(upload.Path, upload.Filename)
 		if !ok {
 			continue
 		}
-		if _, dup := seen[path]; dup {
-			continue
-		}
-		seen[path] = struct{}{}
-		trusted = append(trusted, path)
-	}
-	return trusted, nil
-}
-
-// cleanupTrustedLocalAudioSources removes previously validated local upload
-// files after the authorized deletion transaction has committed.
-func cleanupTrustedLocalAudioSources(paths []string) {
-	for _, path := range paths {
-		info, err := os.Lstat(path)
-		if err != nil {
-			if !os.IsNotExist(err) {
-				log.Printf("Warning: failed to inspect local audio source %s: %v", path, err)
-			}
-			continue
-		}
-		if !info.Mode().IsRegular() {
-			continue
-		}
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-			log.Printf("Warning: failed to remove local audio source %s: %v", path, err)
+			log.Printf("Could not remove local audio source: %v", err)
 		}
 	}
 }

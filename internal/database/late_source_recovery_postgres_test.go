@@ -51,7 +51,7 @@ func TestDeleteDirectLocalUploadCleansTrustedSourceAcrossStatesAndProtocols(t *t
 			if _, err := db.ExecContext(ctx, `INSERT INTO users(id, email, password_hash) VALUES($1, $2, 'unused')`, u, u+"@example.invalid"); err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _, _ = db.ExecContext(context.Background(), `DELETE FROM users WHERE id = $1`, u) })
+			cleanupLeaseFixture(t, db, `DELETE FROM users WHERE id = $1`, u)
 		}
 
 		for _, tc := range []struct {
@@ -85,10 +85,8 @@ func TestDeleteDirectLocalUploadCleansTrustedSourceAcrossStatesAndProtocols(t *t
 				if err := db.CreateAudioTranscriptionWithJob(ctx, at, tempPath); err != nil {
 					t.Fatalf("CreateAudioTranscriptionWithJob: %v", err)
 				}
-				t.Cleanup(func() {
-					_, _ = db.ExecContext(context.Background(), `DELETE FROM audio_transcriptions WHERE id = $1`, at.ID)
-					_, _ = db.ExecContext(context.Background(), `DELETE FROM background_jobs WHERE resource_id = $1`, at.ID)
-				})
+				cleanupLeaseFixture(t, db, `DELETE FROM background_jobs WHERE resource_id = $1`, at.ID)
+				cleanupLeaseFixture(t, db, `DELETE FROM audio_transcriptions WHERE id = $1`, at.ID)
 
 				switch tc.state {
 				case "running":
@@ -145,7 +143,7 @@ func TestDeleteAudioNeverRemovesUntrustedDBPath(t *testing.T) {
 		if _, err := db.ExecContext(ctx, `INSERT INTO users(id, email, password_hash) VALUES($1, $2, 'unused')`, ownerID, ownerID+"@example.invalid"); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _, _ = db.ExecContext(context.Background(), `DELETE FROM users WHERE id = $1`, ownerID) })
+		cleanupLeaseFixture(t, db, `DELETE FROM users WHERE id = $1`, ownerID)
 
 		outsidePath := filepath.Join(t.TempDir(), "do-not-delete.wav")
 		if err := os.WriteFile(outsidePath, []byte("protected"), 0o600); err != nil {
@@ -164,10 +162,8 @@ func TestDeleteAudioNeverRemovesUntrustedDBPath(t *testing.T) {
 		if err := db.CreateAudioTranscriptionWithJob(ctx, at, outsidePath); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() {
-			_, _ = db.ExecContext(context.Background(), `DELETE FROM audio_transcriptions WHERE id = $1`, at.ID)
-			_, _ = db.ExecContext(context.Background(), `DELETE FROM background_jobs WHERE resource_id = $1`, at.ID)
-		})
+		cleanupLeaseFixture(t, db, `DELETE FROM background_jobs WHERE resource_id = $1`, at.ID)
+		cleanupLeaseFixture(t, db, `DELETE FROM audio_transcriptions WHERE id = $1`, at.ID)
 
 		if err := db.DeleteAudioTranscriptionForActor(ctx, at.ID, &ownerID, nil); err != nil {
 			t.Fatalf("DeleteAudioTranscriptionForActor: %v", err)
@@ -185,7 +181,7 @@ func TestEnqueueAndEnsureNeverResurrectStoppedOrDeletedAndPreserveLocalPayload(t
 		if _, err := db.ExecContext(ctx, `INSERT INTO users(id, email, password_hash) VALUES($1, $2, 'unused')`, ownerID, ownerID+"@example.invalid"); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _, _ = db.ExecContext(context.Background(), `DELETE FROM users WHERE id = $1`, ownerID) })
+		cleanupLeaseFixture(t, db, `DELETE FROM users WHERE id = $1`, ownerID)
 
 		// 1. Preserve durable local temp_file_path across EnsureBackgroundJob and EnqueueBackgroundJob.
 		storedFilename := uuid.NewString() + ".wav"
@@ -201,10 +197,8 @@ func TestEnqueueAndEnsureNeverResurrectStoppedOrDeletedAndPreserveLocalPayload(t
 		if err := db.CreateAudioTranscriptionWithJob(ctx, at, localPath); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() {
-			_, _ = db.ExecContext(context.Background(), `DELETE FROM audio_transcriptions WHERE id = $1`, at.ID)
-			_, _ = db.ExecContext(context.Background(), `DELETE FROM background_jobs WHERE resource_id = $1`, at.ID)
-		})
+		cleanupLeaseFixture(t, db, `DELETE FROM background_jobs WHERE resource_id = $1`, at.ID)
+		cleanupLeaseFixture(t, db, `DELETE FROM audio_transcriptions WHERE id = $1`, at.ID)
 
 		recoveryPayload, _ := json.Marshal(map[string]string{
 			"audio_id":      at.ID,
@@ -271,10 +265,8 @@ func TestEnqueueAndEnsureNeverResurrectStoppedOrDeletedAndPreserveLocalPayload(t
 		if err := db.CreateTranscript(ctx, legacyTranscript); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() {
-			_, _ = db.ExecContext(context.Background(), `DELETE FROM transcripts WHERE id = $1`, legacyTranscript.ID)
-			_, _ = db.ExecContext(context.Background(), `DELETE FROM background_jobs WHERE resource_id = $1`, legacyTranscript.ID)
-		})
+		cleanupLeaseFixture(t, db, `DELETE FROM background_jobs WHERE resource_id = $1`, legacyTranscript.ID)
+		cleanupLeaseFixture(t, db, `DELETE FROM transcripts WHERE id = $1`, legacyTranscript.ID)
 		// Delete trigger-created row to simulate a legacy pre-outbox pending record.
 		if _, err := db.ExecContext(ctx, `DELETE FROM background_jobs WHERE resource_id = $1::uuid`, legacyTranscript.ID); err != nil {
 			t.Fatal(err)
@@ -298,12 +290,13 @@ func TestEnqueueAndEnsureNeverResurrectStoppedOrDeletedAndPreserveLocalPayload(t
 
 func TestEnsureBackgroundJobSerializesAgainstConcurrentDelete(t *testing.T) {
 	forEachPostgresProtocol(t, func(t *testing.T, db *DB) {
-		ctx := context.Background()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
 		ownerID := uuid.NewString()
 		if _, err := db.ExecContext(ctx, `INSERT INTO users(id, email, password_hash) VALUES($1, $2, 'unused')`, ownerID, ownerID+"@example.invalid"); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _, _ = db.ExecContext(context.Background(), `DELETE FROM users WHERE id = $1`, ownerID) })
+		cleanupLeaseFixture(t, db, `DELETE FROM users WHERE id = $1`, ownerID)
 
 		at := &models.AudioTranscription{
 			Filename:      uuid.NewString() + ".wav",
@@ -317,10 +310,8 @@ func TestEnsureBackgroundJobSerializesAgainstConcurrentDelete(t *testing.T) {
 		if err := db.CreateAudioTranscriptionWithJob(ctx, at, ""); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() {
-			_, _ = db.ExecContext(context.Background(), `DELETE FROM audio_transcriptions WHERE id = $1`, at.ID)
-			_, _ = db.ExecContext(context.Background(), `DELETE FROM background_jobs WHERE resource_id = $1`, at.ID)
-		})
+		cleanupLeaseFixture(t, db, `DELETE FROM background_jobs WHERE resource_id = $1`, at.ID)
+		cleanupLeaseFixture(t, db, `DELETE FROM audio_transcriptions WHERE id = $1`, at.ID)
 		// Remove initial job to simulate a legacy row being recovered right as Delete locks it.
 		if _, err := db.ExecContext(ctx, `DELETE FROM background_jobs WHERE resource_id = $1::uuid`, at.ID); err != nil {
 			t.Fatal(err)

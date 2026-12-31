@@ -3,12 +3,18 @@ package database
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/Shimizu-Technology/media-tools-api/internal/models"
 )
 
 func TestRequestAccountDeletionPurgesOwnedDataAndQueuesCleanup(t *testing.T) {
@@ -80,7 +86,48 @@ func TestRequestAccountDeletionPurgesOwnedDataAndQueuesCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// A pending direct upload can be owned through an API key. Account
+	// deletion purges its queue row, so no later worker can remove the file.
+	t.Setenv("TMPDIR", t.TempDir())
+	name := uuid.NewString() + ".wav"
+	path := filepath.Join(os.TempDir(), name)
+	if err := os.WriteFile(path, []byte("synthetic local upload"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	local := &models.AudioTranscription{
+		Filename: name, OriginalName: "memo.wav", Status: "pending",
+		AudioS3Status: "not_configured", APIKeyID: &apiKeyID,
+	}
+	if err := db.CreateAudioTranscriptionWithJob(ctx, local, path); err != nil {
+		t.Fatal(err)
+	}
+
 	cleanupAfter := time.Now().UTC().Add(time.Hour)
+	// Force failure at COMMIT, after all deletion statements have run.
+	// A rollback must leave the accepted bytes available for a later retry.
+	guard := "deletion_guard_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	if _, err := db.ExecContext(ctx, "CREATE TABLE "+guard+" (owner uuid REFERENCES users(id) DEFERRABLE INITIALLY DEFERRED)"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := db.ExecContext(ctx, "DROP TABLE "+guard); err != nil {
+			t.Errorf("remove deferred deletion guard: %v", err)
+		}
+	})
+	if _, err := db.ExecContext(ctx, "INSERT INTO "+guard+" VALUES ($1)", userID); err != nil {
+		t.Fatal(err)
+	}
+	_, failed := db.RequestAccountDeletion(ctx, userID, &providerID, cleanupAfter)
+	var pgErr *pgconn.PgError
+	if !errors.As(failed, &pgErr) || pgErr.Code != "23503" || !strings.Contains(failed.Error(), "commit account deletion") {
+		t.Fatalf("expected deferred foreign key failure at commit, got %v", failed)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "synthetic local upload" {
+		t.Fatalf("rollback lost accepted local source: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, "DELETE FROM "+guard+" WHERE owner=$1", userID); err != nil {
+		t.Fatal(err)
+	}
 	request, err := db.RequestAccountDeletion(ctx, userID, &providerID, cleanupAfter)
 	if err != nil {
 		t.Fatalf("RequestAccountDeletion() error = %v", err)
@@ -89,6 +136,9 @@ func TestRequestAccountDeletionPurgesOwnedDataAndQueuesCleanup(t *testing.T) {
 		_, _ = db.ExecContext(context.Background(), `DELETE FROM background_jobs WHERE resource_id = $1`, request.ID)
 		_, _ = db.ExecContext(context.Background(), `DELETE FROM account_deletion_requests WHERE id = $1`, request.ID)
 	})
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("local recording survived account deletion: %v", err)
+	}
 	var waveformJobs int
 	if err := db.Get(&waveformJobs, `SELECT count(*) FROM background_jobs WHERE resource_id=$1 AND job_type='audio_waveform'`, audioID); err != nil || waveformJobs != 0 {
 		t.Fatalf("waveform jobs survived account purge: %d %v", waveformJobs, err)

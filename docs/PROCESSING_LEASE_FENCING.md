@@ -33,6 +33,8 @@ Media Tools enforces single-owner control for durable background processing atte
    - `CancelAudioTranscriptionForActor` atomically revokes active `audio_transcription` `background_jobs` rows and marks the audio item `failed` while preserving accepted audio storage (`audio_s3_key`) and prior usable results (`transcript_text`, `summary_text`, `media_segments`, `transcript_chat_sessions`).
    - Stop and Delete lock the parent before reading the job list, so they see work committed while waiting for that lock. Transcript publication uses the same sequence to retire earlier formatting and summary jobs before creating new ones. If a worker holds a target job, the transaction releases the parent and retries for a bounded time. This prevents a lock cycle.
    - `DeleteAudioTranscriptionForActor`, `DeleteAudioTranscription`, `DeleteTranscriptForActor`, and `DeleteTranscript` atomically revoke all active `background_jobs` rows for the resource before deleting segments and the resource row.
+   - Handlers wake workers after the transaction commits. They never resubmit the job. Startup recovery checks the current parent state under a shared lock before inserting a missing job and leaves existing payloads intact.
+   - For uploads without object storage, Stop and lease replacement keep the shared recording. Item and account deletion capture the stored filename and job path before the transaction ends. Only after commit does the server remove a matching regular file in its own temporary directory. A rollback leaves the bytes intact. A crash after commit or a filesystem failure can still leave a file for operator cleanup.
 
 ## Safe Deployment & Rollback Boundaries
 

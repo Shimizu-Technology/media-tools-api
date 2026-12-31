@@ -14,6 +14,17 @@ import (
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
 )
 
+func cleanupLeaseFixture(t *testing.T, db *DB, query, id string) {
+	t.Helper()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := db.ExecContext(ctx, query, id); err != nil {
+			t.Errorf("clean up lease fixture (%s): %v", query, err)
+		}
+	})
+}
+
 func TestAudioLeaseExpiryReclaimAndSamePoolFencing(t *testing.T) {
 	db := openPostgresIntegrationDB(t)
 	ctx := context.Background()
@@ -311,7 +322,7 @@ func TestStopProcessingKeepsAudioAndPriorResultsAndFencesLateWork(t *testing.T) 
 		INSERT INTO users (email, password_hash)
 		VALUES (gen_random_uuid()::text || '@fence.test', 'unused')
 		RETURNING id`).Scan(&userID))
-	defer db.ExecContext(ctx, `DELETE FROM users WHERE id = $1`, userID)
+	cleanupLeaseFixture(t, db, `DELETE FROM users WHERE id = $1`, userID)
 
 	id := insertTestAudio(t, db, "completed")
 	must(execNoErr(db.ExecContext(ctx, `
@@ -431,7 +442,7 @@ func TestDeleteAudioWinsAgainstLateWork(t *testing.T) {
 		INSERT INTO users (email, password_hash)
 		VALUES (gen_random_uuid()::text || '@delete-fence.test', 'unused')
 		RETURNING id`).Scan(&userID))
-	defer db.ExecContext(ctx, `DELETE FROM users WHERE id = $1`, userID)
+	cleanupLeaseFixture(t, db, `DELETE FROM users WHERE id = $1`, userID)
 
 	id := insertTestAudio(t, db, "pending")
 	must(execNoErr(db.ExecContext(ctx, `UPDATE audio_transcriptions SET user_id = $2 WHERE id = $1`, id, userID)))
