@@ -821,3 +821,65 @@ func TestAmbiguitySurvivesTrailingTrimAndConsecutiveTies(t *testing.T) {
 		}
 	}
 }
+
+func TestSignedFigures(t *testing.T) {
+	ref := Reference{DurationSec: 3, Excerpts: []Excerpt{{End: 3, Text: "the balance is -300 dollars"}}, Entities: []Entity{{Text: "-300", Critical: true}}}
+	for _, v := range []string{"-300", "−300", "-$300", "$−300", "300"} {
+		s := ScoreSample(ref, Hypothesis{Segments: []Segment{{End: 3, Text: "the balance is " + v + " dollars"}}}, Capabilities{}, testScoring)
+		if v == "300" {
+			if s.WER == 0 || s.Categories[CatEntities] == 100 || len(s.Critical) == 0 || len(s.Disqualify) == 0 {
+				t.Errorf("sign loss accepted: %+v", s)
+			}
+		} else if s.WER != 0 || len(s.Critical) > 0 {
+			t.Errorf("%s: %+v", v, s)
+		}
+	}
+	if got := strings.Join(normalize("2027-01-02 10-20 -1,250.50"), " "); got != "2027-01-02 10-20 -1250.50" {
+		t.Error(got)
+	}
+}
+
+func TestSharedWordAtTrimmedEdge(t *testing.T) {
+	words := "alpha beta gamma delta epsilon zeta eta theta iota"
+	a := Excerpt{End: 10, Speaker: "A", Text: words + " okay"}
+	b := Excerpt{Start: 9.2, End: 10, Speaker: "B", Text: "okay"}
+	for _, turns := range [][]Excerpt{{a, b}, {b, a}} {
+		for _, timed := range []bool{false, true} {
+			ref := Reference{DurationSec: 10, Checked: true, Speakers: 2, Excerpts: turns}
+			h := Hypothesis{Segments: []Segment{{End: 9.2, Speaker: "x", Text: words}, {Start: 9.2, End: 10, Speaker: "x", Text: "okay"}}}
+			if timed {
+				addWordTimes(h.Segments)
+			}
+			assertUnrankedOverlap(t, ref, ScoreSample(ref, h, Capabilities{Speakers: true}, testScoring))
+			h.Segments = append(h.Segments, Segment{Start: 9.2, End: 10, Speaker: "y", Text: "okay"})
+			s := ScoreSample(ref, h, Capabilities{Speakers: true}, testScoring)
+			if s.OverlapUnclear || s.HiddenOmission != 0 || s.Categories[CatReliable] != 100 {
+				t.Errorf("two distinct words: %+v", s)
+			}
+		}
+	}
+}
+
+func TestRepeatedAliasOccurrences(t *testing.T) {
+	const p = "twenty twenty seven"
+	ref := Reference{DurationSec: 3, Excerpts: []Excerpt{{End: 3, Text: p + " " + p}}, Entities: []Entity{{Text: p, Aliases: []string{"2027", "two thousand"}}}}
+	for _, heard := range []string{"2027 2027", p + " 2027", "2027 " + p, "two thousand 2027", "2027"} {
+		s := ScoreSample(ref, Hypothesis{Segments: []Segment{{End: 3, Text: heard}}}, Capabilities{}, testScoring)
+		if heard == "2027" {
+			if s.WER == 0 || s.HiddenOmission == 0 {
+				t.Errorf("missing repeat: %+v", s)
+			}
+		} else if s.WER != 0 || s.HiddenOmission != 0 || s.Categories[CatReliable] != 100 {
+			t.Errorf("%q: %+v", heard, s)
+		}
+	}
+}
+
+func TestMultiTokenAnchor(t *testing.T) {
+	h := Hypothesis{Segments: []Segment{{End: 9, Text: "one two", Words: []Word{{W: "one two", Start: 1, End: 8}}}}}
+	for _, a := range []Anchor{{Word: "one", Time: 1}, {Word: "two", Time: 4.5}} {
+		if got := nearestAnchor(h, a); got != a.Time {
+			t.Errorf("anchor %q at %v", a.Word, got)
+		}
+	}
+}

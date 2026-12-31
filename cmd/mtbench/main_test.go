@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,6 +29,12 @@ func mtbench(args ...string) (int, string, string) {
 
 func TestRunWritesLabeledReport(t *testing.T) {
 	jsonPath := filepath.Join(t.TempDir(), "report.json")
+	if err := os.WriteFile(jsonPath, []byte("old"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(jsonPath, 0644); err != nil {
+		t.Fatal(err)
+	}
 	code, out, errOut := mtbench("run", "--manifest", filepath.Join(fixture, "manifest.json"), "--pin", pin(t), "--json", jsonPath)
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, errOut)
@@ -137,5 +145,60 @@ func TestVerifyChecksReferencePins(t *testing.T) {
 	code, _, errOut := mtbench("verify", "--manifest", filepath.Join(dst, "manifest.json"), "--pin", pin(t))
 	if code == 0 || !strings.Contains(errOut, "refused") {
 		t.Fatalf("verify must refuse tampered reference: exit %d err %q", code, errOut)
+	}
+}
+
+func TestManifestModes(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.CopyFS(dir, os.DirFS(fixture)); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "manifest.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err = json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	m["evidence"] = "live"
+	m["budget"] = map[string]any{"currency": "USD", "lease_seconds": 60, "cap_micro_usd": 1000}
+	for _, mode := range []string{"live", "offline"} {
+		m["mode"] = mode
+		b, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(path, b, 0600); err != nil {
+			t.Fatal(err)
+		}
+		for _, cmd := range []string{"verify", "show", "run"} {
+			args := []string{cmd, "--manifest", path, "--pin", fmt.Sprintf("%x", sha256.Sum256(b))}
+			if cmd == "show" {
+				args = append(args, "--candidate", "cand-fast", "--sample", "C1")
+			}
+			code, _, msg := mtbench(args...)
+			if mode == "live" && (code == 0 || !strings.Contains(msg, "live adapters")) || mode == "offline" && code != 0 {
+				t.Errorf("%s mode %s code=%d: %s", cmd, mode, code, msg)
+			}
+		}
+	}
+}
+
+func TestReportDestination(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "report.json")
+	if err := writeReport(path, []byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("new report permissions: %v %v", info, err)
+	}
+	if err := writeReport(dir, []byte("second")); err == nil {
+		t.Fatal("directory accepted")
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Fatalf("unexpected temporary reports: %v %v", entries, err)
 	}
 }

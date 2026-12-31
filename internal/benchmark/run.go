@@ -315,9 +315,29 @@ func LoadReference(m *Manifest, s *Sample) (Reference, error) {
 	if ref.Sample != s.Code || math.Abs(ref.DurationSec-s.DurationSec) > 0.5 {
 		return Reference{}, fmt.Errorf("%w: reference does not match sample %q", ErrManifestInvalid, s.Code)
 	}
-	for _, ex := range ref.Excerpts {
+	for i, ex := range ref.Excerpts {
 		if ex.Start < 0 || ex.End <= ex.Start || ex.End > ref.DurationSec || !ex.Inaudible && len(normalize(ex.Text)) == 0 {
 			return Reference{}, fmt.Errorf("%w: reference excerpt out of range for %q", ErrManifestInvalid, s.Code)
+		}
+		if ex.Inaudible {
+			continue
+		}
+		// Each speaker's checked speech is counted once. Simultaneous
+		// speech by different speakers is a valid overlap control.
+		for _, other := range ref.Excerpts[:i] {
+			if !other.Inaudible && strings.TrimSpace(other.Speaker) == strings.TrimSpace(ex.Speaker) && overlaps(ex.Start, ex.End, other.Start, other.End) > 0 {
+				return Reference{}, fmt.Errorf("%w: overlapping audible excerpts for the same speaker in %q", ErrManifestInvalid, s.Code)
+			}
+		}
+	}
+	for _, span := range ref.Silence {
+		if span.Start < 0 || span.End <= span.Start || span.End > ref.DurationSec {
+			return Reference{}, fmt.Errorf("%w: invalid silence range for %q", ErrManifestInvalid, s.Code)
+		}
+	}
+	for _, a := range ref.Anchors {
+		if a.Time < 0 || a.Time > ref.DurationSec || len(normalize(a.Word)) == 0 {
+			return Reference{}, fmt.Errorf("%w: invalid timing anchor for %q", ErrManifestInvalid, s.Code)
 		}
 	}
 	for _, e := range ref.Entities {

@@ -77,9 +77,16 @@ report.
 
 ## Checked speech and omissions
 
+The reference loader rejects overlapping audible excerpts from the same
+speaker, invalid silence ranges and anchors outside the source. Different
+speakers may overlap. Numeric signs matter, including a Unicode minus.
+For an alignment entry with several words, the scorer estimates their
+starts at equal intervals between the recorded start and end.
+
 A reviewer can list a shorter equivalent on a reference entity. If the
 transcript uses that form in the checked excerpt, the word and coverage
-scores accept it while inspection keeps the verbatim reference. A standalone
+scores accept each occurrence separately. The inspection keeps the verbatim
+reference. One alias cannot replace multiple occurrences in an excerpt. A standalone
 `figure_aliases` entry only exempts that figure from the invented-number check.
 
 Each output word contributes once to WER/entity scoring when it falls inside
@@ -96,6 +103,7 @@ explain a gap.
 
 The scorer compares the sum of the start and end time differences for each
 turn. It allows the same drift per boundary as the coverage check below.
+A word shared by two speakers cannot prove who said it at a trimmed edge.
 If the resulting ranges overlap for simultaneous speakers, timing alone
 cannot assign the word. A direct word match still counts. Otherwise, all
 tied turns keep that word for manual review only. An adjacent turn can also
@@ -173,6 +181,14 @@ Each record is hash-chained to the previous one, and writes are serialized
 across processes by an exclusive `flock`. Every call takes the lock, re-reads
 and verifies the whole journal, makes its decision, appends, and fsyncs before
 it returns. Nothing is cached between calls.
+
+Ledger operations accept caller cancellation while waiting for a lock
+and before committing a change. After dispatch, settlement has its own
+bounded deadline so cancellation cannot erase a confirmed charge. A
+confirmed cost takes precedence over a later refusal on the same permit.
+Journal records must fit in 4 MiB including the newline. The ledger rejects
+larger records before writing. If confirmed charges exceed the numeric
+range, status returns an error and the trial stays frozen.
 
 - **Cap and approval binding.** Both the cap and `approval_ref` are fixed when
   the trial opens. A new manifest revision with a different cap or a different
@@ -255,6 +271,10 @@ is refused before a byte leaves the machine, and the error is marked
   counted at the full reservation.
 
 ## Keeping private artifacts private
+
+The CLI writes JSON to a private temporary file in the destination directory
+and renames it into place. Replacing an existing report keeps the new file
+private. Choose a regular file as the destination.
 
 Real samples, references, recorded outputs, reports and ledgers belong in a
 private local directory outside this repository. `.gitignore` excludes

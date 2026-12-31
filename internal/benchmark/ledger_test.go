@@ -1,9 +1,11 @@
 package benchmark
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -51,7 +53,7 @@ func openTestLedger(t *testing.T, dir string, clock Clock, m *Manifest) *Ledger 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := l.RegisterManifest(m); err != nil {
+	if err := l.RegisterManifest(t.Context(), m); err != nil {
 		t.Fatal(err)
 	}
 	return l
@@ -62,32 +64,32 @@ func TestLedgerReserveSettleAndCap(t *testing.T) {
 	m := ledgerManifest(1, 1000)
 	l := openTestLedger(t, t.TempDir(), clock, m)
 
-	if _, err := l.Reserve(reserveReq(m, "op1", 1, 600)); err != nil {
+	if _, err := l.Reserve(t.Context(), reserveReq(m, "op1", 1, 600)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.Reserve(reserveReq(m, "op2", 1, 500)); !errors.Is(err, ErrOverCap) {
+	if _, err := l.Reserve(t.Context(), reserveReq(m, "op2", 1, 500)); !errors.Is(err, ErrOverCap) {
 		t.Fatalf("want over cap while 600 is outstanding, got %v", err)
 	}
-	if err := l.Settle("op1", 1, 450); err != nil {
+	if err := l.Settle(t.Context(), "op1", 1, 450); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.Reserve(reserveReq(m, "op2", 1, 550)); err != nil {
+	if _, err := l.Reserve(t.Context(), reserveReq(m, "op2", 1, 550)); err != nil {
 		t.Fatalf("450 settled leaves 550: %v", err)
 	}
-	if _, err := l.Reserve(reserveReq(m, "op3", 1, 1)); !errors.Is(err, ErrOverCap) {
+	if _, err := l.Reserve(t.Context(), reserveReq(m, "op3", 1, 1)); !errors.Is(err, ErrOverCap) {
 		t.Fatalf("cap exhausted, got %v", err)
 	}
-	s, err := l.Status()
+	s, err := l.Status(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if s.SettledMicro != 450 || s.PendingMicro != 550 || s.RemainingMicro != 0 {
 		t.Fatalf("unexpected snapshot %+v", s)
 	}
-	if _, err := l.Reserve(reserveReq(m, "op2", 1, 1)); !errors.Is(err, ErrDuplicateOperation) {
+	if _, err := l.Reserve(t.Context(), reserveReq(m, "op2", 1, 1)); !errors.Is(err, ErrDuplicateOperation) {
 		t.Fatalf("duplicate attempt must be refused, got %v", err)
 	}
-	if err := l.Settle("op1", 1, 1); !errors.Is(err, ErrDuplicateOperation) {
+	if err := l.Settle(t.Context(), "op1", 1, 1); !errors.Is(err, ErrDuplicateOperation) {
 		t.Fatalf("double settle must be refused, got %v", err)
 	}
 }
@@ -97,31 +99,31 @@ func TestLedgerRetriesNeedSettledPriorAttempt(t *testing.T) {
 	m := ledgerManifest(1, 10_000)
 	l := openTestLedger(t, t.TempDir(), clock, m)
 
-	if _, err := l.Reserve(reserveReq(m, "op", 2, 10)); !errors.Is(err, ErrDuplicateOperation) {
+	if _, err := l.Reserve(t.Context(), reserveReq(m, "op", 2, 10)); !errors.Is(err, ErrDuplicateOperation) {
 		t.Fatalf("attempt 2 before 1 must be refused, got %v", err)
 	}
-	if _, err := l.Reserve(reserveReq(m, "op", 1, 10)); err != nil {
+	if _, err := l.Reserve(t.Context(), reserveReq(m, "op", 1, 10)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.Reserve(reserveReq(m, "op", 2, 10)); !errors.Is(err, ErrAmbiguousPrior) {
+	if _, err := l.Reserve(t.Context(), reserveReq(m, "op", 2, 10)); !errors.Is(err, ErrAmbiguousPrior) {
 		t.Fatalf("retry while attempt 1 is outstanding must be refused, got %v", err)
 	}
-	if err := l.Settle("op", 1, 4); err != nil {
+	if err := l.Settle(t.Context(), "op", 1, 4); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.Reserve(reserveReq(m, "op", 2, 10)); err != nil {
+	if _, err := l.Reserve(t.Context(), reserveReq(m, "op", 2, 10)); err != nil {
 		t.Fatalf("retry after a settled failure: %v", err)
 	}
-	if err := l.MarkAmbiguous("op", 2, "lost response"); err != nil {
+	if err := l.MarkAmbiguous(t.Context(), "op", 2, "lost response"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.Reserve(reserveReq(m, "op", 3, 10)); !errors.Is(err, ErrAmbiguousPrior) {
+	if _, err := l.Reserve(t.Context(), reserveReq(m, "op", 3, 10)); !errors.Is(err, ErrAmbiguousPrior) {
 		t.Fatalf("no automatic replay after an ambiguous attempt, got %v", err)
 	}
-	if _, err := l.Reserve(reserveReq(m, "op", 4, 10)); !errors.Is(err, ErrAttemptLimit) {
+	if _, err := l.Reserve(t.Context(), reserveReq(m, "op", 4, 10)); !errors.Is(err, ErrAttemptLimit) {
 		t.Fatalf("attempt limit, got %v", err)
 	}
-	s, setupErr := l.Status()
+	s, setupErr := l.Status(t.Context())
 	if setupErr != nil {
 		t.Fatal(setupErr)
 	}
@@ -134,23 +136,23 @@ func TestLedgerExpiryCountsAndBlocksLateSettlement(t *testing.T) {
 	clock := newFakeClock()
 	m := ledgerManifest(1, 100)
 	l := openTestLedger(t, t.TempDir(), clock, m)
-	if _, err := l.Reserve(reserveReq(m, "op", 1, 70)); err != nil {
+	if _, err := l.Reserve(t.Context(), reserveReq(m, "op", 1, 70)); err != nil {
 		t.Fatal(err)
 	}
 	clock.Advance(2 * time.Minute)
-	if err := l.Settle("op", 1, 0); !errors.Is(err, ErrExpiredReservation) {
+	if err := l.Settle(t.Context(), "op", 1, 0); !errors.Is(err, ErrExpiredReservation) {
 		t.Fatalf("late settle must not release an expired reservation, got %v", err)
 	}
-	if err := l.MarkAmbiguous("op", 1, "late"); !errors.Is(err, ErrExpiredReservation) {
+	if err := l.MarkAmbiguous(t.Context(), "op", 1, "late"); !errors.Is(err, ErrExpiredReservation) {
 		t.Fatalf("got %v", err)
 	}
-	if _, err := l.Reserve(reserveReq(m, "op", 2, 10)); !errors.Is(err, ErrAmbiguousPrior) {
+	if _, err := l.Reserve(t.Context(), reserveReq(m, "op", 2, 10)); !errors.Is(err, ErrAmbiguousPrior) {
 		t.Fatalf("retry after expiry must be refused, got %v", err)
 	}
-	if _, err := l.Reserve(reserveReq(m, "other", 1, 31)); !errors.Is(err, ErrOverCap) {
+	if _, err := l.Reserve(t.Context(), reserveReq(m, "other", 1, 31)); !errors.Is(err, ErrOverCap) {
 		t.Fatalf("expired reservation must still count, got %v", err)
 	}
-	s, setupErr := l.Status()
+	s, setupErr := l.Status(t.Context())
 	if setupErr != nil {
 		t.Fatal(setupErr)
 	}
@@ -164,7 +166,7 @@ func TestLedgerManifestRevisions(t *testing.T) {
 	clock := newFakeClock()
 	m1 := ledgerManifest(1, 500)
 	l := openTestLedger(t, dir, clock, m1)
-	if _, err := l.Reserve(reserveReq(m1, "a", 1, 300)); err != nil {
+	if _, err := l.Reserve(t.Context(), reserveReq(m1, "a", 1, 300)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -175,31 +177,31 @@ func TestLedgerManifestRevisions(t *testing.T) {
 		t.Fatal(setupErr)
 	}
 	m2 := ledgerManifest(2, 500)
-	if err := other.RegisterManifest(m2); err != nil {
+	if err := other.RegisterManifest(t.Context(), m2); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.Reserve(reserveReq(m1, "b", 1, 10)); !errors.Is(err, ErrStaleManifest) {
+	if _, err := l.Reserve(t.Context(), reserveReq(m1, "b", 1, 10)); !errors.Is(err, ErrStaleManifest) {
 		t.Fatalf("stale manifest must be refused, got %v", err)
 	}
 	// Spend is trial-wide across revisions.
-	if _, err := other.Reserve(reserveReq(m2, "b", 1, 201)); !errors.Is(err, ErrOverCap) {
+	if _, err := other.Reserve(t.Context(), reserveReq(m2, "b", 1, 201)); !errors.Is(err, ErrOverCap) {
 		t.Fatalf("revision 2 must see revision 1 spend, got %v", err)
 	}
-	if err := l.RegisterManifest(m1); !errors.Is(err, ErrStaleManifest) {
+	if err := l.RegisterManifest(t.Context(), m1); !errors.Is(err, ErrStaleManifest) {
 		t.Fatalf("going back to revision 1 must be refused, got %v", err)
 	}
 	forged := ledgerManifest(2, 500)
 	forged.Digest = strings.Repeat("f", 64)
-	if err := l.RegisterManifest(forged); !errors.Is(err, ErrStaleManifest) {
+	if err := l.RegisterManifest(t.Context(), forged); !errors.Is(err, ErrStaleManifest) {
 		t.Fatalf("reused revision with different contents must be refused, got %v", err)
 	}
 	raised := ledgerManifest(3, 5000)
-	if err := l.RegisterManifest(raised); !errors.Is(err, ErrCapMismatch) {
+	if err := l.RegisterManifest(t.Context(), raised); !errors.Is(err, ErrCapMismatch) {
 		t.Fatalf("a manifest edit must not raise the cap, got %v", err)
 	}
 	wrongTrial := ledgerManifest(3, 500)
 	wrongTrial.TrialID = "trial-y"
-	if err := l.RegisterManifest(wrongTrial); !errors.Is(err, ErrStaleManifest) {
+	if err := l.RegisterManifest(t.Context(), wrongTrial); !errors.Is(err, ErrStaleManifest) {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -221,12 +223,12 @@ func TestLedgerConcurrentManifestChangeAndReserve(t *testing.T) {
 				return
 			}
 			if i == 10 {
-				if err := l.RegisterManifest(ledgerManifest(2, 1_000_000)); err != nil {
+				if err := l.RegisterManifest(t.Context(), ledgerManifest(2, 1_000_000)); err != nil {
 					t.Error(err)
 				}
 				return
 			}
-			_, err := l.Reserve(reserveReq(m1, fmt.Sprintf("op%d", i), 1, 10))
+			_, err := l.Reserve(t.Context(), reserveReq(m1, fmt.Sprintf("op%d", i), 1, 10))
 			switch {
 			case err == nil:
 				granted.Add(1)
@@ -242,7 +244,7 @@ func TestLedgerConcurrentManifestChangeAndReserve(t *testing.T) {
 	if setupErr != nil {
 		t.Fatal(setupErr)
 	}
-	s, err := l.Status()
+	s, err := l.Status(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +273,7 @@ func TestLedgerGoroutineContentionNeverExceedsCap(t *testing.T) {
 				t.Error(openErr)
 				return
 			}
-			_, err := l.Reserve(reserveReq(m, fmt.Sprintf("g%d", i), 1, 70))
+			_, err := l.Reserve(t.Context(), reserveReq(m, fmt.Sprintf("g%d", i), 1, 70))
 			if err == nil {
 				ok.Add(1)
 			} else if !errors.Is(err, ErrOverCap) {
@@ -308,7 +310,7 @@ func ledgerHelper(mode string) int {
 	case "contend":
 		granted := 0
 		for i := 0; i < 20; i++ {
-			_, err := l.Reserve(reserveReq(m, fmt.Sprintf("p%d-%d", os.Getpid(), i), 1, 30))
+			_, err := l.Reserve(context.Background(), reserveReq(m, fmt.Sprintf("p%d-%d", os.Getpid(), i), 1, 30))
 			if err == nil {
 				granted++
 			} else if !errors.Is(err, ErrOverCap) {
@@ -319,7 +321,7 @@ func ledgerHelper(mode string) int {
 		fmt.Println("GRANTED", granted)
 		return 0
 	case "crash":
-		if _, err := l.Reserve(reserveReq(m, "crashing-op", 1, 400)); err != nil {
+		if _, err := l.Reserve(context.Background(), reserveReq(m, "crashing-op", 1, 400)); err != nil {
 			fmt.Println("ERR", err)
 			return 1
 		}
@@ -374,7 +376,7 @@ func TestLedgerCrossProcessContention(t *testing.T) {
 	if setupErr != nil {
 		t.Fatal(setupErr)
 	}
-	s, err := l.Status()
+	s, err := l.Status(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -398,17 +400,17 @@ func TestLedgerSurvivesProcessCrash(t *testing.T) {
 	if setupErr != nil {
 		t.Fatal(setupErr)
 	}
-	s, err := l.Status()
+	s, err := l.Status(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if s.PendingMicro != 400 || s.RemainingMicro != 600 {
 		t.Fatalf("crash reservation not counted: %+v", s)
 	}
-	if _, err := l.Reserve(reserveReq(m, "after", 1, 601)); !errors.Is(err, ErrOverCap) {
+	if _, err := l.Reserve(t.Context(), reserveReq(m, "after", 1, 601)); !errors.Is(err, ErrOverCap) {
 		t.Fatalf("got %v", err)
 	}
-	if _, err := l.Reserve(reserveReq(m, "crashing-op", 2, 10)); !errors.Is(err, ErrAmbiguousPrior) {
+	if _, err := l.Reserve(t.Context(), reserveReq(m, "crashing-op", 2, 10)); !errors.Is(err, ErrAmbiguousPrior) {
 		t.Fatalf("crashed attempt must not be replayed automatically, got %v", err)
 	}
 }
@@ -417,35 +419,37 @@ func TestLedgerTornWriteFailsClosedUntilRecovered(t *testing.T) {
 	dir := t.TempDir()
 	m := ledgerManifest(1, 1000)
 	l := openTestLedger(t, dir, SystemClock{}, m)
-	if _, err := l.Reserve(reserveReq(m, "ok", 1, 100)); err != nil {
+	if _, err := l.Reserve(t.Context(), reserveReq(m, "ok", 1, 100)); err != nil {
 		t.Fatal(err)
 	}
 	f, err := os.OpenFile(filepath.Join(dir, "trial-x.ledger.jsonl"), os.O_APPEND|os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.WriteString(`{"seq":4,"prev":"abc","type":"reserve","amou`) // crash mid-append
-	f.Close()
+	_, writeErr := f.WriteString(`{"seq":4,"prev":"abc","type":"reserve","amou`) // crash mid-append
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		t.Fatalf("create torn journal: %v", err)
+	}
 
-	if _, err := l.Reserve(reserveReq(m, "next", 1, 10)); !errors.Is(err, ErrLedgerCorrupt) {
+	if _, err := l.Reserve(t.Context(), reserveReq(m, "next", 1, 10)); !errors.Is(err, ErrLedgerCorrupt) {
 		t.Fatalf("torn tail must refuse new reservations, got %v", err)
 	}
-	if _, err := l.Status(); !errors.Is(err, ErrLedgerCorrupt) {
+	if _, err := l.Status(t.Context()); !errors.Is(err, ErrLedgerCorrupt) {
 		t.Fatalf("got %v", err)
 	}
-	ok, err := l.Recover("test crash")
+	ok, err := l.Recover(t.Context(), "test crash")
 	if err != nil || !ok {
 		t.Fatalf("recover: %v %v", ok, err)
 	}
-	ok, err = l.Recover("again")
+	ok, err = l.Recover(t.Context(), "again")
 	if err != nil || ok {
 		t.Fatalf("second recover should be a no-op: %v %v", ok, err)
 	}
-	s, err := l.Status()
+	s, err := l.Status(t.Context())
 	if err != nil || s.PendingMicro != 100 {
 		t.Fatalf("after recovery %+v %v", s, err)
 	}
-	if _, err := l.Reserve(reserveReq(m, "next", 1, 10)); err != nil {
+	if _, err := l.Reserve(t.Context(), reserveReq(m, "next", 1, 10)); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -454,7 +458,7 @@ func TestLedgerTamperingIsRefused(t *testing.T) {
 	dir := t.TempDir()
 	m := ledgerManifest(1, 1000)
 	l := openTestLedger(t, dir, SystemClock{}, m)
-	if _, err := l.Reserve(reserveReq(m, "op", 1, 900)); err != nil {
+	if _, err := l.Reserve(t.Context(), reserveReq(m, "op", 1, 900)); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "trial-x.ledger.jsonl")
@@ -469,10 +473,10 @@ func TestLedgerTamperingIsRefused(t *testing.T) {
 	if err := os.WriteFile(path, []byte(edited), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.Reserve(reserveReq(m, "op2", 1, 10)); !errors.Is(err, ErrLedgerCorrupt) {
+	if _, err := l.Reserve(t.Context(), reserveReq(m, "op2", 1, 10)); !errors.Is(err, ErrLedgerCorrupt) {
 		t.Fatalf("edited journal must be refused, got %v", err)
 	}
-	if _, err := l.Recover("try"); !errors.Is(err, ErrLedgerCorrupt) {
+	if _, err := l.Recover(t.Context(), "try"); !errors.Is(err, ErrLedgerCorrupt) {
 		t.Fatalf("recover must not repair a broken chain, got %v", err)
 	}
 }
@@ -490,7 +494,7 @@ func TestLedgerUnavailableFailsClosed(t *testing.T) {
 		t.Fatal(setupErr)
 	}
 	m := ledgerManifest(1, 1000)
-	if _, err := l.Reserve(reserveReq(m, "op", 1, 1)); !errors.Is(err, ErrLedgerUnavailable) {
+	if _, err := l.Reserve(t.Context(), reserveReq(m, "op", 1, 1)); !errors.Is(err, ErrLedgerUnavailable) {
 		t.Fatalf("reserve before the trial opens must fail, got %v", err)
 	}
 	ro := t.TempDir()
@@ -503,7 +507,7 @@ func TestLedgerUnavailableFailsClosed(t *testing.T) {
 		if setupErr != nil {
 			t.Fatal(setupErr)
 		}
-		if err := rol.RegisterManifest(m); !errors.Is(err, ErrLedgerUnavailable) {
+		if err := rol.RegisterManifest(t.Context(), m); !errors.Is(err, ErrLedgerUnavailable) {
 			t.Fatalf("unwritable directory must fail closed, got %v", err)
 		}
 	}
@@ -520,7 +524,7 @@ func TestLedgerUnavailableFailsClosed(t *testing.T) {
 	if err := lockFile(context.Background(), lock, time.Second); err != nil {
 		t.Fatal(err)
 	}
-	if err := busy.RegisterManifest(m); !errors.Is(err, ErrLedgerBusy) {
+	if err := busy.RegisterManifest(t.Context(), m); !errors.Is(err, ErrLedgerBusy) {
 		t.Fatalf("held lock must time out closed, got %v", err)
 	}
 	if err := unlockFile(lock); err != nil {
@@ -531,16 +535,16 @@ func TestLedgerUnavailableFailsClosed(t *testing.T) {
 func TestLedgerOverrunFreezesTrial(t *testing.T) {
 	m := ledgerManifest(1, 1000)
 	l := openTestLedger(t, t.TempDir(), newFakeClock(), m)
-	if _, err := l.Reserve(reserveReq(m, "op", 1, 100)); err != nil {
+	if _, err := l.Reserve(t.Context(), reserveReq(m, "op", 1, 100)); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Settle("op", 1, 150); !errors.Is(err, ErrTrialFrozen) {
+	if err := l.Settle(t.Context(), "op", 1, 150); !errors.Is(err, ErrTrialFrozen) {
 		t.Fatalf("overrun must be reported, got %v", err)
 	}
-	if _, err := l.Reserve(reserveReq(m, "op2", 1, 1)); !errors.Is(err, ErrTrialFrozen) {
+	if _, err := l.Reserve(t.Context(), reserveReq(m, "op2", 1, 1)); !errors.Is(err, ErrTrialFrozen) {
 		t.Fatalf("frozen trial must refuse, got %v", err)
 	}
-	s, setupErr := l.Status()
+	s, setupErr := l.Status(t.Context())
 	if setupErr != nil {
 		t.Fatal(setupErr)
 	}
@@ -554,32 +558,32 @@ func TestLedgerExpiredAndAmbiguousOverrunFreezesAndDoesNotRefund(t *testing.T) {
 		clock := newFakeClock()
 		m := ledgerManifest(1, 100)
 		l := openTestLedger(t, t.TempDir(), clock, m)
-		if _, err := l.Reserve(reserveReq(m, "op1", 1, 60)); err != nil {
+		if _, err := l.Reserve(t.Context(), reserveReq(m, "op1", 1, 60)); err != nil {
 			t.Fatal(err)
 		}
 		clock.Advance(2 * time.Minute)
 		// Lower actual must not refund an expired reservation.
-		if err := l.Settle("op1", 1, 30); !errors.Is(err, ErrExpiredReservation) {
+		if err := l.Settle(t.Context(), "op1", 1, 30); !errors.Is(err, ErrExpiredReservation) {
 			t.Fatalf("lower settle after expiry: got %v", err)
 		}
-		s, err := l.Status()
+		s, err := l.Status(t.Context())
 		if err != nil || s.AmbiguousMicro != 60 || s.Frozen {
 			t.Fatalf("lower settle mutated expired state: %+v %v", s, err)
 		}
 		// Actual cost 95 > reserved 60 must record overrun and freeze atomically.
-		err = l.Settle("op1", 1, 95)
+		err = l.Settle(t.Context(), "op1", 1, 95)
 		if !errors.Is(err, ErrTrialFrozen) || !errors.Is(err, ErrExpiredReservation) {
 			t.Fatalf("expired overrun must freeze and report expiry: got %v", err)
 		}
-		s, err = l.Status()
+		s, err = l.Status(t.Context())
 		if err != nil || !s.Frozen || s.SettledMicro != 95 || s.CommittedMicro != 95 {
 			t.Fatalf("unexpected state after expired overrun: %+v %v", s, err)
 		}
 		// Remaining 40 (or even 1) must not be allowed.
-		if _, err := l.Reserve(reserveReq(m, "op2", 1, 40)); !errors.Is(err, ErrTrialFrozen) {
+		if _, err := l.Reserve(t.Context(), reserveReq(m, "op2", 1, 40)); !errors.Is(err, ErrTrialFrozen) {
 			t.Fatalf("expected frozen refusal for 40, got %v", err)
 		}
-		if _, err := l.Reserve(reserveReq(m, "op2", 1, 1)); !errors.Is(err, ErrTrialFrozen) {
+		if _, err := l.Reserve(t.Context(), reserveReq(m, "op2", 1, 1)); !errors.Is(err, ErrTrialFrozen) {
 			t.Fatalf("expected frozen refusal for 1, got %v", err)
 		}
 	})
@@ -588,29 +592,29 @@ func TestLedgerExpiredAndAmbiguousOverrunFreezesAndDoesNotRefund(t *testing.T) {
 		clock := newFakeClock()
 		m := ledgerManifest(1, 100)
 		l := openTestLedger(t, t.TempDir(), clock, m)
-		if _, err := l.Reserve(reserveReq(m, "op1", 1, 60)); err != nil {
+		if _, err := l.Reserve(t.Context(), reserveReq(m, "op1", 1, 60)); err != nil {
 			t.Fatal(err)
 		}
-		if err := l.MarkAmbiguous("op1", 1, "timeout"); err != nil {
+		if err := l.MarkAmbiguous(t.Context(), "op1", 1, "timeout"); err != nil {
 			t.Fatal(err)
 		}
 		// Lower actual must not refund an ambiguous reservation.
-		if err := l.Settle("op1", 1, 20); !errors.Is(err, ErrDuplicateOperation) {
+		if err := l.Settle(t.Context(), "op1", 1, 20); !errors.Is(err, ErrDuplicateOperation) {
 			t.Fatalf("lower settle after ambiguous: got %v", err)
 		}
-		s, err := l.Status()
+		s, err := l.Status(t.Context())
 		if err != nil || s.AmbiguousMicro != 60 || s.Frozen {
 			t.Fatalf("lower settle mutated ambiguous state: %+v %v", s, err)
 		}
 		// Known overrun 95 > 60 records overrun and freezes atomically.
-		if err := l.Settle("op1", 1, 95); !errors.Is(err, ErrTrialFrozen) {
+		if err := l.Settle(t.Context(), "op1", 1, 95); !errors.Is(err, ErrTrialFrozen) {
 			t.Fatalf("ambiguous overrun must freeze: got %v", err)
 		}
-		s, err = l.Status()
+		s, err = l.Status(t.Context())
 		if err != nil || !s.Frozen || s.SettledMicro != 95 || s.CommittedMicro != 95 {
 			t.Fatalf("unexpected state after ambiguous overrun: %+v %v", s, err)
 		}
-		if _, err := l.Reserve(reserveReq(m, "op2", 1, 1)); !errors.Is(err, ErrTrialFrozen) {
+		if _, err := l.Reserve(t.Context(), reserveReq(m, "op2", 1, 1)); !errors.Is(err, ErrTrialFrozen) {
 			t.Fatalf("frozen trial must refuse: got %v", err)
 		}
 	})
@@ -627,10 +631,10 @@ func TestLedgerSharedCapCannotResetAcrossTrialsOrApprovalChanges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := l1.RegisterManifest(m1); err != nil {
+	if err := l1.RegisterManifest(t.Context(), m1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l1.Reserve(reserveReq(m1, "op1", 1, 100)); err != nil {
+	if _, err := l1.Reserve(t.Context(), reserveReq(m1, "op1", 1, 100)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -642,7 +646,7 @@ func TestLedgerSharedCapCannotResetAcrossTrialsOrApprovalChanges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := l2.RegisterManifest(m2); !errors.Is(err, ErrApprovalConflict) {
+	if err := l2.RegisterManifest(t.Context(), m2); !errors.Is(err, ErrApprovalConflict) {
 		t.Fatalf("second trial with same approval must be refused, got %v", err)
 	}
 
@@ -650,7 +654,7 @@ func TestLedgerSharedCapCannotResetAcrossTrialsOrApprovalChanges(t *testing.T) {
 	m1Rev2 := ledgerManifest(2, 100)
 	m1Rev2.TrialID = "trial-1"
 	m1Rev2.ApprovalRef = "APR-2027-02"
-	if err := l1.RegisterManifest(m1Rev2); !errors.Is(err, ErrApprovalConflict) {
+	if err := l1.RegisterManifest(t.Context(), m1Rev2); !errors.Is(err, ErrApprovalConflict) {
 		t.Fatalf("changing approval on same trial must be refused, got %v", err)
 	}
 
@@ -662,7 +666,7 @@ func TestLedgerSharedCapCannotResetAcrossTrialsOrApprovalChanges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := l3.RegisterManifest(m3); err != nil {
+	if err := l3.RegisterManifest(t.Context(), m3); err != nil {
 		t.Fatalf("distinct approval on distinct trial should succeed: %v", err)
 	}
 
@@ -682,7 +686,7 @@ func TestLedgerSharedCapCannotResetAcrossTrialsOrApprovalChanges(t *testing.T) {
 				t.Error(openErr)
 				return
 			}
-			err := rl.RegisterManifest(rm)
+			err := rl.RegisterManifest(t.Context(), rm)
 			switch {
 			case err == nil:
 				won.Add(1)
@@ -710,7 +714,7 @@ func TestLedgerRecoverDoesNotTruncateOnlyTornFirstLine(t *testing.T) {
 	if err := os.WriteFile(path, []byte(torn), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	recovered, err := l.Recover("test torn first line")
+	recovered, err := l.Recover(t.Context(), "test torn first line")
 	if recovered || !errors.Is(err, ErrLedgerUnavailable) {
 		t.Fatalf("expected ErrLedgerUnavailable without recovery, got recovered=%v err=%v", recovered, err)
 	}
@@ -726,13 +730,13 @@ func TestLedgerRecoverDoesNotTruncateOnlyTornFirstLine(t *testing.T) {
 func TestApprovalCannotRestartWithMissingJournal(t *testing.T) {
 	m := ledgerManifest(1, 100)
 	l := openTestLedger(t, t.TempDir(), newFakeClock(), m)
-	if _, err := l.Reserve(reserveReq(m, "charged", 1, 100)); err != nil {
+	if _, err := l.Reserve(t.Context(), reserveReq(m, "charged", 1, 100)); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Remove(l.journalPath()); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.RegisterManifest(m); !errors.Is(err, ErrLedgerCorrupt) {
+	if err := l.RegisterManifest(t.Context(), m); !errors.Is(err, ErrLedgerCorrupt) {
 		t.Fatalf("lost journal reopened with fresh cap: %v", err)
 	}
 }
@@ -749,7 +753,7 @@ func TestLedgerRejectsDamagedApprovalIndex(t *testing.T) {
 		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if err := l.RegisterManifest(m); !errors.Is(err, ErrLedgerCorrupt) {
+		if err := l.RegisterManifest(t.Context(), m); !errors.Is(err, ErrLedgerCorrupt) {
 			t.Errorf("damaged approval record accepted: %v", err)
 		}
 	}
@@ -763,24 +767,142 @@ func TestUnconfirmedChargesReduceAvailableProviderBalance(t *testing.T) {
 			l := openTestLedger(t, t.TempDir(), clock, m)
 			first := reserveReq(m, "first", 1, 300)
 			first.Provider = "speech"
-			if _, err := l.Reserve(first); err != nil {
+			if _, err := l.Reserve(t.Context(), first); err != nil {
 				t.Fatal(err)
 			}
 			if state == StateExpired {
 				clock.Advance(2 * time.Minute)
-			} else if err := l.MarkAmbiguous("first", 1, "lost reply"); err != nil {
+			} else if err := l.MarkAmbiguous(t.Context(), "first", 1, "lost reply"); err != nil {
 				t.Fatal(err)
 			}
 			req := reserveReq(m, "next", 1, 250)
 			balance := int64(500)
 			req.Provider, req.AvailableBalance = "speech", &balance
-			if _, err := l.Reserve(req); !errors.Is(err, ErrInsufficientBalance) {
+			if _, err := l.Reserve(t.Context(), req); !errors.Is(err, ErrInsufficientBalance) {
 				t.Fatalf("unconfirmed spend ignored: %v", err)
 			}
 			req.Provider = "other"
-			if _, err := l.Reserve(req); err != nil {
+			if _, err := l.Reserve(t.Context(), req); err != nil {
 				t.Fatalf("unrelated balance: %v", err)
 			}
 		})
+	}
+}
+
+func TestSnapshotRejectsAggregateOverflow(t *testing.T) {
+	m := ledgerManifest(1, 1000)
+	l := openTestLedger(t, t.TempDir(), newFakeClock(), m)
+	for _, op := range []string{"one", "two"} {
+		if _, err := l.Reserve(t.Context(), reserveReq(m, op, 1, 100)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, op := range []string{"one", "two"} {
+		if err := l.Settle(t.Context(), op, 1, math.MaxInt64); !errors.Is(err, ErrTrialFrozen) {
+			t.Fatal(err)
+		}
+		if s, err := l.Status(t.Context()); err == nil {
+			t.Errorf("overflow accepted: committed=%d remaining=%d", s.CommittedMicro, s.RemainingMicro)
+		}
+	}
+	if _, err := l.Reserve(t.Context(), reserveReq(m, "three", 1, 1)); !errors.Is(err, ErrTrialFrozen) {
+		t.Fatal(err)
+	}
+}
+
+func TestLedgerContextCancellation(t *testing.T) {
+	m := ledgerManifest(1, 1000)
+	l := openTestLedger(t, t.TempDir(), newFakeClock(), m)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := l.RegisterManifest(ctx, m); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if _, err := l.Status(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if _, err := l.Recover(ctx, "test"); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if _, err := l.Reserve(ctx, reserveReq(m, "op", 1, 100)); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if err := l.Settle(ctx, "op", 1, 100); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if err := l.MarkAmbiguous(ctx, "op", 1, "test"); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{l.lockPath(), l.approvalLockPath(m.ApprovalRef)} {
+		lock, err := os.OpenFile(path, os.O_RDWR, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := lockFile(t.Context(), lock, time.Second); err != nil {
+			t.Fatal(errors.Join(err, lock.Close()))
+		}
+		wait, stop := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		err = l.RegisterManifest(wait, m)
+		stop()
+		if closeErr := errors.Join(unlockFile(lock), lock.Close()); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("waiting for %s: %v", path, err)
+		}
+	}
+
+	ctx, cancel = context.WithCancel(t.Context())
+	defer cancel()
+	err := l.withTxn(ctx, false, func(tx *txn) error {
+		cancel()
+		return tx.append(record{Type: recRecover, Reason: "cancel during transaction"})
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if s, err := l.Status(t.Context()); err != nil || s.Records != 2 {
+		t.Fatalf("cancelled changes committed: %+v %v", s, err)
+	}
+}
+
+func TestLedgerOversizedRecoveryKeepsTornRecord(t *testing.T) {
+	l := openTestLedger(t, t.TempDir(), newFakeClock(), ledgerManifest(1, 1000))
+	before, err := os.ReadFile(l.journalPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	before = append(before, '{')
+	if err := os.WriteFile(l.journalPath(), before, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := l.Recover(t.Context(), strings.Repeat("x", maxJournalLine)); ok || !errors.Is(err, ErrLedgerUnavailable) {
+		t.Fatalf("recovered=%v err=%v", ok, err)
+	}
+	after, err := os.ReadFile(l.journalPath())
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("rejected recovery modified journal: %v", err)
+	}
+	if ok, err := l.Recover(t.Context(), "valid"); !ok || err != nil {
+		t.Fatalf("recovered=%v err=%v", ok, err)
+	}
+}
+
+func TestLedgerOversizedHeaderDoesNotBindApproval(t *testing.T) {
+	m := ledgerManifest(1, 1000)
+	m.ApprovalRef = strings.Repeat("a", maxJournalLine)
+	l, err := OpenLedger(t.TempDir(), m.TrialID, newFakeClock())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.RegisterManifest(t.Context(), m); !errors.Is(err, ErrLedgerUnavailable) {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(l.approvalClaimPath(m.ApprovalRef)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected approval claim: %v", err)
+	}
+	if err := l.RegisterManifest(t.Context(), ledgerManifest(1, 1000)); err != nil {
+		t.Fatal(err)
 	}
 }

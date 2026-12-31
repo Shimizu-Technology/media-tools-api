@@ -127,7 +127,7 @@ func (r *ReservationView) state(now time.Time) string {
 	return r.State
 }
 
-func (st *ledgerState) snapshot(now time.Time) Snapshot {
+func (st *ledgerState) snapshot(now time.Time) (Snapshot, error) {
 	s := Snapshot{
 		Trial: st.trial, CapMicro: st.capMicro, ManifestRev: st.manifestRev,
 		ManifestDigest: st.manifestDig, Frozen: st.frozen, Records: int(st.seq),
@@ -135,6 +135,16 @@ func (st *ledgerState) snapshot(now time.Time) Snapshot {
 	for _, r := range st.reservations {
 		v := *r
 		v.State = r.state(now)
+		// Every subtotal is non-negative and bounded by the checked
+		// committed total, even when multiple late overruns freeze a trial.
+		charge := v.ReservedMicro
+		if v.State == StateSettled {
+			charge = v.ActualMicro
+		}
+		if charge < 0 || charge > math.MaxInt64-s.CommittedMicro {
+			return Snapshot{}, fmt.Errorf("%w: committed spend overflows micro-USD", ErrUnknownCost)
+		}
+		s.CommittedMicro += charge
 		switch v.State {
 		case StateSettled:
 			s.SettledMicro += v.ActualMicro
@@ -152,12 +162,11 @@ func (st *ledgerState) snapshot(now time.Time) Snapshot {
 		}
 		return a.Attempt < b.Attempt
 	})
-	s.CommittedMicro = s.SettledMicro + s.PendingMicro + s.AmbiguousMicro
 	s.RemainingMicro = s.CapMicro - s.CommittedMicro
 	if s.RemainingMicro < 0 {
 		s.RemainingMicro = 0
 	}
-	return s
+	return s, nil
 }
 
 func (st *ledgerState) apply(r record) error {
@@ -237,11 +246,15 @@ func OpenLedger(dir, trial string, clock Clock) (*Ledger, error) {
 func (l *Ledger) journalPath() string { return filepath.Join(l.dir, l.trial+".ledger.jsonl") }
 func (l *Ledger) lockPath() string    { return filepath.Join(l.dir, l.trial+".ledger.lock") }
 
+// Scanner needs room for the newline as well as the serialized record.
+const maxJournalLine = 4 << 20
+
 type txn struct {
-	st      *ledgerState
-	l       *Ledger
-	torn    bool
-	pending []record
+	st           *ledgerState
+	l            *Ledger
+	torn         bool
+	pending      bytes.Buffer
+	beforeCommit func() error
 }
 
 func (t *txn) append(r record) error {
@@ -254,21 +267,25 @@ func (t *txn) append(r record) error {
 		return err
 	}
 	r.Hash = hash
+	line, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	if len(line) >= maxJournalLine {
+		return fmt.Errorf("%w: journal record exceeds replay limit", ErrLedgerUnavailable)
+	}
 	if err := t.st.apply(r); err != nil {
 		return err
 	}
 	t.st.seq, t.st.lastHash = r.Seq, r.Hash
-	t.pending = append(t.pending, r)
+	t.pending.Write(line)
+	t.pending.WriteByte('\n')
 	return nil
 }
 
 // withTxn runs fn under the lock. Appended records are written as one write
 // call followed by fsync; fn's decisions only become visible once durable.
-func (l *Ledger) withTxn(allowTorn bool, fn func(t *txn) error) error {
-	return l.withContext(context.Background(), allowTorn, fn)
-}
-
-func (l *Ledger) withContext(ctx context.Context, allowTorn bool, fn func(t *txn) error) (err error) {
+func (l *Ledger) withTxn(ctx context.Context, allowTorn bool, fn func(t *txn) error) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -287,7 +304,7 @@ func (l *Ledger) withContext(ctx context.Context, allowTorn bool, fn func(t *txn
 		return fmt.Errorf("%w: %v", ErrLedgerUnavailable, err)
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
-	st, tornAt, err := l.readState(f)
+	st, tornAt, err := l.readState(ctx, f)
 	if err != nil {
 		return err
 	}
@@ -301,12 +318,22 @@ func (l *Ledger) withContext(ctx context.Context, allowTorn bool, fn func(t *txn
 	if err := fn(t); err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Once a claim is made durable, finish writing its journal even if
+	// the caller cancels. No changes happen before validation succeeds.
+	if t.beforeCommit != nil {
+		if err := t.beforeCommit(); err != nil {
+			return err
+		}
+	}
 	if tornAt >= 0 {
 		if err := f.Truncate(tornAt); err != nil {
 			return fmt.Errorf("%w: %v", ErrLedgerUnavailable, err)
 		}
 	}
-	if len(t.pending) == 0 {
+	if t.pending.Len() == 0 {
 		if tornAt >= 0 {
 			if err := f.Sync(); err != nil {
 				return fmt.Errorf("%w: fsync failed: %v", ErrLedgerUnavailable, err)
@@ -314,19 +341,10 @@ func (l *Ledger) withContext(ctx context.Context, allowTorn bool, fn func(t *txn
 		}
 		return nil
 	}
-	var buf bytes.Buffer
-	for _, r := range t.pending {
-		b, err := json.Marshal(r)
-		if err != nil {
-			return err
-		}
-		buf.Write(b)
-		buf.WriteByte('\n')
-	}
 	if _, err := f.Seek(0, io.SeekEnd); err != nil {
 		return fmt.Errorf("%w: %v", ErrLedgerUnavailable, err)
 	}
-	if _, err := f.Write(buf.Bytes()); err != nil {
+	if _, err := f.Write(t.pending.Bytes()); err != nil {
 		return fmt.Errorf("%w: write failed: %v", ErrLedgerUnavailable, err)
 	}
 	if err := f.Sync(); err != nil {
@@ -339,7 +357,7 @@ func (l *Ledger) withContext(ctx context.Context, allowTorn bool, fn func(t *txn
 // trailing partial line (a crash mid-append), or -1. A torn tail cannot hide a
 // granted reservation: Reserve only returns after its line is complete and
 // fsynced, so nothing was dispatched against a torn record.
-func (l *Ledger) readState(f *os.File) (*ledgerState, int64, error) {
+func (l *Ledger) readState(ctx context.Context, f *os.File) (*ledgerState, int64, error) {
 	st := &ledgerState{trial: l.trial, reservations: map[string]*ReservationView{}, lastAttempt: map[string]int{}}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return nil, -1, fmt.Errorf("%w: %v", ErrLedgerUnavailable, err)
@@ -354,8 +372,11 @@ func (l *Ledger) readState(f *os.File) (*ledgerState, int64, error) {
 		data = data[:tornAt]
 	}
 	sc := bufio.NewScanner(bytes.NewReader(data))
-	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	sc.Buffer(make([]byte, 64*1024), maxJournalLine)
 	for sc.Scan() {
+		if err := ctx.Err(); err != nil {
+			return nil, -1, err
+		}
 		var r record
 		dec := json.NewDecoder(bytes.NewReader(sc.Bytes()))
 		dec.DisallowUnknownFields()
@@ -440,13 +461,16 @@ func writeApprovalClaim(dir, path string, claim approvalClaim) (err error) {
 	return nil
 }
 
-func (l *Ledger) findApprovalInJournals(approval string) (string, error) {
+func (l *Ledger) findApprovalInJournals(ctx context.Context, approval string) (string, error) {
 	entries, err := os.ReadDir(l.dir)
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", ErrLedgerUnavailable, err)
 	}
 	self := l.trial + ".ledger.jsonl"
 	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		name := entry.Name()
 		if entry.IsDir() || name == self || !strings.HasSuffix(name, ".ledger.jsonl") {
 			continue
@@ -456,7 +480,7 @@ func (l *Ledger) findApprovalInJournals(approval string) (string, error) {
 			return "", fmt.Errorf("%w: %v", ErrLedgerUnavailable, err)
 		}
 		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 16*1024), 1024*1024)
+		sc.Buffer(make([]byte, 16*1024), maxJournalLine)
 		var r record
 		present := sc.Scan()
 		if err := errors.Join(sc.Err(), f.Close()); err != nil {
@@ -488,7 +512,10 @@ func (l *Ledger) findApprovalInJournals(approval string) (string, error) {
 // trial ID in the same ledger directory cannot reuse the same approval to
 // reset the shared cap. Revisions only move forward, and a reused revision
 // number with different contents is refused.
-func (l *Ledger) RegisterManifest(m *Manifest) (err error) {
+func (l *Ledger) RegisterManifest(ctx context.Context, m *Manifest) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if m.TrialID != l.trial {
 		return fmt.Errorf("%w: manifest trial %q does not match ledger %q", ErrStaleManifest, m.TrialID, l.trial)
 	}
@@ -502,13 +529,13 @@ func (l *Ledger) RegisterManifest(m *Manifest) (err error) {
 		return fmt.Errorf("%w: %v", ErrLedgerUnavailable, err)
 	}
 	defer func() { err = errors.Join(err, alock.Close()) }()
-	if err := lockFile(context.Background(), alock, l.lockTimeout); err != nil {
+	if err := lockFile(ctx, alock, l.lockTimeout); err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, unlockFile(alock)) }()
 
 	claimPath := l.approvalClaimPath(approval)
-	return l.withTxn(false, func(t *txn) error {
+	return l.withTxn(ctx, false, func(t *txn) error {
 		st := t.st
 		claim, err := readApprovalClaim(claimPath)
 		if err != nil {
@@ -536,13 +563,13 @@ func (l *Ledger) RegisterManifest(m *Manifest) (err error) {
 			return fmt.Errorf("%w: approval exists without its trial journal", ErrLedgerCorrupt)
 		}
 		if claim == nil {
-			if owner, err := l.findApprovalInJournals(approval); err != nil {
+			if owner, err := l.findApprovalInJournals(ctx, approval); err != nil {
 				return err
 			} else if owner != "" {
 				return fmt.Errorf("%w: approval already bound to trial %q", ErrApprovalConflict, owner)
 			}
-			if err := writeApprovalClaim(l.dir, claimPath, approvalClaim{ApprovalRef: approval, Trial: l.trial, CapMicroUSD: m.Budget.CapMicroUSD}); err != nil {
-				return err
+			t.beforeCommit = func() error {
+				return writeApprovalClaim(l.dir, claimPath, approvalClaim{ApprovalRef: approval, Trial: l.trial, CapMicroUSD: m.Budget.CapMicroUSD})
 			}
 		}
 		if !st.opened {
@@ -584,14 +611,6 @@ type Reservation struct {
 	ExpiresAt time.Time
 }
 
-// Reserve durably reserves the worst-case cost of one attempt. It refuses
-// stale manifests, duplicate or out-of-order attempts, retries after an
-// unresolved attempt, and any amount above what remains of the cap after
-// counting every outstanding, expired and ambiguous reservation.
-func (l *Ledger) Reserve(req ReserveRequest) (*Reservation, error) {
-	return l.reserve(context.Background(), req)
-}
-
 func totalCharge(parts map[string]int64) (int64, error) {
 	if len(parts) == 0 {
 		return 0, ErrUnknownCost
@@ -606,7 +625,11 @@ func totalCharge(parts map[string]int64) (int64, error) {
 	return amount, nil
 }
 
-func (l *Ledger) reserve(ctx context.Context, req ReserveRequest) (*Reservation, error) {
+// Reserve durably reserves the worst-case cost of one attempt. It refuses
+// stale manifests, duplicate or out-of-order attempts, retries after an
+// unresolved attempt, and any amount above what remains of the cap after
+// counting every outstanding, expired and ambiguous reservation.
+func (l *Ledger) Reserve(ctx context.Context, req ReserveRequest) (*Reservation, error) {
 	if req.OpID == "" || req.Attempt < 1 || req.MaxAttempts < 1 || req.Lease <= 0 {
 		return nil, ErrUnknownCost
 	}
@@ -615,7 +638,7 @@ func (l *Ledger) reserve(ctx context.Context, req ReserveRequest) (*Reservation,
 		return nil, err
 	}
 	var out *Reservation
-	err = l.withContext(ctx, false, func(t *txn) error {
+	err = l.withTxn(ctx, false, func(t *txn) error {
 		st := t.st
 		now := l.clock.Now()
 		if !st.opened {
@@ -643,7 +666,10 @@ func (l *Ledger) reserve(ctx context.Context, req ReserveRequest) (*Reservation,
 				return fmt.Errorf("%w: attempt %d is %s", ErrAmbiguousPrior, last, s)
 			}
 		}
-		snap := st.snapshot(now)
+		snap, err := st.snapshot(now)
+		if err != nil {
+			return err
+		}
 		if amount > snap.RemainingMicro {
 			return fmt.Errorf("%w: need %d, remaining %d", ErrOverCap, amount, snap.RemainingMicro)
 		}
@@ -681,7 +707,10 @@ func (l *Ledger) reserve(ctx context.Context, req ReserveRequest) (*Reservation,
 		out = &Reservation{OpID: req.OpID, Attempt: req.Attempt, Amount: amount, ExpiresAt: exp}
 		return nil
 	})
-	return out, err
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // Settle records the confirmed actual cost of an attempt (zero when the
@@ -689,13 +718,13 @@ func (l *Ledger) reserve(ctx context.Context, req ReserveRequest) (*Reservation,
 // recorded honestly and freezes the trial for review, even if the lease
 // expired or the attempt was previously marked ambiguous. Lower actuals on an
 // expired or ambiguous reservation never refund the reserved amount.
-func (l *Ledger) Settle(op string, attempt int, actualMicro int64) error {
+func (l *Ledger) Settle(ctx context.Context, op string, attempt int, actualMicro int64) error {
 	if actualMicro < 0 {
 		return fmt.Errorf("%w: negative actual cost", ErrUnknownCost)
 	}
 	var overrun bool
 	var wasExpired bool
-	err := l.withTxn(false, func(t *txn) error {
+	err := l.withTxn(ctx, false, func(t *txn) error {
 		res, ok := t.st.reservations[resKey(op, attempt)]
 		if !ok {
 			return ErrUnknownReservation
@@ -732,8 +761,8 @@ func (l *Ledger) Settle(op string, attempt int, actualMicro int64) error {
 // MarkAmbiguous records that the outcome of an attempt is unknown (lost
 // response, timeout, crash). The full reservation stays counted and the
 // operation cannot be retried automatically.
-func (l *Ledger) MarkAmbiguous(op string, attempt int, reason string) error {
-	return l.withTxn(false, func(t *txn) error {
+func (l *Ledger) MarkAmbiguous(ctx context.Context, op string, attempt int, reason string) error {
+	return l.withTxn(ctx, false, func(t *txn) error {
 		if _, err := t.liveReservation(op, attempt, l.clock.Now()); err != nil {
 			return err
 		}
@@ -758,25 +787,29 @@ func (t *txn) liveReservation(op string, attempt int, now time.Time) (*Reservati
 
 // Status returns a verified snapshot. A missing journal is reported as an
 // unopened trial rather than created.
-func (l *Ledger) Status() (Snapshot, error) {
+func (l *Ledger) Status(ctx context.Context) (Snapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return Snapshot{}, err
+	}
 	if _, err := os.Stat(l.journalPath()); errors.Is(err, os.ErrNotExist) {
 		return Snapshot{Trial: l.trial}, nil
 	} else if err != nil {
 		return Snapshot{}, errors.Join(ErrLedgerUnavailable, err)
 	}
 	var snap Snapshot
-	err := l.withTxn(false, func(t *txn) error {
-		snap = t.st.snapshot(l.clock.Now())
-		return nil
+	err := l.withTxn(ctx, false, func(t *txn) error {
+		var e error
+		snap, e = t.st.snapshot(l.clock.Now())
+		return e
 	})
 	return snap, err
 }
 
 // Recover truncates a torn final line left by a crash mid-append and records
 // that it did so. It never repairs a broken hash chain; that needs a human.
-func (l *Ledger) Recover(reason string) (bool, error) {
+func (l *Ledger) Recover(ctx context.Context, reason string) (bool, error) {
 	var recovered bool
-	err := l.withTxn(true, func(t *txn) error {
+	err := l.withTxn(ctx, true, func(t *txn) error {
 		if !t.st.opened {
 			return fmt.Errorf("%w: nothing to recover", ErrLedgerUnavailable)
 		}
@@ -786,5 +819,5 @@ func (l *Ledger) Recover(reason string) (bool, error) {
 		recovered = true
 		return t.append(record{Type: recRecover, Reason: reason})
 	})
-	return recovered, err
+	return recovered && err == nil, err
 }

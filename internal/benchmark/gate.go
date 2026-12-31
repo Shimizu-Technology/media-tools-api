@@ -162,7 +162,7 @@ func (g *Gate) Authorize(ctx context.Context, req DispatchRequest) (*Permit, err
 	// lock is held across provider I/O. Reserve accounts for intervening
 	// settlements while it holds the same cross-process lock.
 	var seq int64
-	if err := g.Ledger.withContext(ctx, false, func(t *txn) error {
+	if err := g.Ledger.withTxn(ctx, false, func(t *txn) error {
 		seq = t.st.seq
 		return nil
 	}); err != nil {
@@ -178,7 +178,7 @@ func (g *Gate) Authorize(ctx context.Context, req DispatchRequest) (*Permit, err
 	if bal < need {
 		return nil, ErrInsufficientBalance
 	}
-	_, err = g.Ledger.reserve(ctx, ReserveRequest{
+	_, err = g.Ledger.Reserve(ctx, ReserveRequest{
 		OpID: req.OpID, Attempt: req.Attempt, MaxAttempts: m.MaxAttempts,
 		Provider: c.Provider, AvailableBalance: &bal, balanceSeq: &seq,
 		ManifestRev: m.Revision, ManifestDigest: m.Digest, Breakdown: breakdown,
@@ -213,7 +213,7 @@ func (t *GuardedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	// A reservation can outlive the approval, or the trial may have been
 	// revised, frozen or settled by another process since authorization.
 	a := p.grant
-	err := a.ledger.withContext(r.Context(), false, func(tx *txn) error {
+	err := a.ledger.withTxn(r.Context(), false, func(tx *txn) error {
 		now := t.Clock.Now()
 		if tx.st.frozen || tx.st.manifestDig != a.digest || !now.Before(a.expires) {
 			return ErrPermitInvalid
@@ -248,43 +248,43 @@ func (g *Gate) Execute(ctx context.Context, req DispatchRequest, do func(ctx con
 	if err != nil {
 		return Outcome{}, err
 	}
+	// A cancelled caller must not prevent recording the provider's bill.
+	// Start the bounded cleanup window only once the callback has finished.
 	settled := false
 	defer func() {
 		p.grant.used.Store(true)
 		if settled {
 			return
 		}
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), g.Ledger.lockTimeout)
+		defer cancel()
 		cause := "panic or unknown outcome"
 		if err != nil {
 			cause = "ambiguous failure"
 		}
 		if r := recover(); r != nil {
-			if markErr := g.Ledger.MarkAmbiguous(req.OpID, req.Attempt, cause); markErr != nil {
+			if markErr := g.Ledger.MarkAmbiguous(cleanup, req.OpID, req.Attempt, cause); markErr != nil {
 				panic(fmt.Errorf("adapter panic (%v), recording ambiguous spend: %w", r, markErr))
 			}
 			panic(r)
 		}
-		if mErr := g.Ledger.MarkAmbiguous(req.OpID, req.Attempt, cause); mErr != nil {
+		if mErr := g.Ledger.MarkAmbiguous(cleanup, req.OpID, req.Attempt, cause); mErr != nil {
 			err = errors.Join(err, mErr)
 		}
 	}()
 	out, err = do(WithPermit(ctx, p))
-	switch {
-	case errors.Is(err, ErrNotSent):
-		// A refused redirect or reused permit says nothing about the cost
-		// of the first request. Keep its full reservation in that case.
-		if !p.grant.used.CompareAndSwap(false, true) {
-			return out, err
-		}
-		settled = true
-		if sErr := g.Ledger.Settle(req.OpID, req.Attempt, 0); sErr != nil {
-			return out, errors.Join(err, sErr)
-		}
-		return out, err
-	case out.CostKnown:
+	if out.CostKnown || (errors.Is(err, ErrNotSent) && p.grant.used.CompareAndSwap(false, true)) {
+		// A second refusal cannot erase a confirmed first charge. Without
+		// that confirmation, only an unused permit proves zero spend.
 		p.grant.used.Store(true)
 		settled = true
-		if sErr := g.Ledger.Settle(req.OpID, req.Attempt, out.ActualMicro); sErr != nil {
+		cost := int64(0)
+		if out.CostKnown {
+			cost = out.ActualMicro
+		}
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), g.Ledger.lockTimeout)
+		defer cancel()
+		if sErr := g.Ledger.Settle(cleanup, req.OpID, req.Attempt, cost); sErr != nil {
 			return out, errors.Join(err, sErr)
 		}
 		return out, err

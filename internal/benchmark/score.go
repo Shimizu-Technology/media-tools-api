@@ -106,6 +106,16 @@ func normalize(text string) []string {
 			switch {
 			case unicode.IsLetter(r) || unicode.IsDigit(r):
 				b.WriteRune(r)
+			case r == '-' || r == '−':
+				// Keep negative amounts (including -$300) and preserve
+				// digit separators so 10-20 cannot become 1020.
+				next := i + 1
+				if next < len(rs) && unicode.Is(unicode.Sc, rs[next]) {
+					next++
+				}
+				if next < len(rs) && unicode.IsDigit(rs[next]) && (b.Len() == 0 || i > 0 && unicode.IsDigit(rs[i-1])) {
+					b.WriteByte('-')
+				}
 			case (r == ',' || r == '.') && i > 0 && i < len(rs)-1 && unicode.IsDigit(rs[i-1]) && unicode.IsDigit(rs[i+1]):
 				if r == '.' {
 					b.WriteRune(r)
@@ -625,6 +635,20 @@ func allocateCoverage(excerpts []Excerpt, units []speechUnit, gaps []Span, toler
 			if used > 0 {
 				wordsByEx[m.excerpt] += used
 				spansByEx[m.excerpt] = append(spansByEx[m.excerpt], u.span)
+				// A shared word (for example "okay") cannot identify
+				// its speaker. Check the competing turn after assignment
+				// so a forgiven edge trim cannot hide that ambiguity.
+				if m.affinity > 0 {
+					for _, other := range matches[i] {
+						if other.excerpt == m.excerpt || other.affinity == 0 {
+							continue
+						}
+						a, b := excerpts[m.excerpt], excerpts[other.excerpt]
+						if overlaps(a.Start, a.End, b.Start, b.End) > 0 {
+							overlapHints[other.excerpt].alternative = append(overlapHints[other.excerpt].alternative, u.span)
+						}
+					}
+				}
 			}
 		}
 	}
@@ -677,10 +701,39 @@ func inaudibleOnlySpeech(excerpts []Excerpt, units []speechUnit) bool {
 	return false
 }
 
-// Use a shorter reviewer-approved form only when it is present in this
-// excerpt. For example, the single word "2027" can represent the entire
-// checked phrase "twenty twenty seven". Keep the verbatim reference for
-// display and entity checks.
+// Match each spoken occurrence once, preferring the longest form when
+// an alias is a prefix of the original. Missing occurrences stay verbatim
+// so one recognized number cannot shorten a whole repeated reference.
+func applyAliases(words, heard, phrase []string, forms [][]string) []string {
+	var result []string
+	for len(words) >= len(phrase) {
+		if !slices.Equal(words[:len(phrase)], phrase) {
+			result = append(result, words[0])
+			words = words[1:]
+			continue
+		}
+		form := phrase
+		for len(heard) > 0 {
+			var best []string
+			for _, candidate := range forms {
+				if len(candidate) > len(best) && len(heard) >= len(candidate) && slices.Equal(heard[:len(candidate)], candidate) {
+					best = candidate
+				}
+			}
+			if best != nil {
+				form = best
+				heard = heard[len(best):]
+				break
+			}
+			heard = heard[1:]
+		}
+		result = append(result, form...)
+		words = words[len(phrase):]
+	}
+	return append(result, words...)
+}
+
+// Keep the verbatim reference for inspection and entity checks.
 func scoringExcerpts(ref Reference, h Hypothesis) []Excerpt {
 	exs := slices.Clone(ref.Excerpts)
 	for _, entity := range ref.Entities {
@@ -691,29 +744,19 @@ func scoringExcerpts(ref Reference, h Hypothesis) []Excerpt {
 		if len(phrase) < 2 {
 			continue
 		}
+		forms := [][]string{phrase}
+		for _, alias := range entity.Aliases {
+			if alt := normalize(alias); len(alt) > 0 && len(alt) < len(phrase) {
+				forms = append(forms, alt)
+			}
+		}
 		for i, ex := range exs {
 			words := normalize(ex.Text)
 			if ex.Inaudible || !contains(words, phrase) {
 				continue
 			}
 			heard := normalize(excerptHypothesisText(h, ex))
-			if contains(heard, phrase) {
-				continue
-			}
-			for _, alias := range entity.Aliases {
-				alt := normalize(alias)
-				if len(alt) >= len(phrase) || !contains(heard, alt) {
-					continue
-				}
-				for j := 0; j+len(phrase) <= len(words); j++ {
-					if slices.Equal(words[j:j+len(phrase)], phrase) {
-						words = slices.Replace(words, j, j+len(phrase), alt...)
-						break
-					}
-				}
-				exs[i].Text = strings.Join(words, " ")
-				break
-			}
+			exs[i].Text = strings.Join(applyAliases(words, heard, phrase, forms), " ")
 		}
 	}
 	return exs
@@ -1085,7 +1128,16 @@ func nearestAnchor(h Hypothesis, a Anchor) float64 {
 		tokens := normalize(seg.Text)
 		if hasCompleteWords(seg, tokens) {
 			for _, word := range seg.Words {
-				consider(strings.Join(normalize(word.W), " "), word.Start)
+				parts := normalize(word.W)
+				if len(parts) > 1 {
+					consider(strings.Join(parts, " "), word.Start)
+				}
+				for i, part := range parts {
+					// A grouped alignment only fixes the outer boundaries.
+					// Without an end time all tokens share the known start.
+					at := word.Start + max(0, word.End-word.Start)*float64(i)/float64(len(parts))
+					consider(part, at)
+				}
 			}
 			continue
 		}

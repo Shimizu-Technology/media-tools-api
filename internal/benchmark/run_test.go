@@ -561,3 +561,42 @@ func assertUnrankedOverlap(t *testing.T, ref Reference, score SampleScore) {
 		t.Fatalf("ambiguous result entered ranking: %+v", sr)
 	}
 }
+
+func TestReferenceControls(t *testing.T) {
+	dir := t.TempDir()
+	m := &Manifest{Dir: dir}
+	s := &Sample{Code: "A1", Reference: "ref.json", DurationSec: 10}
+	a := Excerpt{End: 10, Speaker: "A", Text: "one two three four"}
+	for _, tc := range []struct {
+		name    string
+		second  Excerpt
+		silence []Span
+		anchors []Anchor
+		valid   bool
+	}{
+		{"same speaker", Excerpt{Start: 5, End: 10, Speaker: "A", Text: "three four"}, nil, nil, false},
+		{"other speaker", Excerpt{Start: 5, End: 10, Speaker: "B", Text: "three four"}, nil, nil, true},
+		{"inaudible", Excerpt{Start: 5, End: 10, Speaker: "A", Inaudible: true}, nil, nil, true},
+		{"reversed silence", Excerpt{}, []Span{{Start: 3, End: 2}}, nil, false},
+		{"negative silence", Excerpt{}, []Span{{Start: -1, End: 2}}, nil, false},
+		{"late silence", Excerpt{}, []Span{{Start: 9, End: 11}}, nil, false},
+		{"bad anchor", Excerpt{}, nil, []Anchor{{Word: "one", Time: 1000}}, false},
+		{"negative anchor", Excerpt{}, nil, []Anchor{{Word: "one", Time: -1}}, false},
+	} {
+		r := Reference{Sample: s.Code, DurationSec: 10, Checked: true, CheckedBy: "test", Excerpts: []Excerpt{a}, Silence: tc.silence, Anchors: tc.anchors}
+		if tc.second.End > 0 {
+			r.Excerpts = append(r.Excerpts, tc.second)
+		}
+		raw, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(m.Resolve(s.Reference), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		s.ReferenceSHA256 = DigestBytes(raw)
+		if _, err = LoadReference(m, s); tc.valid && err != nil || !tc.valid && !errors.Is(err, ErrManifestInvalid) {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+	}
+}

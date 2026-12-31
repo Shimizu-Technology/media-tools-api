@@ -1,6 +1,7 @@
 package benchmark
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -99,7 +100,7 @@ func newGate(t *testing.T, clock *fakeClock, m *Manifest) (*Gate, *Ledger) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := l.RegisterManifest(m); err != nil {
+	if err := l.RegisterManifest(t.Context(), m); err != nil {
 		t.Fatal(err)
 	}
 	v, err := m.VerifySamples([]string{"S1"})
@@ -187,7 +188,7 @@ func TestGateRefusalsNeverReserveOrDial(t *testing.T) {
 			if called || base.calls.Load() != 0 {
 				t.Fatal("dispatch ran after a refusal")
 			}
-			if s, err := l.Status(); err != nil || len(s.Reservations) != 0 {
+			if s, err := l.Status(t.Context()); err != nil || len(s.Reservations) != 0 {
 				t.Fatalf("refusal left a reservation: %+v", s.Reservations)
 			}
 		})
@@ -241,7 +242,7 @@ func TestGateOverCapAndConcurrentDispatch(t *testing.T) {
 	if ok != 20_000/3065 {
 		t.Fatalf("granted %d", ok)
 	}
-	s, setupErr := l.Status()
+	s, setupErr := l.Status(t.Context())
 	if setupErr != nil {
 		t.Fatal(setupErr)
 	}
@@ -291,7 +292,7 @@ func TestExecuteSettlementPaths(t *testing.T) {
 		run("panic", func(context.Context) (Outcome, error) { panic("adapter bug") })
 	}()
 
-	s, setupErr := l.Status()
+	s, setupErr := l.Status(t.Context())
 	if setupErr != nil {
 		t.Fatal(setupErr)
 	}
@@ -364,7 +365,7 @@ func TestGuardedTransport(t *testing.T) {
 	if base.calls.Load() != 1 {
 		t.Fatalf("base transport called %d times, want 1", base.calls.Load())
 	}
-	if err := l.Settle(dispatch.OpID, dispatch.Attempt, 0); err != nil {
+	if err := l.Settle(t.Context(), dispatch.OpID, dispatch.Attempt, 0); err != nil {
 		t.Fatal(err)
 	}
 
@@ -413,7 +414,7 @@ func TestAlreadySentAttemptCannotSettleAsUnsent(t *testing.T) {
 	if err == nil || base.calls.Load() != 1 {
 		t.Fatalf("calls %d, error %v", base.calls.Load(), err)
 	}
-	s, err := l.Status()
+	s, err := l.Status(t.Context())
 	if err != nil || s.AmbiguousMicro != 3065 {
 		t.Fatalf("reservation after dispatch and rejected reuse: %+v, %v", s, err)
 	}
@@ -448,11 +449,11 @@ func TestPermitRechecksApprovalBeforeSending(t *testing.T) {
 				rev := *m
 				rev.Revision++
 				rev.Digest = DigestBytes([]byte("revised"))
-				if err := l.RegisterManifest(&rev); err != nil {
+				if err := l.RegisterManifest(t.Context(), &rev); err != nil {
 					t.Fatal(err)
 				}
 			case "settled":
-				if err := l.Settle(dispatch.OpID, 1, 0); err != nil {
+				if err := l.Settle(t.Context(), dispatch.OpID, 1, 0); err != nil {
 					t.Fatal(err)
 				}
 			case "frozen":
@@ -461,7 +462,7 @@ func TestPermitRechecksApprovalBeforeSending(t *testing.T) {
 				if _, err := g.Authorize(context.Background(), other); err != nil {
 					t.Fatal(err)
 				}
-				if err := l.Settle(other.OpID, 1, 4000); !errors.Is(err, ErrTrialFrozen) {
+				if err := l.Settle(t.Context(), other.OpID, 1, 4000); !errors.Is(err, ErrTrialFrozen) {
 					t.Fatal(err)
 				}
 			}
@@ -482,7 +483,7 @@ func TestBudgetRejectsOverflowingTotal(t *testing.T) {
 	clock := newFakeClock()
 	m := liveManifest(t, clock, nil)
 	_, l := newGate(t, clock, m)
-	_, err := l.Reserve(ReserveRequest{OpID: "overflow", Attempt: 1, MaxAttempts: 1, Lease: time.Minute,
+	_, err := l.Reserve(t.Context(), ReserveRequest{OpID: "overflow", Attempt: 1, MaxAttempts: 1, Lease: time.Minute,
 		ManifestRev: m.Revision, ManifestDigest: m.Digest, Breakdown: map[string]int64{"audio": 1<<63 - 1, "request": 1}})
 	if !errors.Is(err, ErrUnknownCost) {
 		t.Fatalf("overflowing charge accepted: %v", err)
@@ -504,7 +505,7 @@ func TestApprovalRechecksInputAndContext(t *testing.T) {
 	if _, err := g.Authorize(context.Background(), dispatch); !errors.Is(err, ErrSampleFingerprint) {
 		t.Fatalf("changed input accepted: %v", err)
 	}
-	s, err := l.Status()
+	s, err := l.Status(t.Context())
 	if err != nil || len(s.Reservations) != 0 {
 		t.Fatalf("unexpected reservation %+v %v", s, err)
 	}
@@ -534,14 +535,14 @@ func TestGatePendingReservationsCountAgainstSharedBalanceWithoutDoubleCountingSp
 
 	// Once op-1 settles at 1,200, provider balance reflects the deduction (3,800).
 	// Settled spend must NOT be subtracted again, so op-2 (3,065) is now allowed.
-	if err := l.Settle(req1.OpID, 1, 1200); err != nil {
+	if err := l.Settle(t.Context(), req1.OpID, 1, 1200); err != nil {
 		t.Fatal(err)
 	}
 	bal.micro = 3800
 	if _, err := g.Authorize(context.Background(), req2); err != nil {
 		t.Fatalf("settled spend was double counted against balance: %v", err)
 	}
-	if err := l.Settle(req2.OpID, 1, 1200); err != nil {
+	if err := l.Settle(t.Context(), req2.OpID, 1, 1200); err != nil {
 		t.Fatal(err)
 	}
 
@@ -577,8 +578,8 @@ func TestGatePendingReservationsCountAgainstSharedBalanceWithoutDoubleCountingSp
 // but before the authorization can reserve against it.
 type settlingBalance struct{ ledger *Ledger }
 
-func (b settlingBalance) Available(context.Context, string) (int64, bool, error) {
-	return 5000, true, b.ledger.Settle("first", 1, 2500)
+func (b settlingBalance) Available(ctx context.Context, _ string) (int64, bool, error) {
+	return 5000, true, b.ledger.Settle(ctx, "first", 1, 2500)
 }
 
 func TestBalanceLookupRacingSettlement(t *testing.T) {
@@ -597,7 +598,58 @@ func TestBalanceLookupRacingSettlement(t *testing.T) {
 	if _, err := g.Authorize(context.Background(), dispatch); !errors.Is(err, ErrInsufficientBalance) {
 		t.Fatalf("stale balance authorized another 3065 with only 2500 left: %v", err)
 	}
-	if s, err := l.Status(); err != nil || s.SettledMicro != 2500 || len(s.Reservations) != 1 {
+	if s, err := l.Status(t.Context()); err != nil || s.SettledMicro != 2500 || len(s.Reservations) != 1 {
 		t.Fatalf("unexpected reservations: %+v %v", s, err)
+	}
+}
+
+func TestConfirmedOverrunSurvivesSecondRefusal(t *testing.T) {
+	clock := newFakeClock()
+	g, l := newGate(t, clock, liveManifest(t, clock, nil))
+	base := &countingTransport{}
+	tr := GuardedTransport{Base: base, Clock: clock}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, err := g.Execute(ctx, dispatch, func(c context.Context) (Outcome, error) {
+		r, e := http.NewRequestWithContext(c, http.MethodPost, "https://api.example.test/v1", http.NoBody)
+		if e != nil {
+			t.Fatal(e)
+		}
+		response, e := tr.RoundTrip(r)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e = response.Body.Close(); e != nil {
+			t.Fatal(e)
+		}
+		_, e = tr.RoundTrip(r)
+		cancel()
+		return Outcome{ActualMicro: 4000, CostKnown: true}, e
+	})
+	s, e := l.Status(t.Context())
+	if e != nil || base.calls.Load() != 1 || !errors.Is(err, ErrNotSent) || !errors.Is(err, ErrTrialFrozen) || !s.Frozen || s.SettledMicro != 4000 || s.AmbiguousMicro != 0 {
+		t.Fatalf("dispatch %v status %v settled=%d ambiguous=%d frozen=%v", err, e, s.SettledMicro, s.AmbiguousMicro, s.Frozen)
+	}
+}
+
+func TestOversizedJournalEntryRefusedBeforeDispatch(t *testing.T) {
+	clock := newFakeClock()
+	g, l := newGate(t, clock, liveManifest(t, clock, nil))
+	before, err := os.ReadFile(l.journalPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := dispatch
+	req.OpID = strings.Repeat("x", 4<<20)
+	p, err := g.Authorize(t.Context(), req)
+	if err == nil || p != nil {
+		t.Error("oversized permit issued")
+	}
+	after, e := os.ReadFile(l.journalPath())
+	if e != nil || !bytes.Equal(before, after) {
+		t.Errorf("journal changed: %v", e)
+	}
+	if _, e = l.Status(t.Context()); e != nil {
+		t.Error(e)
 	}
 }

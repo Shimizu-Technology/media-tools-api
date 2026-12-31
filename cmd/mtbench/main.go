@@ -16,12 +16,15 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"path/filepath"
 	"strings"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/benchmark"
@@ -54,7 +57,9 @@ func run(args []string, out, stderr io.Writer) (status int) {
 	case "show":
 		err = cmdShow(args[1:], stdout)
 	case "ledger":
-		err = cmdLedger(args[1:], stdout)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer stop()
+		err = cmdLedger(ctx, args[1:], stdout)
 	case "help", "-h", "--help":
 		usage(stdout)
 		return 0
@@ -102,7 +107,14 @@ func (mf *manifestFlags) load() (*benchmark.Manifest, error) {
 	if mf.path == "" {
 		return nil, fmt.Errorf("%w: --manifest is required", benchmark.ErrManifestInvalid)
 	}
-	return benchmark.LoadManifest(mf.path, mf.pin, benchmark.SystemClock{}.Now())
+	m, err := benchmark.LoadManifest(mf.path, mf.pin, benchmark.SystemClock{}.Now())
+	if err != nil {
+		return nil, err
+	}
+	if m.Mode != benchmark.ModeOffline {
+		return nil, fmt.Errorf("%w: live adapters are not part of this build", benchmark.ErrNetworkDisabled)
+	}
+	return m, nil
 }
 
 func newFlags(name string) *flag.FlagSet {
@@ -173,12 +185,36 @@ func cmdRun(args []string, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		if err := os.WriteFile(*jsonOut, append(b, '\n'), 0o600); err != nil {
+		if err := writeReport(*jsonOut, append(b, '\n')); err != nil {
 			return err
 		}
 		fmt.Fprintf(out, "\nreport written to %s\n", *jsonOut)
 	}
 	return nil
+}
+
+// Create the replacement privately before exposing any report bytes.
+// Renaming in the same directory also keeps a previous report intact on failure.
+func writeReport(path string, data []byte) (err error) {
+	if info, statErr := os.Lstat(path); statErr == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("report target must be a regular file")
+	} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return statErr
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".mtbench-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, os.Remove(f.Name()))
+		}
+	}()
+	_, writeErr := f.Write(data)
+	if err = errors.Join(writeErr, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 func cmdShow(args []string, out io.Writer) error {
@@ -259,7 +295,7 @@ func orMissing(s string) string {
 	return s
 }
 
-func cmdLedger(args []string, out io.Writer) error {
+func cmdLedger(ctx context.Context, args []string, out io.Writer) error {
 	if len(args) == 0 {
 		return fmt.Errorf("ledger needs status or recover")
 	}
@@ -276,7 +312,7 @@ func cmdLedger(args []string, out io.Writer) error {
 	}
 	switch args[0] {
 	case "status":
-		s, err := l.Status()
+		s, err := l.Status(ctx)
 		if err != nil {
 			return err
 		}
@@ -290,7 +326,7 @@ func cmdLedger(args []string, out io.Writer) error {
 		if strings.TrimSpace(*reason) == "" {
 			return fmt.Errorf("--reason is required")
 		}
-		ok, err := l.Recover(*reason)
+		ok, err := l.Recover(ctx, *reason)
 		if err != nil {
 			return err
 		}
