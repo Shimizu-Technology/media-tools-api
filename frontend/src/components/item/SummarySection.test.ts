@@ -117,6 +117,31 @@ describe('SummarySection and ChatPanel availability states (UX-02, UX-05)', () =
     expect(dom.container.textContent).not.toContain('First collection');
   });
 
+  it('requires a successful history retry before sending a draft', async () => {
+    apiMocks.getChat.mockRejectedValueOnce(new Error('Offline'))
+      .mockResolvedValueOnce({ messages: [{ id: 'prior', role: 'user', content: 'First question' }] });
+    apiMocks.sendChatMessage.mockResolvedValueOnce({ messages: [{ id: 'new', role: 'user', content: 'New question' }] });
+    sessionStorage.setItem('media-tools:chat-draft:user-1:audio:pending', 'New question');
+    await dom.render(createElement(MemoryRouter, null,
+      createElement(ChatPanel, { itemId: 'pending', itemType: 'audio', placeholder: 'Ask' })));
+    const send = dom.container.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!;
+    const input = dom.container.querySelector('textarea')!;
+    expect(send.disabled).toBe(true);
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    });
+    expect(apiMocks.sendChatMessage).not.toHaveBeenCalled();
+    expect(input.value).toBe('New question');
+    const retry = Array.from(dom.container.querySelectorAll('button')).find((b) => b.textContent === 'Try again');
+    await act(async () => { retry!.click(); });
+    expect(send.disabled).toBe(false);
+    await act(async () => { send.click(); });
+    expect(apiMocks.sendChatMessage).toHaveBeenCalledTimes(1);
+    expect(dom.container.textContent).toContain('First question');
+    expect(dom.container.textContent?.match(/New question/g)).toHaveLength(1);
+    expect(input.value).toBe('');
+  });
+
   it('preserves chat draft across send failure and offers Try again on chat load error', async () => {
     apiMocks.getChat.mockRejectedValueOnce(new Error('Could not load conversation.'));
     apiMocks.getChat.mockResolvedValueOnce({ session: { id: 's1' }, messages: [] });

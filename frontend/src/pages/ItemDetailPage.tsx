@@ -128,7 +128,10 @@ function ItemDetail({ itemType, itemId }: { itemType?: string; itemId?: string }
   const [segmentState, setSegmentState] = useState<{ key: string; list: MediaSegment[] } | null>(null);
   const [videoSummaries, setVideoSummaries] = useState<Summary[] | undefined>(undefined);
   const videoSummary = videoSummaries?.[0];
-  const savedVideoSummary = videoSummaries?.find((summary) => summary.status === 'completed');
+  // A legacy retry can reuse its previous result row. Its status belongs
+  // to the new attempt, while the saved text and citations remain readable.
+  const savedVideoSummary = videoSummaries?.find((summary) =>
+    summary.summary_text?.trim() || parseKeyPoints(summary.key_points).length > 0);
   const [audioSource, setAudioSource] = useState<string | null>(null);
   const [playbackFailed, setPlaybackFailed] = useState(false);
   const [automaticSummaries, setAutomaticSummaries] = useState<boolean | undefined>(undefined);

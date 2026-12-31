@@ -217,7 +217,11 @@ func ReserveForDispatch(ctx context.Context, check func() error) error {
 		if slot.err != nil && slot.undo != nil {
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			slot.err = errors.Join(slot.err, slot.undo(cleanup))
+			// Preserve a clean refusal as-is so callers can distinguish
+			// an expected skip from a failed release of the charge.
+			if err := slot.undo(cleanup); err != nil {
+				slot.err = errors.Join(slot.err, err)
+			}
 		}
 	})
 	if first || slot.err != nil {

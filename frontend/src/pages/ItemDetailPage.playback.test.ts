@@ -14,6 +14,7 @@ const apiMocks = vi.hoisted(() => ({
   getTranscript: vi.fn(),
   getPDFExtraction: vi.fn(),
   getSummaries: vi.fn(),
+  getSummaryErrorMessage: (message: string) => message,
   getErrorMessage: vi.fn((err: unknown) => (err instanceof Error ? err.message : String(err))),
 }));
 
@@ -307,4 +308,22 @@ describe('ItemDetailPage audio playback route-switch and recovery regressions', 
     expect(dom.container.textContent).toContain('Select a missing section to listen');
     expect(apiMocks.getAudioPlaybackUrl).toHaveBeenCalledTimes(2);
   });
+});
+
+it('shows a saved video result when a legacy retry fails on the same row', async () => {
+  dom = createTestDom();
+  apiMocks.getTranscript.mockResolvedValueOnce({
+    id: 'video', status: 'completed', transcript_text: 'Source', title: 'Video',
+    duration: 45, created_at: '2026-12-31T00:00:00Z',
+  });
+  apiMocks.getSummaries.mockResolvedValueOnce([{
+    id: 'prior', status: 'failed', summary_text: 'Previous result', key_points: [],
+    error_message: 'AI summaries and answers are unavailable.',
+  }]);
+  await dom.render(createElement(MemoryRouter, { initialEntries: ['/app/items/transcript/video'] },
+    createElement(Routes, null, createElement(Route, {
+      path: '/app/items/:itemType/:itemId', element: createElement(ItemDetailPage),
+    }))));
+  expect(dom.container.textContent).toContain('AI summaries and answers are unavailable.');
+  expect(dom.container.textContent).toContain('Previous result');
 });

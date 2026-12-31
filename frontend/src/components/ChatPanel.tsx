@@ -86,10 +86,13 @@ function Conversation({ itemId, itemType, placeholder, onCitationClick, autoFocu
     navigate(`${itemDetailPath(citation.item_type, citation.item_id)}${search ? `?${search}` : ''}`);
   };
 
+  // A late history retry could replace or duplicate an answer. Keep the
+  // draft editable until this conversation has loaded successfully.
+  const canSend = !readOnly && !isLoading && !loadError && !isSending && Boolean(input.trim());
   const send = async (event?: FormEvent) => {
     event?.preventDefault();
     const text = input.trim();
-    if (!text || isLoading || isSending || readOnly) return;
+    if (!canSend) return;
     if (!(await requestConsent())) return;
     setIsSending(true);
     setError('');
@@ -158,7 +161,7 @@ function Conversation({ itemId, itemType, placeholder, onCitationClick, autoFocu
             data-autofocus={autoFocus || undefined}
             className="max-h-40 min-h-[42px] flex-1 resize-none bg-transparent py-2.5 leading-6 text-text outline-none placeholder:text-text-secondary [field-sizing:content]"
           />
-          <button type="submit" aria-label="Send" disabled={isLoading || isSending || !input.trim()} className="pressable flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-accent-fill text-on-accent disabled:opacity-40">
+          <button type="submit" aria-label="Send" disabled={!canSend} className="pressable flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-accent-fill text-on-accent disabled:opacity-40">
             {isSending ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowUp className="h-[18px] w-[18px]" />}
           </button>
         </form>

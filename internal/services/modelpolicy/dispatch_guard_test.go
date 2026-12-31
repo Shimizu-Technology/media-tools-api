@@ -309,3 +309,29 @@ func TestDispatchGuardRechecksCutoffAfterDatabaseWait(t *testing.T) {
 		t.Fatalf("cutoff during guard did not block dispatch: %v", err)
 	}
 }
+
+func TestDispatchGuardCleanSkipVersusFailedRefund(t *testing.T) {
+	changed := errors.New("title changed")
+	failed := errors.New("refund failed")
+	for _, refundErr := range []error{nil, failed} {
+		var reserved bool
+		ctx := WithDispatchGuard(t.Context(), func(context.Context) error {
+			if reserved {
+				return changed
+			}
+			return nil
+		})
+		ctx = WithReservation(ctx, func(c context.Context) error {
+			reserved = true
+			OnRefusal(c, func(context.Context) error { return refundErr })
+			return nil
+		})
+		err := ReserveForDispatch(ctx, func() error { return nil })
+		if refundErr == nil && err != changed {
+			t.Fatalf("clean refusal lost its identity: %v", err)
+		}
+		if refundErr != nil && (err == changed || !errors.Is(err, failed) || !errors.Is(err, changed)) {
+			t.Fatalf("refund failure hidden by refusal: %v", err)
+		}
+	}
+}

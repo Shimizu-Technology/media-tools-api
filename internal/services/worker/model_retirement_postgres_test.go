@@ -575,6 +575,17 @@ func TestTextMigrationPreservesChoicesAttributionAndRecovery(t *testing.T) {
 		t.Fatalf("manual title skip changed usage: %+v, want 1", usage)
 	}
 
+	// A manual edit that committed after the dispatch guard ran must
+	// reject the reservation itself, without a compensating refund.
+	guarded := db.WithAutomaticTitleGuard(ctx, audioID, "recording-2026-12-31-10-00-00.wav", &user, nil)
+	if err := db.ReserveAutomaticAIRequest(guarded, &user, nil, audioID+":title"); !errors.Is(err, database.ErrTitleChanged) {
+		t.Fatalf("stale title reservation returned %v", err)
+	}
+	usage, err = db.AccountUsage(ctx, user)
+	if err != nil || usage.AIRequests != 1 {
+		t.Fatalf("stale title charged usage: %+v err=%v", usage, err)
+	}
+
 	// 5. The separately configured title route becomes usable after a manual edit is cleared.
 	if _, err := db.ExecContext(ctx, `UPDATE audio_transcriptions SET title_manually_set=false WHERE id=$1`, audioID); err != nil {
 		t.Fatal(err)
@@ -596,6 +607,32 @@ func TestTextMigrationPreservesChoicesAttributionAndRecovery(t *testing.T) {
 	}
 	if titleCalls != 1 || saved.OriginalName != "Friday Release Sync" {
 		t.Fatalf("migrated title: calls=%d name=%q", titleCalls, saved.OriginalName)
+	}
+
+	// A manual rename during the first provider call must stop the
+	// fallback as well. The first call was made, so its charge remains.
+	if _, err := db.ExecContext(ctx, `UPDATE audio_transcriptions SET original_name='recording-2026-12-31-10-00-00.wav' WHERE id=$1`, audioID); err != nil {
+		t.Fatal(err)
+	}
+	migratedSvc.WithOpenAIFallback("synthetic-key", "fixture/qualified-fallback")
+	renameCalls := 0
+	http.DefaultTransport = checkpointTransport(func(*http.Request) (*http.Response, error) {
+		renameCalls++
+		if _, err := db.ExecContext(ctx, `UPDATE audio_transcriptions SET original_name='Chosen title', title_manually_set=true WHERE id=$1`, audioID); err != nil {
+			return nil, err
+		}
+		return &http.Response{StatusCode: http.StatusBadGateway, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})
+	if err := runAudioSummaryFixture(t, pool, audioID, titlePayload); err != nil {
+		t.Fatal(err)
+	}
+	saved, err = db.GetAudioTranscription(ctx, audioID)
+	if err != nil || renameCalls != 1 || saved.OriginalName != "Chosen title" {
+		t.Fatalf("rename during dispatch: calls=%d err=%v", renameCalls, err)
+	}
+	usage, err = db.AccountUsage(ctx, user)
+	if err != nil || usage.AIRequests != 3 {
+		t.Fatalf("expected one summary and two dispatched titles: %+v err=%v", usage, err)
 	}
 
 	// A new video summary has its own pending row, unlike an audio repeat.
@@ -630,21 +667,25 @@ func TestTextMigrationPreservesChoicesAttributionAndRecovery(t *testing.T) {
 		if recovered.Model != tc.requested {
 			t.Fatalf("recovered model=%q, want %q", recovered.Model, tc.requested)
 		}
-		if tc.requested != "" {
-			var pending models.BackgroundJob
-			if err := db.GetContext(ctx, &pending, `UPDATE background_jobs SET status='running',locked_by=$2,
+		runner := pool
+		expectedError := "This AI model is unavailable"
+		if tc.requested == "" {
+			runner = unavailPool
+			expectedError = "AI summaries and answers are unavailable"
+		}
+		var pending models.BackgroundJob
+		if err := db.GetContext(ctx, &pending, `UPDATE background_jobs SET status='running',locked_by=$2,
                 lease_expires_at=NOW()+interval '1 minute',attempts=attempts+1
-                WHERE resource_id=$1 AND job_type='summary_generation' AND status='queued' RETURNING *`, id, pool.instanceID); err != nil {
-				t.Fatal(err)
-			}
-			pool.runClaimedJob(0, &pending)
-			result, err := db.GetSummary(ctx, id)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if result.Status != models.StatusFailed || !strings.Contains(result.ErrorMessage, "This AI model is unavailable") || titleCalls != 1 {
-				t.Fatalf("retired choice lost after restart: status=%s message=%q calls=%d", result.Status, result.ErrorMessage, titleCalls)
-			}
+                WHERE resource_id=$1 AND job_type='summary_generation' AND status='queued' RETURNING *`, id, runner.instanceID); err != nil {
+			t.Fatal(err)
+		}
+		runner.runClaimedJob(0, &pending)
+		result, err := db.GetSummary(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.Status != models.StatusFailed || !strings.Contains(result.ErrorMessage, expectedError) || result.SummaryText != tc.result || result.ModelUsed != "openai/gpt-4o" || renameCalls != 1 {
+			t.Fatalf("video recovery: status=%s message=%q model=%q text=%q calls=%d", result.Status, result.ErrorMessage, result.ModelUsed, result.SummaryText, renameCalls)
 		}
 	}
 }

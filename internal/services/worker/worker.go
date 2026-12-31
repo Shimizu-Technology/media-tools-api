@@ -1575,24 +1575,10 @@ func (p *Pool) generateAudioTitle(ctx context.Context, job Job, at *models.Audio
 			text = strings.ToValidUTF8(text[:12000], "")
 		}
 		dispatchCtx := p.withJobUsage(ctx, job, at.UserID, at.APIKeyID, "title")
-		// The summary provider and quota locks can take long enough for a
-		// manual rename. Recheck before each title request, including fallback.
-		changed := errors.New("automatic title no longer needed")
-		dispatchCtx = modelpolicy.WithDispatchGuard(dispatchCtx, func(c context.Context) error {
-			var eligible bool
-			if err := p.db.GetContext(c, &eligible, `SELECT EXISTS(SELECT FROM audio_transcriptions
-                WHERE id=$1 AND original_name=$2 AND NOT title_manually_set
-                  AND status='completed' AND user_id IS NOT DISTINCT FROM $3::uuid
-                  AND api_key_id IS NOT DISTINCT FROM $4::uuid)`, at.ID, source, at.UserID, at.APIKeyID); err != nil {
-				return fmt.Errorf("check automatic title eligibility: %w", err)
-			}
-			if !eligible {
-				return changed
-			}
-			return nil
-		})
+		dispatchCtx = p.db.WithAutomaticTitleGuard(dispatchCtx, at.ID, source, at.UserID, at.APIKeyID)
 		title, _, err := p.summarizer.GenerateTitle(dispatchCtx, text)
-		if errors.Is(err, changed) {
+		// A joined refund failure needs to reach the worker even after a rename.
+		if err == database.ErrTitleChanged {
 			return nil
 		}
 		if err != nil {
