@@ -14,6 +14,12 @@ import (
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
 )
 
+// Resolve new usage in a statement AFTER locking the account policy.
+// NOW() would retain the transaction's pre-lock month across midnight.
+// statement_timestamp() also keeps every branch of one lookup consistent.
+const usageClockSQL = `statement_timestamp()`
+const usageMonthSQL = `date_trunc('month',` + usageClockSQL + ` AT TIME ZONE 'UTC')::date`
+
 var ErrMonthlyUsageCap = errors.New("monthly usage cap reached")
 
 func IsUsageCap(err error) bool {
@@ -49,7 +55,7 @@ func (db *DB) EnsureUsagePolicy(ctx context.Context, userID string, minutes, ai 
 }
 func (db *DB) AccountUsage(ctx context.Context, userID string) (*Usage, error) {
 	var usage Usage
-	err := db.GetContext(ctx, &usage, `SELECT date_trunc('month',NOW() AT TIME ZONE 'UTC')::date AS month,p.transcription_limit_seconds,p.ai_request_limit,p.exempt,COALESCE(u.transcription_seconds,0) AS transcription_seconds,COALESCE(u.ai_requests,0) AS ai_requests FROM account_usage_policies p LEFT JOIN account_monthly_usage u ON u.user_id=p.user_id AND u.month=date_trunc('month',NOW() AT TIME ZONE 'UTC')::date WHERE p.user_id=$1`, userID)
+	err := db.GetContext(ctx, &usage, `SELECT `+usageMonthSQL+` AS month,p.transcription_limit_seconds,p.ai_request_limit,p.exempt,COALESCE(u.transcription_seconds,0) AS transcription_seconds,COALESCE(u.ai_requests,0) AS ai_requests FROM account_usage_policies p LEFT JOIN account_monthly_usage u ON u.user_id=p.user_id AND u.month=`+usageMonthSQL+` WHERE p.user_id=$1`, userID)
 	return &usage, err
 }
 func (db *DB) ReserveAIRequest(ctx context.Context, userID string) (time.Time, error) {
@@ -91,7 +97,7 @@ func reserveAIRequestTx(ctx context.Context, tx *sqlx.Tx, userID string) (time.T
 		return time.Time{}, nil
 	}
 	var month time.Time
-	err = tx.QueryRowContext(ctx, `INSERT INTO account_monthly_usage(user_id,month,ai_requests) VALUES($1,date_trunc('month',NOW() AT TIME ZONE 'UTC')::date,1) ON CONFLICT(user_id,month) DO UPDATE SET ai_requests=account_monthly_usage.ai_requests+1 WHERE account_monthly_usage.ai_requests<$2 RETURNING month`, userID, limit).Scan(&month)
+	err = tx.QueryRowContext(ctx, `INSERT INTO account_monthly_usage(user_id,month,ai_requests) VALUES($1,`+usageMonthSQL+`,1) ON CONFLICT(user_id,month) DO UPDATE SET ai_requests=account_monthly_usage.ai_requests+1 WHERE account_monthly_usage.ai_requests<$2 RETURNING month`, userID, limit).Scan(&month)
 	if errors.Is(err, sql.ErrNoRows) {
 		return time.Time{}, ErrMonthlyUsageCap
 	}
@@ -181,14 +187,14 @@ func (db *DB) applyDuration(ctx context.Context, userID, apiKeyID *string, resou
 				-- A saved operation month always wins, including after refund.
 				WHEN $3::date IS NOT NULL THEN month=$3::date
 				-- Only pre-upgrade recoveries may reuse earlier paid months.
-				WHEN paid THEN month>=COALESCE($4::date,date_trunc('month',NOW() AT TIME ZONE 'UTC')::date)
+				WHEN paid THEN month>=COALESCE($4::date,`+usageMonthSQL+`)
 				-- A provisional hold belongs to the admission transaction.
-				ELSE month=COALESCE($5::date,date_trunc('month',NOW() AT TIME ZONE 'UTC')::date)
+				ELSE month=COALESCE($5::date,`+usageMonthSQL+`)
 					AND NOT EXISTS(SELECT 1 FROM ledger WHERE paid)
 			END
 			ORDER BY month LIMIT 1
 		), period AS (
-			SELECT COALESCE($3::date,(SELECT month FROM anchor), date_trunc('month',NOW() AT TIME ZONE 'UTC')::date) AS month
+			SELECT COALESCE($3::date,(SELECT month FROM anchor), `+usageMonthSQL+`) AS month
 		)
 		SELECT p.month, COALESCE(a.seconds,0), COALESCE(a.paid,FALSE), COALESCE(m.transcription_seconds,0)
 		FROM period p LEFT JOIN anchor a USING(month)
@@ -329,7 +335,7 @@ func (db *DB) ReserveAutomaticAIRequest(ctx context.Context, userID, apiKeyID *s
 	err = tx.QueryRowContext(ctx, `INSERT INTO account_ai_request_reservations(user_id,reservation_key,month)
 		VALUES($1,$2,COALESCE($3::date,
 			(SELECT min(month) FROM account_ai_request_reservations WHERE user_id=$1 AND reservation_key=$2),
-			date_trunc('month',NOW() AT TIME ZONE 'UTC')::date))
+			`+usageMonthSQL+`))
 		ON CONFLICT(user_id,reservation_key,month) DO UPDATE
 		SET unrefused_attempts=account_ai_request_reservations.unrefused_attempts+1
 		RETURNING month,unrefused_attempts`, account, key, period.month).Scan(&month, &attempts)

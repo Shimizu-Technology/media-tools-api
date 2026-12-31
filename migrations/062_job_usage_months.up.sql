@@ -4,6 +4,21 @@
 ALTER TABLE background_jobs ADD COLUMN usage_months JSONB;
 ALTER TABLE background_jobs ALTER COLUMN usage_months SET DEFAULT '{}'::jsonb;
 
+-- The ALTER lock closes the race after application preflight. A worker
+-- from 061 may already have spent a previous month's quota. Even deferred
+-- retries with reset attempts keep started_at. Drain them before upgrading.
+DO $$
+BEGIN
+ IF EXISTS (
+  SELECT FROM background_jobs
+  WHERE job_type IN ('audio_transcription','transcript_extraction')
+    AND (status='running' OR (status='queued' AND started_at IS NOT NULL))
+ ) THEN
+  RAISE EXCEPTION 'drain started speech jobs before migration 062';
+ END IF;
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION reserve_media_admission() RETURNS TRIGGER AS $$
 DECLARE account UUID; reserved BIGINT; admitted DATE;
 BEGIN

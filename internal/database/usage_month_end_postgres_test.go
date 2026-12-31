@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -755,20 +756,24 @@ func TestMonthEndMigration062RollbackAndReapply(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	apply := func(direction string) {
+	// Isolate queue contents from other test fixtures and keep table locks local.
+	if _, err := tx.ExecContext(ctx, `CREATE TEMP TABLE background_jobs (LIKE public.background_jobs INCLUDING ALL) ON COMMIT DROP`); err != nil {
+		t.Fatal(err)
+	}
+	apply := func(direction string) error {
 		t.Helper()
 		script, err := os.ReadFile(filepath.Join("..", "..", "migrations", "062_job_usage_months."+direction+".sql"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := tx.ExecContext(ctx, string(script)); err != nil {
-			t.Fatal(err)
-		}
+		_, err = tx.ExecContext(ctx, string(script))
+		return err
 	}
-	apply("down")
+	if err := apply("down"); err != nil {
+		t.Fatal(err)
+	}
 	var exists bool
-	if err := tx.GetContext(ctx, &exists, `SELECT EXISTS(SELECT FROM information_schema.columns
-       WHERE table_name='background_jobs' AND column_name='usage_months')`); err != nil || exists {
+	if err := tx.GetContext(ctx, &exists, `SELECT EXISTS(SELECT FROM pg_attribute WHERE attrelid='background_jobs'::regclass AND attname='usage_months' AND NOT attisdropped)`); err != nil || exists {
 		t.Fatalf("rollback column still present=%t err=%v", exists, err)
 	}
 	newJob := func() string {
@@ -781,11 +786,61 @@ func TestMonthEndMigration062RollbackAndReapply(t *testing.T) {
 		return id
 	}
 	legacy := newJob()
-	apply("up")
+	for _, kind := range []string{"audio_transcription", "transcript_extraction"} {
+		if _, err := tx.ExecContext(ctx, `SAVEPOINT before_retry`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO background_jobs(job_type,resource_id,started_at,run_at,attempts)
+           VALUES($1,gen_random_uuid(),now()-interval '1 day',now()+interval '1 day',0)`, kind); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkSpeechDrain(ctx, tx); err == nil || !strings.Contains(err.Error(), "drain started speech jobs") {
+			t.Fatalf("preflight did not reject deferred %s: %v", kind, err)
+		}
+		if err := apply("up"); err == nil || !strings.Contains(err.Error(), "drain started speech jobs") {
+			t.Fatalf("migration did not reject deferred %s: %v", kind, err)
+		}
+		if _, err := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT before_retry`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := checkSpeechDrain(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	if err := apply("up"); err != nil {
+		t.Fatal(err)
+	}
 	fresh := newJob()
 	var valid bool
 	if err := tx.GetContext(ctx, &valid, `SELECT a.usage_months IS NULL AND b.usage_months='{}'::jsonb
       FROM background_jobs a,background_jobs b WHERE a.id=$1 AND b.id=$2`, legacy, fresh); err != nil || !valid {
 		t.Fatalf("migration did not distinguish existing and new jobs: valid=%t err=%v", valid, err)
+	}
+}
+
+// Place the UTC boundary between the policy lock and the next statement
+// without waiting for a real calendar rollover or changing the server clock.
+func TestMonthEndUsageClockAfterPolicyLock(t *testing.T) {
+	db := openPostgresIntegrationDB(t)
+	ctx := t.Context()
+	user := createPasswordTestUser(t, db)
+	if err := db.EnsureUsagePolicy(ctx, user, 3, 2, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `SELECT 1 FROM account_usage_policies WHERE user_id=$1 FOR UPDATE`, user); err != nil {
+		t.Fatal(err)
+	}
+	var correct bool
+	// Shift transaction start just before midnight. The usage clock
+	// must advance past it, while NOW() would still report December.
+	if err := tx.GetContext(ctx, &correct, `SELECT
+      timestamptz '2027-01-01 00:00:00+00' - interval '1 microsecond'
+        + (`+usageClockSQL+` - transaction_timestamp()) >= timestamptz '2027-01-01 00:00:00+00'`); err != nil || !correct {
+		t.Fatalf("reservation used the pre-lock transaction clock: %v", err)
 	}
 }

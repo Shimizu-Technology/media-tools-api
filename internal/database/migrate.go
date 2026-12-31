@@ -74,6 +74,14 @@ func (db *DB) RunMigrations(migrationsPath string) error {
 		}
 	}
 
+	// Avoid marking 062 dirty when an older worker has started speech
+	// work, including delayed retries that won't show up in a ready queue.
+	if tableExists && !dirty && currentVersion >= 37 && currentVersion < 62 && latestVersion >= 62 {
+		if err := checkSpeechDrain(ctx, db); err != nil {
+			return err
+		}
+	}
+
 	// Create a postgres driver instance for golang-migrate
 	driver, err := postgres.WithInstance(db.DB.DB, &postgres.Config{})
 	if err != nil {
@@ -104,6 +112,21 @@ func (db *DB) RunMigrations(migrationsPath string) error {
 		log.Printf("📦 Database: migrated to version %d (dirty: %v)", version, dirty)
 	}
 
+	return nil
+}
+
+func checkSpeechDrain(ctx context.Context, q sqlx.QueryerContext) error {
+	var active bool
+	if err := sqlx.GetContext(ctx, q, &active, `SELECT EXISTS (
+        SELECT FROM background_jobs
+        WHERE job_type IN ('audio_transcription','transcript_extraction')
+          AND (status='running' OR (status='queued' AND started_at IS NOT NULL))
+    )`); err != nil {
+		return fmt.Errorf("check speech jobs before migration 062: %w", err)
+	}
+	if active {
+		return fmt.Errorf("drain started speech jobs before migration 062")
+	}
 	return nil
 }
 
