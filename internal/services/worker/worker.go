@@ -223,6 +223,7 @@ type Pool struct {
 	audioTranscriber       *audio.Transcriber // Audio transcription via Whisper
 	transcriptFormatter    *transcriptformat.Formatter
 	audioStorage           *storage.S3
+	audioTempRoot          string // Parent directory for per-attempt audio temp dirs ("" uses os.TempDir())
 	timings                *diagnostics.AudioTimingTracker
 	chunkConcurrency       int
 	transcriptionSem       chan struct{}
@@ -459,6 +460,14 @@ func (p *Pool) signalWorkers() {
 	case p.wake <- struct{}{}:
 	default:
 	}
+}
+
+// wakeAfterAudioPublication wakes a worker to pick up derivative jobs
+// (formatting, waveform, optional summary) already persisted inside the audio
+// completion transaction, without re-inserting queue rows that a concurrent
+// delete may have revoked.
+func (p *Pool) wakeAfterAudioPublication() {
+	p.signalWorkers()
 }
 
 // QueueSize returns the current number of jobs in the queue.
@@ -1009,6 +1018,7 @@ func (p *Pool) runClaimedJob(workerNumber int, claimed *models.BackgroundJob) {
 			if changed {
 				switch job.Type {
 				case JobAudioTranscription:
+					cleanupTerminalLocalAudioSource(job.Payload)
 					p.finishAudioFailure(markCtx, job.ID, failureMessage)
 				case JobSummaryGeneration:
 					p.notifySummaryFailure(markCtx, job.ID, failureMessage)
@@ -1596,9 +1606,6 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 	}()
 
 	if err := p.audioTranscriber.CheckAvailability(); err != nil {
-		if payload.TempFilePath != "" {
-			_ = os.Remove(payload.TempFilePath)
-		}
 		return err
 	}
 
@@ -1618,12 +1625,12 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 	prepStart = time.Now()
 	currentStage = "preparation"
 
-	if payload.TempFilePath != "" {
-		if _, err := os.Stat(payload.TempFilePath); err != nil {
-			payload.TempFilePath = ""
-		}
-	}
-	if payload.TempFilePath == "" {
+	workspace := newAudioAttemptWorkspace(p.audioTempRoot, at.ID)
+	defer workspace.Cleanup()
+
+	if workspace.useLocalSource(payload.TempFilePath) {
+		log.Printf("📁 Audio job %s using local upload file %s", at.ID, workspace.sourcePath)
+	} else {
 		if payload.AudioS3Key == "" {
 			payload.AudioS3Key = at.AudioS3Key
 		}
@@ -1638,43 +1645,29 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 			}
 		}
 		log.Printf("⬇️  Audio job %s downloading source from storage key %s", at.ID, payload.AudioS3Key)
-		ext := filepath.Ext(at.Filename)
-		if ext == "" {
-			ext = ".webm"
-		}
-		payload.TempFilePath = filepath.Join(os.TempDir(), fmt.Sprintf("%s%s", at.ID, ext))
-		if err := p.audioStorage.DownloadFile(ctx, payload.AudioS3Key, payload.TempFilePath); err != nil {
+		downloadedPath, err := workspace.downloadSource(ctx, at.Filename, payload.AudioS3Key, p.audioStorage.DownloadFile)
+		if err != nil {
 			if isRetryableError(err) {
 				return err
 			}
 
 			return fmt.Errorf("failed to download source audio: %w", err)
 		}
-		log.Printf("✅ Audio job %s downloaded source to %s", at.ID, payload.TempFilePath)
+		log.Printf("✅ Audio job %s downloaded source to %s", at.ID, downloadedPath)
 		currentStage = "preparation"
-	} else {
-		log.Printf("📁 Audio job %s using local upload file %s", at.ID, payload.TempFilePath)
 	}
 
-	// Ensure temp file is always cleaned up
-	defer os.Remove(payload.TempFilePath)
+	sourcePath := workspace.sourcePath
+	transcriptionPath := sourcePath
 
-	transcriptionPath := payload.TempFilePath
-	var cleanupPaths []string
-	defer func() {
-		for _, p := range cleanupPaths {
-			_ = os.Remove(p)
-		}
-	}()
-
-	fileInfo, err := os.Stat(payload.TempFilePath)
+	fileInfo, err := os.Stat(sourcePath)
 	if err != nil {
 
 		return fmt.Errorf("failed to stat temp file: %w", err)
 	}
 	metrics.SourceBytes = diagnostics.Int64Ptr(fileInfo.Size())
-	log.Printf("📊 Audio job %s source ready: %s (%.1fMB)", at.ID, filepath.Ext(payload.TempFilePath), bytesToMB(fileInfo.Size()))
-	sourceDuration, probeErr := probeMediaDuration(ctx, payload.TempFilePath)
+	log.Printf("📊 Audio job %s source ready: %s (%.1fMB)", at.ID, filepath.Ext(sourcePath), bytesToMB(fileInfo.Size()))
+	sourceDuration, probeErr := probeMediaDuration(ctx, sourcePath)
 	if probeErr != nil {
 		if IsInvalidAudioSourceError(probeErr) {
 			log.Printf("❌ Audio job %s source validation failed: %v", at.ID, probeErr)
@@ -1703,13 +1696,16 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 	// one part costs little, while silently reverting to a single Whisper request
 	// can recreate the long-silence hallucination this path is meant to contain.
 	shouldChunkForRecovery := probeErr != nil || sourceDuration >= whisperDurationChunkThresholdSeconds
-	if fileInfo.Size() > whisperTargetBytes || requiresWhisperTranscode(payload.TempFilePath) || shouldChunkForRecovery {
+	if fileInfo.Size() > whisperTargetBytes || requiresWhisperTranscode(sourcePath) || shouldChunkForRecovery {
 		if err := p.db.UpdateAudioProcessingWithLease(ctx, lease, at.ID, "transcoding", 25); err != nil {
 			if isLeaseLostError(err) {
 				return err
 			}
 		}
-		compressedPath := payload.TempFilePath + ".whisper" + whisperPreparedExtension
+		compressedPath, err := workspace.transcodePath()
+		if err != nil {
+			return err
+		}
 		log.Printf("🎚️  Audio job %s preparing recording for Whisper: %s (%.1fMB)", at.ID, "[recording]", bytesToMB(fileInfo.Size()))
 		lastLoggedTranscodeProgress := 25
 		transcodeCtx, cancelTranscode := context.WithCancel(ctx)
@@ -1728,7 +1724,7 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 				log.Printf("🎚️  Audio job %s transcode progress: %d%%", at.ID, progress)
 			}
 		}
-		if err := transcodeForWhisper(transcodeCtx, payload.TempFilePath, compressedPath, transcodeProgress); err != nil {
+		if err := transcodeForWhisper(transcodeCtx, sourcePath, compressedPath, transcodeProgress); err != nil {
 			if transcodeLeaseLost.Load() {
 				return database.ErrJobLeaseLost
 			}
@@ -1741,7 +1737,6 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 			}
 			return fmt.Errorf("failed to transcode large audio: %w", err)
 		}
-		cleanupPaths = append(cleanupPaths, compressedPath)
 
 		compressedInfo, err := os.Stat(compressedPath)
 		if err != nil {
@@ -1772,7 +1767,6 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 
 					return fmt.Errorf("failed to split compressed audio: %w", err)
 				}
-				cleanupPaths = append(cleanupPaths, segmentPaths...)
 
 				oversized := false
 				largestSegmentBytes := int64(0)
@@ -1797,6 +1791,9 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 					break
 				}
 
+				for _, segmentPath := range segmentPaths {
+					_ = os.Remove(segmentPath)
+				}
 				log.Printf("🧩 Audio job %s segments still too large at %ds (largest %.1fMB); retrying smaller segments", at.ID, segmentSeconds, bytesToMB(largestSegmentBytes))
 				segmentSeconds /= 2
 				if segmentSeconds < 120 {
@@ -1984,6 +1981,7 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 		if failErr != nil {
 			log.Printf("⚠️  Failed to expose terminal status for audio transcription %s: %v", at.ID, failErr)
 		} else if failed {
+			workspace.RemoveSharedLocalSource()
 			log.Printf("Audio %s failed while saving its transcript", at.ID)
 			p.finishAudioFailure(ctx, at.ID, message)
 			return &jobAlreadyFailedError{err: fmt.Errorf("failed to save transcription and evidence: %w", err)}
@@ -1994,20 +1992,17 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 		return errAudioStopped
 	}
 	job.markClosed()
-	// Stop at commit, before formatting, wake-up and webhook work.
+	workspace.RemoveSharedLocalSource()
+	// Stop at commit, before wake-up and webhook work.
 	published = true
 	attempt.Finish(diagnostics.AttemptUpdate{
 		Stages: stages, HasStages: true, Metrics: metrics, Readable: true, Outcome: diagnostics.OutcomeSucceeded,
 	})
-	if at.FormattingStatus == "pending" {
-		// Completion persisted the formatting job in the same transaction. Submit
-		// refreshes that idempotent row and, most importantly, wakes a worker.
-		if err := p.Submit(Job{ID: at.ID, Type: JobAudioTranscriptFormat, CreatedAt: time.Now()}); err != nil {
-			log.Printf("⚠️  Transcript formatting for %s is queued durably; wake refresh failed: %v", at.ID, err)
-		}
-	}
 
-	p.signalWorkers()
+	// Completion already enqueued derivative jobs (formatting, waveform, and
+	// optional summary) inside the same database transaction. Wake workers
+	// without calling Submit so a concurrent delete cannot be undone.
+	p.wakeAfterAudioPublication()
 	p.NotifyWebhook("audio.completed", at.UserID, at.APIKeyID, at)
 	log.Printf("✅ Audio transcription completed: %s (%s, %.0fs, %d words)",
 		"[recording]", language, duration, at.WordCount)
