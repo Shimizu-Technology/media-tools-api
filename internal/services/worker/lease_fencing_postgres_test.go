@@ -240,6 +240,11 @@ func TestWorkerExpiryReclaimSinglePublicationAndSingleWebhook(t *testing.T) {
 }
 
 func TestWorkerLateFailureAfterReplacementDoesNotOverwriteOrNotify(t *testing.T) {
+	t.Run("late failure", func(t *testing.T) { checkReplacedAudioWorker(t, false) })
+	t.Run("heartbeat cancels provider", func(t *testing.T) { checkReplacedAudioWorker(t, true) })
+}
+
+func checkReplacedAudioWorker(t *testing.T, waitHeartbeat bool) {
 	db := backfillDB(t)
 	ctx := context.Background()
 
@@ -272,12 +277,12 @@ func TestWorkerLateFailureAfterReplacementDoesNotOverwriteOrNotify(t *testing.T)
 
 	payloadA, _ := json.Marshal(AudioPayload{AudioID: audioID, TempFilePath: audioPathA, OriginalName: "Synthetic late fail.wav"})
 
-	workerAInProvider := make(chan struct{})
+	workerAInProvider := make(chan context.Context, 1)
 	releaseWorkerA := make(chan struct{})
 	originalTransport := http.DefaultTransport
 	http.DefaultTransport = checkpointTransport(func(r *http.Request) (*http.Response, error) {
 		_, _ = io.Copy(io.Discard, r.Body)
-		close(workerAInProvider)
+		workerAInProvider <- r.Context()
 		<-releaseWorkerA
 		// Non-retryable 400 error arriving after a replacement already claimed the job.
 		return &http.Response{
@@ -295,6 +300,9 @@ func TestWorkerLateFailureAfterReplacementDoesNotOverwriteOrNotify(t *testing.T)
 
 	pool := NewPool(1, 2, db, nil, nil)
 	pool.leaseDuration = 5 * time.Minute
+	if waitHeartbeat {
+		pool.leaseDuration = 1500 * time.Millisecond
+	}
 	pool.SetAudioTranscriber(transcriber)
 	pool.SetWebhookService(whSvc)
 	defer pool.Stop()
@@ -316,7 +324,22 @@ func TestWorkerLateFailureAfterReplacementDoesNotOverwriteOrNotify(t *testing.T)
 		pool.runClaimedJob(0, &jobA)
 	}()
 
-	<-workerAInProvider
+	defer func() {
+		select {
+		case <-releaseWorkerA:
+		default:
+			close(releaseWorkerA)
+		}
+		<-done
+	}()
+	var provider context.Context
+	select {
+	case provider = <-workerAInProvider:
+	case <-done:
+		t.Fatal("worker stopped before entering provider")
+	case <-time.After(10 * time.Second):
+		t.Fatal("worker did not enter provider")
+	}
 
 	// Expire claim-old and simulate a replacement claim from the same pool taking control.
 	if err := db.ExpireBackgroundJobLeaseWithLease(ctx, database.JobLease{
@@ -335,10 +358,24 @@ func TestWorkerLateFailureAfterReplacementDoesNotOverwriteOrNotify(t *testing.T)
 		t.Fatal(err)
 	}
 
+	if waitHeartbeat {
+		select {
+		case <-provider.Done():
+			if provider.Err() != context.Canceled {
+				t.Fatalf("unexpected provider cancellation: %v", provider.Err())
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("lost heartbeat left provider running")
+		}
+	}
+
 	// Release claim-old so its failure arrives while claim-replacement is active.
 	close(releaseWorkerA)
 	<-done
 
+	if _, err := os.Stat(audioPathA); err != nil {
+		t.Fatalf("lost claim removed the replacement's local input: %v", err)
+	}
 	events := leaseTestEvents(t, db, wh, whSvc, pool)
 
 	// Replacement job and audio status must remain active and untouched.

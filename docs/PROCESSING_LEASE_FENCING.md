@@ -4,19 +4,21 @@ Issue: [#148](https://github.com/Shimizu-Technology/media-tools-api/issues/148) 
 
 ## Overview
 
-Media Tools enforces single-owner control for durable background processing attempts across lease expiry, process restart, repeated claims (including distinct claims from the same worker pool), user cancellation ("Stop processing"), item deletion, and mixed-version deployments.
+Media Tools enforces single-owner control for durable background processing attempts across lease expiry, process restart, repeated claims (including distinct claims from the same worker pool), user cancellation ("Stop processing"), and item deletion. Older binaries cannot safely share active work with this release. The extra database checks for legacy writers cover audio transcription fields, checkpoints and segment writes during an attempt or its retry delay. Other media and enrichment depend on draining all workers before migration.
 
 ## Mechanism
 
 1. **Per-claim `lease_token` (`migrations/061_fence_processing_attempts.up.sql`)**:
    - Every claim of a `background_jobs` row generates a fresh UUID `lease_token` (even when `attempts` resets or the same worker pool reclaims an expired row).
+   - `started_at` records the first claim. It survives requeue even when attempts reset. A queued retry has no authorized publisher, so late progress, checkpoint, evidence and publication writes are refused.
    - Leaving `running` (`queued`, `completed`, `failed`) clears `lease_token = NULL`.
    - `audio_transcriptions.source_revision` increments monotonically on each committed publication.
 
 2. **Application-level lease authentication (`internal/database/job_lease.go`, `background_jobs.go`, `summary_lease.go`, `usage_claim.go`)**:
-   - Every heartbeat, release, requeue, terminal failure, start, progress update, chunk checkpoint write, summary/formatting/waveform write, and publication transaction locks the `background_jobs` row FIRST (`FOR UPDATE`, canonical lock order), verifies `id`, `job_type`, `resource_id`, `status = 'running'`, `locked_by`, `lease_token`, and database clock (`lease_expires_at > clock_timestamp()`), and sets transaction-local `app.job_lease_token`.
-   - Heartbeat loss (`ErrJobLeaseLost`) immediately cancels the in-flight job's derived context so stalled work stops without additional provider I/O or notifications.
+   - A worker updating a resource locks the job first, checks its identity, owner, token and expiry against the database clock, then sets the transaction-local `app.job_lease_token`. Single-statement lease changes check ownership and expiry in their update predicate.
+   - Heartbeat loss (`ErrJobLeaseLost`) cancels the in-flight request context. A request already sent may still be billed. A heartbeat that observes a completed job cannot cancel the remaining batch bookkeeping or failure notification.
    - `CompleteAudioTranscriptionWithSegmentsWithLease`, `CompleteTranscriptWithSegmentsWithLease`, and `CompleteAudioWaveformWithLease` publish results, swap evidence, schedule derivative jobs, and mark `background_jobs` `completed` in a single atomic transaction.
+   - Each attempt downloads and transcodes in its own temporary directory. Losing a lease preserves any shared local input. A successful publication wakes consumers of jobs already queued in the transaction.
    - Completion and failure webhooks fire only after commit by the caller that actually transitioned the row, preventing duplicate notifications.
 
 3. **Database-level fencing triggers (mixed-version protection)**:
@@ -27,6 +29,7 @@ Media Tools enforces single-owner control for durable background processing atte
 
 4. **Cancellation & Deletion Precedence**:
    - `CancelAudioTranscriptionForActor` atomically revokes active `audio_transcription` `background_jobs` rows and marks the audio item `failed` while preserving accepted audio storage (`audio_s3_key`) and prior usable results (`transcript_text`, `summary_text`, `media_segments`, `transcript_chat_sessions`).
+   - Deletion locks the parent before reading the job list, so it sees work committed while waiting for that lock. If a worker holds a job, deletion releases the parent and retries for a bounded time. This prevents a lock cycle.
    - `DeleteAudioTranscriptionForActor`, `DeleteAudioTranscription`, `DeleteTranscriptForActor`, and `DeleteTranscript` atomically revoke all active `background_jobs` rows for the resource before deleting segments and the resource row.
 
 ## Safe Deployment & Rollback Boundaries

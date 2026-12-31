@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jmoiron/sqlx"
 )
 
@@ -45,18 +46,49 @@ func marshalAudioTranscriptFormattingPayload(audioID string) (string, error) {
 // Revoke jobs before deleting their source. Only rows transitioned here
 // can own an unused manual reservation. Never refund a dispatched request.
 // Callers supply a fixed SQL predicate and bind all resource and actor IDs.
-func revokeDeletedJobs(ctx context.Context, tx *sqlx.Tx, predicate string, args ...any) error {
+func revokeDeletedJobs(ctx context.Context, tx *sqlx.Tx, source, predicate string, args ...any) error {
 	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.job_control','delete',true)`); err != nil {
 		return err
 	}
+	// Lock the parent before taking the revocation snapshot. Admissions and
+	// publications that already hold it may add jobs while Delete is waiting.
+	// Workers lock their job first, so never wait on a job with the parent
+	// locked. If busy, release the parent and retry with a fresh snapshot.
 	var jobs []models.BackgroundJob
-	if err := tx.SelectContext(ctx, &jobs, `
+	if _, err := tx.ExecContext(ctx, "SAVEPOINT revoke_jobs"); err != nil {
+		return err
+	}
+	for attempt := 0; ; attempt++ {
+		if _, err := tx.ExecContext(ctx, "SELECT id FROM "+source+" WHERE id=$1 FOR UPDATE", args[0]); err != nil {
+			return err
+		}
+		err := tx.SelectContext(ctx, &jobs, `
+  WITH targets AS MATERIALIZED (
+      SELECT id FROM background_jobs
+      WHERE status IN ('queued','running') AND (`+predicate+`)
+      ORDER BY id FOR UPDATE NOWAIT
+  )
   UPDATE background_jobs
   SET status='failed',completed_at=NOW(),locked_by=NULL,locked_at=NULL,
       lease_expires_at=NULL,lease_token=NULL,last_error='Resource was deleted.'
-  WHERE status IN ('queued','running') AND (`+predicate+`)
-  RETURNING job_type,payload`, args...); err != nil {
-		return err
+  WHERE id IN (SELECT id FROM targets)
+  RETURNING job_type,payload`, args...)
+		if err == nil {
+			break
+		}
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "55P03" || attempt >= 7 {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT revoke_jobs"); err != nil {
+			return err
+		}
+		jobs = nil
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After((5 * time.Millisecond) << attempt):
+		}
 	}
 	for _, job := range jobs {
 		if err := releaseSummarySlot(ctx, tx, job); err != nil {

@@ -919,14 +919,16 @@ func (p *Pool) runClaimedJob(workerNumber int, claimed *models.BackgroundJob) {
 	go func() {
 		defer close(heartbeatStopped)
 		p.heartbeatJob(job.lease(), heartbeatDone, leaseRecovery, func() {
-			heartbeatLost.Store(true)
-			cancelJob()
+			if !closed.Load() {
+				heartbeatLost.Store(true)
+				cancelJob()
+			}
 		})
 	}()
 	err := p.dispatchJob(job)
 	close(heartbeatDone)
 	<-heartbeatStopped
-	if isLeaseLostError(err) || (heartbeatLost.Load() && p.ctx.Err() == nil) {
+	if isLeaseLostError(err) || (heartbeatLost.Load() && !closed.Load() && p.ctx.Err() == nil) {
 		timing.Refine(diagnostics.OutcomeFailed, diagnostics.ErrorLeaseLost, false)
 		leaseRecovery.stopSignaling()
 		return
@@ -1183,6 +1185,10 @@ func (p *Pool) processTranscript(job Job) error {
 	p.NotifyWebhook("transcript.completed", t.UserID, t.APIKeyID, t) // MTA-18
 
 	if t.BatchID != nil {
+		// A heartbeat can observe the committed job before markClosed.
+		// Finish the batch bookkeeping independently of that claim.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
 		if err := p.db.UpdateBatchCounts(ctx, *t.BatchID); err != nil {
 			log.Printf("⚠️  Failed to update batch counts for %s: %v", *t.BatchID, err)
 		}
@@ -1981,9 +1987,12 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 		if failErr != nil {
 			log.Printf("⚠️  Failed to expose terminal status for audio transcription %s: %v", at.ID, failErr)
 		} else if failed {
+			job.markClosed()
 			workspace.RemoveSharedLocalSource()
 			log.Printf("Audio %s failed while saving its transcript", at.ID)
-			p.finishAudioFailure(ctx, at.ID, message)
+			postCommit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			p.finishAudioFailure(postCommit, at.ID, message)
 			return &jobAlreadyFailedError{err: fmt.Errorf("failed to save transcription and evidence: %w", err)}
 		}
 		return fmt.Errorf("failed to save transcription and evidence: %w", err)
@@ -2989,7 +2998,7 @@ func probeMediaDuration(ctx context.Context, inputPath string) (float64, error) 
 }
 
 const noAudioTrackPublicMessage = "This video has no audio track. Upload a video that contains audio."
-const invalidAudioSourcePublicMessage = "This recording file was not finalized correctly and cannot be transcribed. Retry will not repair it; replace the file with the original recording if available."
+const invalidAudioSourcePublicMessage = database.InvalidAudioSourcePublicMessage
 
 // InvalidAudioSourceMessage is safe for API clients. Detailed ffprobe and
 // ffmpeg diagnostics remain in server logs.

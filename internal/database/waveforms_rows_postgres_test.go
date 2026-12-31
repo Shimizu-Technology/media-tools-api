@@ -2,7 +2,6 @@ package database
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -16,23 +15,7 @@ import (
 func TestWaveformCompletionFailureAndPriority(t *testing.T) {
 	db := openPostgresIntegrationDB(t)
 	ctx := context.Background()
-	// Freeze unrelated leftovers in this dedicated test DB, then restore them.
-	var baseline []struct {
-		ID    string
-		RunAt time.Time    `db:"run_at"`
-		Lease sql.NullTime `db:"lease_expires_at"`
-	}
-	if err := db.Select(&baseline, `SELECT id,run_at,lease_expires_at FROM background_jobs WHERE status IN ('queued','running')`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`UPDATE background_jobs SET run_at=NOW()+INTERVAL '1 day',lease_expires_at=NOW()+INTERVAL '1 day' WHERE status IN ('queued','running')`); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		for _, job := range baseline {
-			db.Exec(`UPDATE background_jobs SET run_at=$2,lease_expires_at=$3 WHERE id=$1`, job.ID, job.RunAt, job.Lease)
-		}
-	})
+	deferOtherFixtureJobs(t, db)
 	maintenance := insertTestAudio(t, db, "processing")
 	if _, err := db.Exec(`UPDATE audio_transcriptions SET audio_s3_key='test/source',audio_s3_status='uploaded' WHERE id=$1`, maintenance); err != nil {
 		t.Fatal(err)

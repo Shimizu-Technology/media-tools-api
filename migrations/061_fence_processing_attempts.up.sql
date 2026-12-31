@@ -1,8 +1,7 @@
--- Fence processing attempts with per-claim lease tokens and database-level
--- guards so a worker that loses ownership (via expiry, reclaim, restart,
--- cancellation, or deletion) cannot mutate status, progress, checkpoints,
--- evidence, or job state — including unguarded SQL from an older worker binary
--- during a mixed deployment.
+-- Require a fresh token for each job claim. The extra triggers on audio
+-- transcription fields, checkpoints and evidence also reject old SQL during
+-- a running attempt and its retry delay. Drain every job type before upgrade.
+-- Older writers of other media and enrichment fields lack these checks.
 
 ALTER TABLE background_jobs
     ADD COLUMN IF NOT EXISTS lease_token UUID,
@@ -14,7 +13,7 @@ ALTER TABLE account_transcription_usage
     ADD COLUMN IF NOT EXISTS refund_token UUID;
 
 UPDATE background_jobs
-SET lease_token = gen_random_uuid()
+SET lease_token = gen_random_uuid(), started_at = COALESCE(started_at, locked_at, updated_at)
 WHERE status = 'running' AND lease_token IS NULL;
 
 ALTER TABLE audio_transcriptions
@@ -28,6 +27,12 @@ DECLARE
     lease_expired BOOLEAN := FALSE;
     is_reclaim BOOLEAN := FALSE;
 BEGIN
+    -- started_at survives requeue, even when the retry budget is reset.
+    -- A queued retry has no authorized writer until its next live claim.
+    IF NEW.status = 'running' THEN
+        NEW.started_at := COALESCE(NEW.started_at, clock_timestamp());
+    END IF;
+
     IF TG_OP = 'INSERT' THEN
         IF NEW.status = 'running' AND NEW.lease_token IS NULL THEN
             NEW.lease_token := gen_random_uuid();
@@ -60,13 +65,6 @@ BEGIN
 
     -- Explicit control actions (user cancel, item delete, expired-exhausted sweep).
     IF ctrl IN ('cancel', 'delete', 'expire_exhausted') THEN
-        RETURN NEW;
-    END IF;
-
-    -- Maintenance/test schedule deferral that shifts run_at without changing owner.
-    IF NEW.status = 'running'
-       AND NEW.run_at IS DISTINCT FROM OLD.run_at
-       AND NEW.locked_by IS NOT DISTINCT FROM OLD.locked_by THEN
         RETURN NEW;
     END IF;
 
@@ -163,16 +161,14 @@ BEGIN
     FROM background_jobs
     WHERE job_type = 'audio_transcription'
       AND resource_id = NEW.id
-      AND status = 'running'
+      AND (status = 'running' OR (status = 'queued' AND started_at IS NOT NULL))
     LIMIT 1;
 
     IF FOUND THEN
-        IF active_token IS NOT NULL THEN
-            IF presented_token <> active_token::text
-               OR (active_expires_at IS NOT NULL AND active_expires_at <= clock_timestamp()) THEN
-                RAISE EXCEPTION 'audio transcription write rejected: stale or missing lease token'
-                    USING ERRCODE = '40001';
-            END IF;
+        IF active_token IS NULL OR presented_token <> active_token::text
+           OR active_expires_at IS NULL OR active_expires_at <= clock_timestamp() THEN
+            RAISE EXCEPTION 'audio transcription write rejected: stale or missing lease token'
+                USING ERRCODE = '40001';
         END IF;
         RETURN NEW;
     END IF;
@@ -229,16 +225,14 @@ BEGIN
     FROM background_jobs
     WHERE job_type = 'audio_transcription'
       AND resource_id = NEW.audio_id
-      AND status = 'running'
+      AND (status = 'running' OR (status = 'queued' AND started_at IS NOT NULL))
     LIMIT 1;
 
     IF FOUND THEN
-        IF active_token IS NOT NULL THEN
-            IF presented_token <> active_token::text
-               OR (active_expires_at IS NOT NULL AND active_expires_at <= clock_timestamp()) THEN
-                RAISE EXCEPTION 'audio checkpoint write rejected: stale or missing lease token'
-                    USING ERRCODE = '40001';
-            END IF;
+        IF active_token IS NULL OR presented_token <> active_token::text
+           OR active_expires_at IS NULL OR active_expires_at <= clock_timestamp() THEN
+            RAISE EXCEPTION 'audio checkpoint write rejected: stale or missing lease token'
+                USING ERRCODE = '40001';
         END IF;
         RETURN NEW;
     END IF;
@@ -278,12 +272,12 @@ BEGIN
     FROM background_jobs
     WHERE job_type = 'audio_transcription'
       AND resource_id = target_id
-      AND status = 'running'
+      AND (status = 'running' OR (status = 'queued' AND started_at IS NOT NULL))
     LIMIT 1;
 
-    IF FOUND AND active_token IS NOT NULL THEN
-        IF presented_token <> active_token::text
-           OR (active_expires_at IS NOT NULL AND active_expires_at <= clock_timestamp()) THEN
+    IF FOUND THEN
+        IF active_token IS NULL OR presented_token <> active_token::text
+           OR active_expires_at IS NULL OR active_expires_at <= clock_timestamp() THEN
             RAISE EXCEPTION 'media segment write rejected: stale or missing lease token'
                 USING ERRCODE = '40001';
         END IF;

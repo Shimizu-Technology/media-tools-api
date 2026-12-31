@@ -279,7 +279,7 @@ func (db *DB) DeleteTranscript(ctx context.Context, id string) error {
 	}
 	defer tx.Rollback()
 
-	if err := revokeDeletedJobs(ctx, tx, `(
+	if err := revokeDeletedJobs(ctx, tx, "transcripts", `(
 			(job_type = 'transcript_extraction' AND resource_id = $1)
 			OR (job_type = 'summary_generation' AND resource_id IN (SELECT id FROM summaries WHERE transcript_id = $1))
 		  )`, id); err != nil {
@@ -1191,7 +1191,7 @@ func (db *DB) DeleteAudioTranscription(ctx context.Context, id string) error {
 	}
 	defer tx.Rollback()
 
-	if err := revokeDeletedJobs(ctx, tx, `resource_id = $1
+	if err := revokeDeletedJobs(ctx, tx, "audio_transcriptions", `resource_id = $1
 		  AND job_type IN ('audio_transcription', 'audio_summary', 'audio_transcript_formatting', 'audio_waveform')`, id); err != nil {
 		return fmt.Errorf("revoke audio jobs on delete: %w", err)
 	}

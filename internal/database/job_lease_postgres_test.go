@@ -159,6 +159,46 @@ func (n *sqlNullString) Scan(value any) error {
 	return nil
 }
 
+// Use the same transaction-local control as the expired-job sweep to
+// reschedule unrelated test fixtures. Production heartbeats cannot revive an
+// expired claim by changing its run time along with the expiry.
+func deferOtherFixtureJobs(t *testing.T, db *DB) {
+	t.Helper()
+	var baseline []models.BackgroundJob
+	if err := db.Select(&baseline, `SELECT `+backgroundJobColumns+` FROM background_jobs WHERE status IN ('queued','running')`); err != nil {
+		t.Fatal(err)
+	}
+	reschedule := func(restore bool) error {
+		tx, err := db.Beginx()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if _, err := tx.Exec(`SELECT set_config('app.job_control','expire_exhausted',true)`); err != nil {
+			return err
+		}
+		for _, job := range baseline {
+			runAt, expires := job.RunAt, job.LeaseExpiresAt
+			if !restore {
+				runAt = time.Now().Add(24 * time.Hour)
+				expires = &runAt
+			}
+			if _, err := tx.Exec(`UPDATE background_jobs SET run_at=$2,lease_expires_at=$3 WHERE id=$1`, job.ID, runAt, expires); err != nil {
+				return err
+			}
+		}
+		return tx.Commit()
+	}
+	if err := reschedule(false); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := reschedule(true); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
 func TestLegacyUnguardedSQLRejectedDuringMixedDeployment(t *testing.T) {
 	db := openPostgresIntegrationDB(t)
 	ctx := context.Background()
@@ -184,7 +224,7 @@ func TestLegacyUnguardedSQLRejectedDuringMixedDeployment(t *testing.T) {
 	// Legacy worker trying to heartbeat its own expired lease via unguarded SQL is rejected.
 	if _, err := db.ExecContext(ctx, `
 		UPDATE background_jobs
-		SET lease_expires_at = NOW() + INTERVAL '5 minutes'
+		SET lease_expires_at = NOW() + INTERVAL '5 minutes', run_at = NOW() + INTERVAL '1 minute'
 		WHERE id = $1 AND status = 'running' AND locked_by = 'legacy-worker-v1'`, job.ID); err == nil {
 		t.Fatal("expected DB trigger to reject legacy heartbeat on expired lease")
 	}
@@ -205,45 +245,54 @@ func TestLegacyUnguardedSQLRejectedDuringMixedDeployment(t *testing.T) {
 		t.Fatal("fenced worker failed to start audio transcription")
 	}
 
-	// Now simulate the resumed legacy worker executing every unguarded SQL path
-	// from pre-061 binaries (no app.job_lease_token set). Every one must fail.
-	if err := db.UpdateAudioProcessing(ctx, id, "transcribing", 70); err == nil {
-		t.Fatal("expected DB fence to reject legacy unguarded UpdateAudioProcessing")
-	}
-	if _, err := db.IncrementAudioRetryCount(ctx, id); err == nil {
-		t.Fatal("expected DB fence to reject legacy unguarded IncrementAudioRetryCount")
-	}
-	if _, err := db.ExecContext(ctx, `
+	// Include a retry with its attempts counter reset. The old attempt
+	// must stay fenced even while no replacement is actively running.
+	for _, state := range []string{"running", "requeued"} {
+		if state == "requeued" {
+			must(db.RequeueBackgroundJobWithLease(ctx, fencedLease, "", time.Minute, true))
+		}
+		t.Run(state, func(t *testing.T) {
+			// Now simulate the resumed legacy worker executing every unguarded SQL path
+			// from pre-061 binaries (no app.job_lease_token set). Every one must fail.
+			if err := db.UpdateAudioProcessing(ctx, id, "transcribing", 70); err == nil {
+				t.Error("expected DB fence to reject legacy unguarded UpdateAudioProcessing")
+			}
+			if _, err := db.IncrementAudioRetryCount(ctx, id); err == nil {
+				t.Error("expected DB fence to reject legacy unguarded IncrementAudioRetryCount")
+			}
+			if _, err := db.ExecContext(ctx, `
 		INSERT INTO audio_chunk_checkpoints (audio_id, content_hash, result)
 		VALUES ($1, 'legacy-hash', '{"text":"stale"}'::jsonb)`, id); err == nil {
-		t.Fatal("expected DB fence to reject legacy unguarded checkpoint insert")
-	}
-	if _, err := db.ExecContext(ctx, `
+				t.Error("expected DB fence to reject legacy unguarded checkpoint insert")
+			}
+			if _, err := db.ExecContext(ctx, `
 		INSERT INTO media_segments (item_type, item_id, ordinal, text)
 		VALUES ('audio', $1, 0, 'stale segment')`, id); err == nil {
-		t.Fatal("expected DB fence to reject legacy unguarded media_segments insert")
-	}
-	legacyAudio := &models.AudioTranscription{
-		ID: id, Duration: 1.0, Language: "en", TranscriptText: "stale legacy transcript",
-		WordCount: 3, Status: "completed", ProcessingStage: "completed", ProcessingProgress: 100,
-		OmittedRanges: json.RawMessage(`[]`), FormattingStatus: "pending",
-	}
-	if _, err := db.CompleteAudioTranscriptionWithSegments(ctx, legacyAudio, nil); err == nil {
-		t.Fatal("expected DB fence to reject legacy unguarded CompleteAudioTranscriptionWithSegments")
-	}
+				t.Error("expected DB fence to reject legacy unguarded media_segments insert")
+			}
+			legacyAudio := &models.AudioTranscription{
+				ID: id, Duration: 1.0, Language: "en", TranscriptText: "stale legacy transcript",
+				WordCount: 3, Status: "completed", ProcessingStage: "completed", ProcessingProgress: 100,
+				OmittedRanges: json.RawMessage(`[]`), FormattingStatus: "pending",
+			}
+			if _, err := db.CompleteAudioTranscriptionWithSegments(ctx, legacyAudio, nil); err == nil {
+				t.Error("expected DB fence to reject legacy unguarded CompleteAudioTranscriptionWithSegments")
+			}
 
-	// Verify no derivative formatting job was scheduled and status is still owned by fenced worker.
-	var formattingJobs int
-	must(db.GetContext(ctx, &formattingJobs, `
+			// Verify no derivative formatting job was scheduled and status is still owned by fenced worker.
+			var formattingJobs int
+			must(db.GetContext(ctx, &formattingJobs, `
 		SELECT COUNT(*) FROM background_jobs
 		WHERE resource_id = $1 AND job_type = 'audio_transcript_formatting'`, id))
-	if formattingJobs != 0 {
-		t.Fatalf("legacy attempt scheduled %d formatting jobs, want 0", formattingJobs)
-	}
-	got, err := db.GetAudioTranscription(ctx, id)
-	must(err)
-	if got.Status != "processing" || got.TranscriptText != "" {
-		t.Fatalf("legacy attempt corrupted audio state: status=%q text=%q", got.Status, got.TranscriptText)
+			if formattingJobs != 0 {
+				t.Fatalf("legacy attempt scheduled %d formatting jobs, want 0", formattingJobs)
+			}
+			got, err := db.GetAudioTranscription(ctx, id)
+			must(err)
+			if got.Status != "processing" || got.TranscriptText != "" {
+				t.Fatalf("legacy attempt corrupted audio state: status=%q text=%q", got.Status, got.TranscriptText)
+			}
+		})
 	}
 }
 
@@ -475,3 +524,60 @@ func execNoErr(_ any, err error) error { return err }
 
 // Ensure uuid import is exercised in this file if needed for future fixtures.
 var _ = uuid.Nil
+
+// PostgreSQL does not refresh a statement's snapshot after it waits for a lock.
+// Hold a publishing transaction open until the deleting connection is waiting,
+// then commit a derivative that was invisible when Delete began.
+func TestDeleteWaitsForConcurrentAudioPublication(t *testing.T) {
+	db := openPostgresIntegrationDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	id := insertTestAudio(t, db, "pending")
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var pid int
+	if err := tx.GetContext(ctx, &pid, "SELECT pg_backend_pid()"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE background_jobs SET status='completed' WHERE resource_id=$1 AND job_type='audio_transcription'", id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE audio_transcriptions SET status='completed' WHERE id=$1", id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO background_jobs(job_type,resource_id) VALUES('audio_waveform',$1)", id); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- db.DeleteAudioTranscription(ctx, id) }()
+	for {
+		var blocked bool
+		if err := db.GetContext(ctx, &blocked, "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND $1::integer=ANY(pg_blocking_pids(pid)))", pid); err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("delete returned before publisher: %v", err)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := db.GetContext(ctx, &count, "SELECT count(*) FROM background_jobs WHERE resource_id=$1 AND status IN ('queued','running')", id); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("%d active derivatives survived delete", count)
+	}
+}
