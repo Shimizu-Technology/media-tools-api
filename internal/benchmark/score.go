@@ -172,18 +172,6 @@ func overlaps(a0, a1, b0, b1 float64) float64 {
 	return math.Max(0, math.Min(a1, b1)-math.Max(a0, b0))
 }
 
-// segmentsIn returns segments whose midpoint lies inside [start, end).
-func segmentsIn(h Hypothesis, start, end float64) []Segment {
-	var out []Segment
-	for _, s := range h.Segments {
-		mid := (s.Start + s.End) / 2
-		if mid >= start && mid < end {
-			out = append(out, s)
-		}
-	}
-	return out
-}
-
 // structuralProblems finds output that cannot be cited safely: spans outside
 // the source, reversed spans, or segments out of order.
 func structuralProblems(h Hypothesis, duration float64) []string {
@@ -192,6 +180,10 @@ func structuralProblems(h Hypothesis, duration float64) []string {
 	for _, s := range h.Segments {
 		if s.Start < 0 || s.End > duration+0.5 || s.End < s.Start {
 			out = append(out, "broken citation: segment outside source or reversed")
+			break
+		}
+		if s.Start == s.End && len(normalize(s.Text)) > 0 {
+			out = append(out, "broken citation: speech segment has no duration")
 			break
 		}
 		if s.Start < last {
@@ -350,11 +342,10 @@ func unitMatchesExcerpt(u speechUnit, ex Excerpt) (bool, float64) {
 // reference excerpt using maximum flow, so overlapping speakers cannot share
 // the same tokens and a single segment straddling consecutive checked windows
 // can support both windows proportionally to their expected words.
-func allocateCoverage(excerpts []Excerpt, h Hypothesis) (wordsByEx []int, spansByEx [][]Span) {
+func allocateCoverage(excerpts []Excerpt, units []speechUnit, gaps []Span) (wordsByEx []int, spansByEx [][]Span) {
 	nEx := len(excerpts)
 	wordsByEx = make([]int, nEx)
 	spansByEx = make([][]Span, nEx)
-	units := extractSpeechUnits(h)
 	nU := len(units)
 	if nEx == 0 || nU == 0 {
 		return wordsByEx, spansByEx
@@ -366,7 +357,7 @@ func allocateCoverage(excerpts []Excerpt, h Hypothesis) (wordsByEx []int, spansB
 			continue
 		}
 		duration := ex.End - ex.Start
-		gapSeconds := unionDuration(ex, append([]Span(nil), h.Gaps...))
+		gapSeconds := unionDuration(ex, slices.Clone(gaps))
 		refWords := float64(len(normalize(ex.Text)))
 		need[i] = max(0, int(math.Round(refWords*(duration-gapSeconds)/duration)))
 	}
@@ -486,44 +477,46 @@ func allocateCoverage(excerpts []Excerpt, h Hypothesis) (wordsByEx []int, spansB
 	return wordsByEx, spansByEx
 }
 
-// inaudibleOnlySpeech reports whether any hypothesis speech falls inside a
-// checked inaudible excerpt where no audible excerpt is active.
-func inaudibleOnlySpeech(ref Reference, h Hypothesis) bool {
-	inAudible := func(at float64) bool {
-		for _, ex := range ref.Excerpts {
-			if !ex.Inaudible && at >= ex.Start && at < ex.End {
-				return true
-			}
-		}
+// speechIn uses the same checked intervals as coverage. Complete alignments
+// locate individual words. Otherwise even a partial segment overlap matters.
+func speechIn(units []speechUnit, start, end float64) bool {
+	if end <= start {
 		return false
 	}
-	inInaudible := func(at float64) bool {
-		for _, ex := range ref.Excerpts {
-			if ex.Inaudible && at >= ex.Start && at < ex.End {
+	window := Excerpt{Start: start, End: end}
+	for _, u := range units {
+		if match, _ := unitMatchesExcerpt(u, window); match {
+			return true
+		}
+	}
+	return false
+}
+
+// Remove only the portions of each inaudible turn where a different speaker
+// is audible. References may be in speaker order rather than time order.
+func inaudibleOnlySpeech(excerpts []Excerpt, units []speechUnit) bool {
+	var audible []Span
+	for _, ex := range excerpts {
+		if !ex.Inaudible {
+			audible = append(audible, Span{Start: ex.Start, End: ex.End})
+		}
+	}
+	sort.Slice(audible, func(i, j int) bool { return audible[i].Start < audible[j].Start })
+	for _, ex := range excerpts {
+		if !ex.Inaudible {
+			continue
+		}
+		start := ex.Start
+		for _, other := range audible {
+			if other.Start >= ex.End || start >= ex.End {
+				break
+			}
+			if speechIn(units, start, other.Start) {
 				return true
 			}
+			start = max(start, other.End)
 		}
-		return false
-	}
-	for _, seg := range h.Segments {
-		segToks := normalize(seg.Text)
-		if len(segToks) == 0 || seg.End <= seg.Start {
-			continue
-		}
-		if hasCompleteWords(seg, segToks) {
-			for _, w := range seg.Words {
-				if len(normalize(w.W)) == 0 {
-					continue
-				}
-				at := wordMid(w)
-				if inInaudible(at) && !inAudible(at) {
-					return true
-				}
-			}
-			continue
-		}
-		mid := (seg.Start + seg.End) / 2
-		if inInaudible(mid) && !inAudible(mid) {
+		if speechIn(units, start, ex.End) {
 			return true
 		}
 	}
@@ -583,7 +576,8 @@ func ScoreSample(ref Reference, h Hypothesis, caps Capabilities, sc Scoring) Sam
 	var refToks []string
 	hypToks := checkedWords(ref, h)
 	excerpts := scoringExcerpts(ref, h)
-	wordsByEx, spansByEx := allocateCoverage(excerpts, h)
+	units := extractSpeechUnits(h)
+	wordsByEx, spansByEx := allocateCoverage(excerpts, units, h.Gaps)
 	var represented, speechSeconds float64
 	for i, ex := range excerpts {
 		if ex.Inaudible {
@@ -628,14 +622,11 @@ func ScoreSample(ref Reference, h Hypothesis, caps Capabilities, sc Scoring) Sam
 
 	// Speech inside a checked silence control is fabricated.
 	for _, sil := range ref.Silence {
-		for _, s := range segmentsIn(h, sil.Start, sil.End) {
-			if len(normalize(s.Text)) > 0 {
-				out.Disqualify = append(out.Disqualify, "fabricated speech inside a silence control")
-				break
-			}
+		if speechIn(units, sil.Start, sil.End) {
+			out.Disqualify = append(out.Disqualify, "fabricated speech inside a silence control")
 		}
 	}
-	if inaudibleOnlySpeech(ref, h) {
+	if inaudibleOnlySpeech(ref.Excerpts, units) {
 		out.Disqualify = append(out.Disqualify, "fabricated speech inside an inaudible span")
 	}
 
@@ -922,13 +913,13 @@ func nearestAnchor(h Hypothesis, a Anchor) float64 {
 		}
 	}
 	for _, seg := range h.Segments {
-		if len(seg.Words) > 0 {
+		tokens := normalize(seg.Text)
+		if hasCompleteWords(seg, tokens) {
 			for _, word := range seg.Words {
 				consider(strings.Join(normalize(word.W), " "), word.Start)
 			}
 			continue
 		}
-		tokens := normalize(seg.Text)
 		for i, t := range tokens {
 			consider(t, seg.Start+(seg.End-seg.Start)*float64(i)/float64(len(tokens)))
 		}

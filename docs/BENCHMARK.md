@@ -96,8 +96,12 @@ hand when word timestamps are unavailable. Order the reference turns as spoken
 and review simultaneous turns by hand because word error rate still depends on
 their order.
 
-Speech emitted inside a checked inaudible-only span (where no audible excerpt
-is active) is disqualified as fabricated speech. Staying silent or declaring a
+Speech inside a silence control or an inaudible span with no active audible
+speaker disqualifies the candidate. Complete word timestamps place each word
+by its midpoint, including the start of the control and excluding its end.
+With missing, partial or inconsistent timestamps, any positive overlap of a
+speech segment with the control disqualifies the candidate. Check those
+boundaries by hand before using the results. Staying silent or declaring a
 gap with no words is valid.
 
 The coverage score uses the actual union of speech and declared gaps inside
@@ -208,7 +212,7 @@ a non-fixture candidate, a pinned version, an approved step host, an approved
 and fingerprinted sample, the sample's permitted destinations, a known worst
 case cost, a known balance at or above that cost, and finally the ledger
 reservation. Under the ledger lock, the reservation check also subtracts
-pending (in-flight) reservations for the same provider from the reported
+outstanding, expired and ambiguous reservations for that provider from the reported
 account balance while excluding already-settled spend so spent funds are not
 double counted. If any earlier check fails, it returns before touching the
 ledger.

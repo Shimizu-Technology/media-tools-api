@@ -646,12 +646,12 @@ func (l *Ledger) reserve(ctx context.Context, req ReserveRequest) (*Reservation,
 			return fmt.Errorf("%w: need %d, remaining %d", ErrOverCap, amount, snap.RemainingMicro)
 		}
 		if req.AvailableBalance != nil {
-			// Count only pending (in-flight) reservations against the provider's
-			// reported balance. Settled spend is already reflected in the balance,
-			// so excluding it avoids double counting.
+			// A timeout or lost reply can still result in a charge. Hold that
+			// amount against the provider balance as well as the trial cap.
+			// Only confirmed settlements are reflected in the reported balance.
 			var pendingForProvider int64
 			for _, r := range st.reservations {
-				if r.state(now) != StateOutstanding {
+				if r.state(now) == StateSettled {
 					continue
 				}
 				if req.Provider == "" || r.Provider == "" || r.Provider == req.Provider {

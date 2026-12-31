@@ -754,3 +754,33 @@ func TestLedgerRejectsDamagedApprovalIndex(t *testing.T) {
 		}
 	}
 }
+
+func TestUnconfirmedChargesReduceAvailableProviderBalance(t *testing.T) {
+	for _, state := range []string{StateExpired, StateAmbiguous} {
+		t.Run(state, func(t *testing.T) {
+			clock := newFakeClock()
+			m := ledgerManifest(1, 1000)
+			l := openTestLedger(t, t.TempDir(), clock, m)
+			first := reserveReq(m, "first", 1, 300)
+			first.Provider = "speech"
+			if _, err := l.Reserve(first); err != nil {
+				t.Fatal(err)
+			}
+			if state == StateExpired {
+				clock.Advance(2 * time.Minute)
+			} else if err := l.MarkAmbiguous("first", 1, "lost reply"); err != nil {
+				t.Fatal(err)
+			}
+			req := reserveReq(m, "next", 1, 250)
+			balance := int64(500)
+			req.Provider, req.AvailableBalance = "speech", &balance
+			if _, err := l.Reserve(req); !errors.Is(err, ErrInsufficientBalance) {
+				t.Fatalf("unconfirmed spend ignored: %v", err)
+			}
+			req.Provider = "other"
+			if _, err := l.Reserve(req); err != nil {
+				t.Fatalf("unrelated balance: %v", err)
+			}
+		})
+	}
+}

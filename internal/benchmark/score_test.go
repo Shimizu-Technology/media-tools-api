@@ -168,7 +168,7 @@ func TestScoreFabricatedAmountAndDuplicates(t *testing.T) {
 func TestScoreTimingTolerance(t *testing.T) {
 	caps := Capabilities{Speakers: true, Timestamps: true}
 	h := perfectHyp()
-	h.Segments[0].Words = []Word{{W: "budget", Start: 11}} // 2.67 s off
+	h.Segments[0].Words = []Word{{W: "we approve the 300 dollar", Start: 0, End: 5}, {W: "budget", Start: 5.66}} // 2.67 s early
 	s := ScoreSample(twoSpeakerRef(), h, caps, testScoring)
 	if s.Categories[CatTiming] != 50 {
 		t.Fatalf("anchor outside tolerance: %v", s.Categories[CatTiming])
@@ -442,7 +442,7 @@ func BenchmarkOverlappingCoverage(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		counts, _ := allocateCoverage(ref, h)
+		counts, _ := allocateCoverage(ref, extractSpeechUnits(h), h.Gaps)
 		if counts[0] != n || counts[1] != n {
 			b.Fatal(counts)
 		}
@@ -455,5 +455,64 @@ func TestSingleSpokenFigureIsNotAnOmission(t *testing.T) {
 	s := ScoreSample(ref, Hypothesis{Segments: []Segment{{Start: 0, End: 3, Text: "2027"}}}, Capabilities{}, testScoring)
 	if len(s.Disqualify) != 0 || s.WER != 0 || ref.Excerpts[0].Text != spoken {
 		t.Fatal(s, ref)
+	}
+}
+
+func TestSpeechCrossingControls(t *testing.T) {
+	const real = "one two three four five six seven eight nine ten"
+	const invented = " pay 5000 dollars"
+	aligned := []Word{{W: real, Start: 1, End: 19}, {W: "pay", Start: 30, End: 31}, {W: "5000", Start: 32, End: 33}, {W: "dollars", Start: 34, End: 35}}
+	for _, control := range []string{"silence control", "inaudible span"} {
+		ref := Reference{DurationSec: 40, Excerpts: []Excerpt{{Start: 0, End: 20, Text: real}}}
+		if control == "silence control" {
+			ref.Silence = []Span{{Start: 20, End: 40}}
+		} else {
+			ref.Excerpts = append(ref.Excerpts, Excerpt{Start: 20, End: 40, Inaudible: true})
+		}
+		for _, tc := range []struct {
+			name   string
+			seg    Segment
+			reject bool
+		}{
+			{"complete", Segment{End: 36, Text: real + invented, Words: aligned}, true},
+			{"untimed", Segment{End: 34, Text: real + invented}, true},
+			{"partial", Segment{End: 36, Text: real + invented, Words: aligned[:1]}, true},
+			{"boundary", Segment{End: 36, Text: real + " pay", Words: []Word{aligned[0], {W: "pay", Start: 20}}}, true},
+			{"touching", Segment{End: 20, Text: real}, false},
+			{"trailing padding", Segment{End: 36, Text: real, Words: aligned[:1]}, false},
+		} {
+			t.Run(control+"/"+tc.name, func(t *testing.T) {
+				s := ScoreSample(ref, Hypothesis{Segments: []Segment{tc.seg}}, Capabilities{}, testScoring)
+				if strings.Contains(strings.Join(s.Disqualify, " "), control) != tc.reject {
+					t.Fatalf("want control rejection %v, disqualifications %v, WER %.2f", tc.reject, s.Disqualify, s.WER)
+				}
+			})
+		}
+	}
+}
+
+func TestPartialSpeakerOverlapDoesNotMaskInaudibleRemainder(t *testing.T) {
+	ref := Reference{DurationSec: 20, Excerpts: []Excerpt{
+		{Start: 10, End: 20, Inaudible: true}, {Start: 14, End: 16, Text: "two"}, {Start: 10, End: 14, Text: "one"},
+	}}
+	for _, end := range []float64{16, 17} {
+		s := ScoreSample(ref, Hypothesis{Segments: []Segment{{Start: 10, End: end, Text: "one two"}}}, Capabilities{}, testScoring)
+		if strings.Contains(strings.Join(s.Disqualify, " "), "inaudible span") != (end > 16) {
+			t.Fatalf("end %v disqualifications %v", end, s.Disqualify)
+		}
+	}
+}
+
+func TestInvalidAlignmentCannotInventTimingAnchor(t *testing.T) {
+	h := Hypothesis{Segments: []Segment{{Start: 0, End: 10, Text: "one two", Words: []Word{{W: "invented", Start: 1}}}}}
+	if !math.IsInf(nearestAnchor(h, Anchor{Word: "invented", Time: 1}), 1) {
+		t.Fatal("credited timing for word absent from transcript")
+	}
+}
+
+func TestSpeechRequiresNonzeroSegment(t *testing.T) {
+	s := ScoreSample(twoSpeakerRef(), Hypothesis{Segments: []Segment{{Start: 63, End: 63, Text: "ghost"}}}, Capabilities{}, testScoring)
+	if !strings.Contains(strings.Join(s.Disqualify, " "), "broken citation") {
+		t.Fatal(s)
 	}
 }
