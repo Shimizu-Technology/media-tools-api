@@ -161,3 +161,30 @@ func TestPrepareLocalAudioRetranscriptionValidation(t *testing.T) {
 		t.Fatalf("missing actor = (%v, %v), want error", ok, err)
 	}
 }
+
+func TestCleanupTerminalLocalAudioSourceValidation(t *testing.T) {
+	ctx := context.Background()
+	validID := uuid.NewString()
+
+	var nilDB *DB
+	if removed, err := nilDB.CleanupTerminalLocalAudioSource(ctx, validID, validID); err != nil || removed {
+		t.Fatalf("nil DB = (%v, %v), want (false, nil)", removed, err)
+	}
+
+	var zeroDB DB
+	if removed, err := zeroDB.CleanupTerminalLocalAudioSource(ctx, validID, validID); err != nil || removed {
+		t.Fatalf("zero DB = (%v, %v), want (false, nil)", removed, err)
+	}
+	if removed, err := zeroDB.CleanupTerminalLocalAudioSource(ctx, "", validID); err != nil || removed {
+		t.Fatalf("empty audioID = (%v, %v), want (false, nil)", removed, err)
+	}
+	if removed, err := zeroDB.CleanupTerminalLocalAudioSource(ctx, "not-a-uuid", validID); err != nil || removed {
+		t.Fatalf("invalid audioID = (%v, %v), want (false, nil)", removed, err)
+	}
+	if removed, err := zeroDB.CleanupTerminalLocalAudioSource(ctx, validID, ""); err != nil || removed {
+		t.Fatalf("empty jobID = (%v, %v), want (false, nil)", removed, err)
+	}
+	if removed, err := zeroDB.CleanupTerminalLocalAudioSource(ctx, validID, "not-a-uuid"); err != nil || removed {
+		t.Fatalf("invalid jobID = (%v, %v), want (false, nil)", removed, err)
+	}
+}

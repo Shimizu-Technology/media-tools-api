@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,8 +16,9 @@ import (
 //
 // When a job uses a direct local upload (no S3 copy), the workspace reads that
 // accepted source in place without copying it and never removes it during
-// Cleanup. Callers remove a shared local source only after holding a verified
-// lease-fenced terminal transition.
+// Cleanup. Callers remove a shared local source only through
+// Pool.cleanupTerminalLocalAudioSource, which serializes removal under the
+// parent audio_transcriptions lock for the specific terminal attempt.
 type audioAttemptWorkspace struct {
 	rootDir           string
 	audioID           string
@@ -125,22 +127,34 @@ func (w *audioAttemptWorkspace) Cleanup() {
 	}
 }
 
-// RemoveSharedLocalSource removes a direct local upload file once this attempt
-// has verified terminal ownership under its job lease.
-func (w *audioAttemptWorkspace) RemoveSharedLocalSource() {
-	if w.sharedLocalSource != "" && !w.ownsSource {
-		_ = os.Remove(w.sharedLocalSource)
-		w.sharedLocalSource = ""
-	}
+// hasSharedLocalSource reports whether this workspace bound a direct local
+// upload in place (not an attempt-owned downloaded S3 copy).
+func (w *audioAttemptWorkspace) hasSharedLocalSource() bool {
+	return w.sharedLocalSource != "" && !w.ownsSource
 }
 
-func cleanupTerminalLocalAudioSource(payloadJSON []byte) {
+// hasLocalAudioSourcePayload reports whether a durable audio_transcription job
+// payload refers to a direct local upload with no durable S3 source.
+func hasLocalAudioSourcePayload(payloadJSON []byte) bool {
 	if len(payloadJSON) == 0 {
-		return
+		return false
 	}
 	var payload AudioPayload
-	if err := json.Unmarshal(payloadJSON, &payload); err != nil || payload.TempFilePath == "" {
+	if err := json.Unmarshal(payloadJSON, &payload); err != nil {
+		return false
+	}
+	return payload.AudioS3Key == "" && payload.TempFilePath != ""
+}
+
+// cleanupTerminalLocalAudioSource serializes removal of a direct local upload
+// against concurrent retry admission under the parent audio_transcriptions lock
+// for this specific terminal background job. It fails safely without deleting
+// any file when database verification is unavailable or fails.
+func (p *Pool) cleanupTerminalLocalAudioSource(ctx context.Context, audioID, jobID string) {
+	if p == nil || p.db == nil || audioID == "" || jobID == "" {
 		return
 	}
-	_ = os.Remove(payload.TempFilePath)
+	if _, err := p.db.CleanupTerminalLocalAudioSource(ctx, audioID, jobID); err != nil {
+		log.Printf("⚠️  Could not clean up terminal local audio source for %s (job %s): %v", audioID, jobID, err)
+	}
 }

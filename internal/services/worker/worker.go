@@ -1061,7 +1061,9 @@ func (p *Pool) runClaimedJob(workerNumber int, claimed *models.BackgroundJob) {
 			if changed {
 				switch job.Type {
 				case JobAudioTranscription:
-					cleanupTerminalLocalAudioSource(job.Payload)
+					if hasLocalAudioSourcePayload(job.Payload) {
+						p.cleanupTerminalLocalAudioSource(markCtx, job.ID, job.QueueID)
+					}
 					p.finishAudioFailure(markCtx, job.ID)
 				case JobSummaryGeneration:
 					p.notifySummaryFailure(markCtx, job.ID, failureMessage)
@@ -2034,10 +2036,12 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 			log.Printf("⚠️  Failed to expose terminal status for audio transcription %s: %v", at.ID, failErr)
 		} else if failed {
 			job.markClosed()
-			workspace.RemoveSharedLocalSource()
 			log.Printf("Audio %s failed while saving its transcript", at.ID)
 			postCommit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			defer cancel()
+			if workspace.hasSharedLocalSource() {
+				p.cleanupTerminalLocalAudioSource(postCommit, at.ID, job.QueueID)
+			}
 			p.finishAudioFailure(postCommit, at.ID)
 			return &jobAlreadyFailedError{err: fmt.Errorf("failed to save transcription and evidence: %w", err)}
 		}
@@ -2047,7 +2051,11 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 		return errAudioStopped
 	}
 	job.markClosed()
-	workspace.RemoveSharedLocalSource()
+	if workspace.hasSharedLocalSource() {
+		postCommit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		p.cleanupTerminalLocalAudioSource(postCommit, at.ID, job.QueueID)
+		cancel()
+	}
 	// Stop at commit, before wake-up and webhook work.
 	published = true
 	attempt.Finish(diagnostics.AttemptUpdate{

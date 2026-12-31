@@ -895,12 +895,22 @@ func (db *DB) PrepareLocalAudioRetranscriptionForActor(ctx context.Context, at *
 		if !ok {
 			continue
 		}
+		nextGen, err := nextLocalAudioSourceGeneration(ctx, tx, previous.ID)
+		if err != nil {
+			return nil, false, err
+		}
 		// The trigger captured the current audio ID, storage key and name.
-		// Add just the validated path before the job becomes visible.
+		// Add the validated path and monotonic generation before the job becomes
+		// visible so any delayed terminal cleanup from an earlier attempt cannot
+		// delete these accepted local bytes.
 		result, err := tx.ExecContext(ctx, `
 			UPDATE background_jobs
-			SET payload=jsonb_set(payload,'{temp_file_path}',to_jsonb($2::text)), updated_at=NOW()
-			WHERE job_type='audio_transcription' AND resource_id=$1 AND status='queued'`, previous.ID, path)
+			SET payload = jsonb_set(
+					jsonb_set(payload, '{temp_file_path}', to_jsonb($2::text), true),
+					'{local_source_generation}', to_jsonb($3::bigint), true
+				),
+				updated_at = NOW()
+			WHERE job_type = 'audio_transcription' AND resource_id = $1::uuid AND status = 'queued'`, previous.ID, path, nextGen)
 		if err != nil {
 			return nil, false, err
 		}
@@ -910,6 +920,9 @@ func (db *DB) PrepareLocalAudioRetranscriptionForActor(ctx context.Context, at *
 		}
 		if rows != 1 {
 			return nil, false, fmt.Errorf("missing queued local transcription")
+		}
+		if hook := testHookBeforeLocalRetryCommit; hook != nil {
+			hook(tx, previous.ID)
 		}
 		if err := tx.Commit(); err != nil {
 			return nil, false, err

@@ -207,37 +207,76 @@ func TestAudioAttemptWorkspacePreservesSharedLocalSourceAcrossLostLease(t *testi
 		t.Fatalf("attempt B derived transcode damaged after stale cleanup: (%q, %v)", string(gotDerivedB), err)
 	}
 
-	// Attempt B completes under its lease and removes the shared source plus its workspace.
-	attemptB.RemoveSharedLocalSource()
+	if !attemptA.hasSharedLocalSource() || !attemptB.hasSharedLocalSource() {
+		t.Fatal("expected both local-source attempts to report hasSharedLocalSource() == true")
+	}
+
+	// Attempt B cleans up its own derived workspace; shared local bytes remain
+	// untouched by workspace.Cleanup() because terminal local source removal is
+	// serialized exclusively through DB-locked Pool.cleanupTerminalLocalAudioSource.
 	attemptB.Cleanup()
 
-	if _, err := os.Stat(sharedPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected shared local source %q to be removed on terminal completion, err = %v", sharedPath, err)
+	gotShared, err = os.ReadFile(sharedPath)
+	if err != nil || string(gotShared) != "accepted-audio-bytes" {
+		t.Fatalf("shared local source must survive workspace.Cleanup(): (%q, %v)", string(gotShared), err)
 	}
 	if entries, err := os.ReadDir(rootDir); err != nil || len(entries) != 0 {
-		t.Fatalf("expected empty temp root after terminal cleanup, entries=%d err=%v", len(entries), err)
+		t.Fatalf("expected empty temp root after workspace cleanup, entries=%d err=%v", len(entries), err)
 	}
 }
 
-func TestCleanupTerminalLocalAudioSource(t *testing.T) {
-	dir := t.TempDir()
-	localPath := filepath.Join(dir, "terminal-local.wav")
-	if err := os.WriteFile(localPath, []byte("audio"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	payload, err := json.Marshal(AudioPayload{AudioID: "audio-1", TempFilePath: localPath})
+func TestHasLocalAudioSourcePayload(t *testing.T) {
+	localPayload, err := json.Marshal(AudioPayload{AudioID: "audio-1", TempFilePath: "/tmp/example.wav"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	cleanupTerminalLocalAudioSource(payload)
-	if _, err := os.Stat(localPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected local source %q to be removed on verified terminal failure, err = %v", localPath, err)
+	if !hasLocalAudioSourcePayload(localPayload) {
+		t.Fatal("hasLocalAudioSourcePayload(local-only) = false, want true")
 	}
 
-	// Malformed or empty payloads are safe no-ops.
-	cleanupTerminalLocalAudioSource(nil)
-	cleanupTerminalLocalAudioSource([]byte("{not-json"))
+	s3Payload, err := json.Marshal(AudioPayload{AudioID: "audio-1", AudioS3Key: "audio/key.wav", TempFilePath: "/tmp/example.wav"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasLocalAudioSourcePayload(s3Payload) {
+		t.Fatal("hasLocalAudioSourcePayload(with S3 key) = true, want false")
+	}
+
+	noPathPayload, err := json.Marshal(AudioPayload{AudioID: "audio-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasLocalAudioSourcePayload(noPathPayload) {
+		t.Fatal("hasLocalAudioSourcePayload(empty temp_file_path) = true, want false")
+	}
+
+	if hasLocalAudioSourcePayload(nil) {
+		t.Fatal("hasLocalAudioSourcePayload(nil) = true, want false")
+	}
+	if hasLocalAudioSourcePayload([]byte("{not-json")) {
+		t.Fatal("hasLocalAudioSourcePayload(malformed) = true, want false")
+	}
+}
+
+func TestPoolCleanupTerminalLocalAudioSourceFailsSafelyWithoutDB(t *testing.T) {
+	dir := t.TempDir()
+	localPath := filepath.Join(dir, "accepted-local.wav")
+	if err := os.WriteFile(localPath, []byte("accepted-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var nilPool *Pool
+	nilPool.cleanupTerminalLocalAudioSource(context.Background(), "audio-1", "job-1")
+
+	pool := NewPool(1, 1, nil, nil, nil)
+	pool.cleanupTerminalLocalAudioSource(context.Background(), "audio-1", "job-1")
+	pool.cleanupTerminalLocalAudioSource(context.Background(), "", "job-1")
+	pool.cleanupTerminalLocalAudioSource(context.Background(), "audio-1", "")
+
+	got, err := os.ReadFile(localPath)
+	if err != nil || string(got) != "accepted-bytes" {
+		t.Fatalf("fail-safe cleanup without DB must not remove local file: (%q, %v)", string(got), err)
+	}
 }
 
 func TestWakeAfterAudioPublicationSignalsWithoutReenqueue(t *testing.T) {
