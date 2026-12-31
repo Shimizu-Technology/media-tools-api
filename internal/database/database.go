@@ -697,6 +697,7 @@ const audioTranscriptionSelectColumns = `
 	COALESCE(summary_error_message, '') AS summary_error_message,
 	user_id,
 	api_key_id,
+	source_revision,
 	created_at
 `
 

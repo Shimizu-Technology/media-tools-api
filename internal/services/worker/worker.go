@@ -2057,12 +2057,29 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 		})
 	}
 	metrics.SegmentCount = diagnostics.IntPtr(len(segments))
-	updated, err := p.db.CompleteAudioTranscriptionWithSegmentsWithLease(ctx, lease, at, segments)
+	outcome, err := p.db.CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome(ctx, lease, at, segments)
 	stages.Save = diagnostics.ObservedDuration(time.Since(saveStart))
 	if err != nil {
 		return p.handleAudioSaveError(ctx, job, at.ID, workspace.hasSharedLocalSource(), err)
 	}
-	if !updated {
+	if outcome.Rejected {
+		job.markClosed()
+		published = true
+		attempt.Finish(diagnostics.AttemptUpdate{
+			Stages:        stages,
+			HasStages:     true,
+			Metrics:       metrics,
+			Readable:      false,
+			Outcome:       diagnostics.OutcomeFailed,
+			ErrorCategory: diagnostics.ErrorQualityRejected,
+		})
+		// Only committed replacements trigger completion notices; suppress
+		// webhook events for rejected replacements and keep the local source
+		// intact so the user can retry again later.
+		log.Printf("⚠️  Audio replacement rejected for %s (prior transcript kept): %s", at.ID, outcome.RejectionReason)
+		return nil
+	}
+	if !outcome.Published {
 		return errAudioStopped
 	}
 	job.markClosed()
@@ -2076,7 +2093,11 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 	// optional summary) inside the same database transaction. Wake workers
 	// without calling Submit so a concurrent delete cannot be undone.
 	p.Wake()
-	p.NotifyWebhook("audio.completed", at.UserID, at.APIKeyID, at)
+	committed := at
+	if outcome.Audio != nil {
+		committed = outcome.Audio
+	}
+	p.NotifyWebhook("audio.completed", committed.UserID, committed.APIKeyID, committed)
 	if workspace.hasSharedLocalSource() {
 		postCommit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		p.cleanupTerminalLocalAudioSource(postCommit, at.ID, job.QueueID)

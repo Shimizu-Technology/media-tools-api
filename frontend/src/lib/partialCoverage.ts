@@ -147,20 +147,16 @@ export function canQuickRetryLibraryAudio(item: LibraryItem | null | undefined):
 }
 
 /**
- * Evaluates whether an audio recording can safely be retried in one tap.
- * Any partial item or recording with existing transcript/summary results is
- * blocked until safe replacement (#150/#151) lands, so existing work is never lost.
+ * Evaluates whether an audio recording can safely be retried.
+ * Safe replacement (#150) preserves the earlier transcript, evidence, summary
+ * and conversation until a replacement with equal or better coverage is
+ * verified, so partial and completed recordings with saved audio can be
+ * retried directly.
  */
 export function evaluateAudioRetry(audio: AudioTranscription | null | undefined): { allowed: boolean; reason?: string } {
   if (!audio) return { allowed: false };
   if (audio.status === 'pending' || audio.status === 'processing') {
     return { allowed: false, reason: 'Transcription is already in progress.' };
-  }
-  if (isPartialItem(audio) || hasExistingAudioResults(audio)) {
-    return {
-      allowed: false,
-      reason: 'Retry is off because it could replace your transcript, summary and conversation.',
-    };
   }
   if (audio.summary_status === 'pending' || audio.summary_status === 'processing') {
     return {
@@ -190,7 +186,7 @@ export function evaluateAudioRetry(audio: AudioTranscription | null | undefined)
  */
 export function canFetchAudioPlaybackUrl(audio: AudioTranscription | null | undefined): boolean {
   if (!audio) return false;
-  if (audio.status === 'pending') return false;
+  if (audio.status === 'pending' && !hasExistingAudioResults(audio)) return false;
   if (audio.audio_s3_status === 'pending' || audio.audio_s3_status === 'not_configured' || audio.audio_s3_status === 'failed') {
     return false;
   }

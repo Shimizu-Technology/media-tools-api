@@ -143,12 +143,12 @@ describe('partialCoverage', () => {
     expect(isPartialItem({ id: '4', status: 'completed', omitted_ranges: [] })).toBe(false);
   });
 
-  it('blocks one-tap retry for partial items and items with existing results, while keeping safe retries for ordinary failures', () => {
+  it('allows safe retry for partial and completed recordings while keeping safety guards for busy, invalid, and unavailable sources', () => {
     // Ordinary failed recording with no existing results -> safe to retry
     expect(evaluateAudioRetry(baseAudio)).toEqual({ allowed: true });
     expect(evaluateAudioRetry({ ...baseAudio, audio_s3_key: '', audio_s3_status: 'uploaded' }).allowed).toBe(false);
 
-    // Partial completed recording -> blocked
+    // Partial completed recording with saved audio -> allowed under #150 safe replacement
     const partialCompleted = evaluateAudioRetry({
       ...baseAudio,
       status: 'completed',
@@ -156,11 +156,9 @@ describe('partialCoverage', () => {
       word_count: 1,
       quality_warning: 'Omitted 0:30-0:45.',
     });
-    expect(partialCompleted.allowed).toBe(false);
-    expect(partialCompleted.reason).toContain('replace');
-    expect(partialCompleted.reason).not.toMatch(/re-?upload/i);
+    expect(partialCompleted).toEqual({ allowed: true });
 
-    // Partial failed recording with retained transcript -> blocked
+    // Partial failed recording with retained transcript -> allowed to try again
     const partialFailed = evaluateAudioRetry({
       ...baseAudio,
       status: 'failed',
@@ -168,8 +166,12 @@ describe('partialCoverage', () => {
       word_count: 3,
       omitted_ranges: [{ start: 30, end: 45 }],
     });
-    expect(partialFailed.allowed).toBe(false);
+    expect(partialFailed).toEqual({ allowed: true });
     expect(hasExistingAudioResults({ transcript_text: 'retained partial speech' })).toBe(true);
+
+    // Playback stays enabled during a pending retry when a prior transcript is retained
+    expect(canFetchAudioPlaybackUrl({ ...baseAudio, status: 'pending', transcript_text: '' })).toBe(false);
+    expect(canFetchAudioPlaybackUrl({ ...baseAudio, status: 'pending', transcript_text: 'retained speech' })).toBe(true);
 
     // Busy summary -> blocked with plain explanation
     const busySummary = evaluateAudioRetry({ ...baseAudio, summary_status: 'processing' });

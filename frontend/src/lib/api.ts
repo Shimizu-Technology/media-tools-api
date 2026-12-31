@@ -315,6 +315,7 @@ export interface AudioTranscription {
   summary_status: 'none' | 'pending' | 'processing' | 'completed' | 'failed' | 'skipped';
   summary_evidence?: SummaryEvidence;
   summary_error_message?: string;
+  source_revision?: number;
   created_at: string;
 }
 

@@ -852,7 +852,12 @@ func failJobResource(ctx context.Context, tx *sqlx.Tx, kind, id, message string)
 		var at models.AudioTranscription
 		err := tx.GetContext(ctx, &at, `
 			UPDATE audio_transcriptions
-			SET status='failed', processing_stage=$3, processing_progress=100, error_message=$2
+			SET status='failed', processing_stage=$3, processing_progress=100,
+				error_message=CASE
+					WHEN transcript_text <> '' AND $3 <> 'invalid_source' AND POSITION('earlier transcript' IN LOWER($2)) = 0
+						THEN TRIM($2) || ' Your earlier transcript was kept.'
+					ELSE $2
+				END
 			WHERE id=$1 AND status IN ('pending','processing')
 			RETURNING `+audioTranscriptionSelectColumns, id, message, stage)
 		if errors.Is(err, sql.ErrNoRows) {
