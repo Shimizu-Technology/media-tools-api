@@ -137,6 +137,11 @@ func cmdVerify(args []string, out io.Writer) error {
 	if _, err := m.VerifySamples(m.SampleCodes("all")); err != nil {
 		return err
 	}
+	for i := range m.Samples {
+		if _, err := benchmark.LoadReference(m, &m.Samples[i]); err != nil {
+			return err
+		}
+	}
 	fmt.Fprintf(out, "manifest ok: trial %s rev %d, %s evidence, %s mode, %d samples fingerprinted, %d candidates\n",
 		m.TrialID, m.Revision, m.Evidence, m.Mode, len(m.Samples), len(m.Candidates))
 	return nil

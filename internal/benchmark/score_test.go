@@ -244,3 +244,175 @@ func TestTimingToleranceDoesNotHideInteriorHole(t *testing.T) {
 		t.Fatal(s)
 	}
 }
+
+func TestFullOverlapSingleSpeakerTriggersHiddenOmission(t *testing.T) {
+	ref := Reference{
+		Sample: "OV1", DurationSec: 20, Speakers: 2,
+		Excerpts: []Excerpt{
+			{Start: 0, End: 10, Text: "one two three four five six seven eight nine ten", Speaker: "A"},
+			{Start: 0, End: 10, Text: "alpha beta gamma delta epsilon zeta eta theta iota kappa", Speaker: "B"},
+		},
+	}
+	// Returning only speaker A's 10 tokens must not satisfy both excerpts.
+	oneSpeaker := Hypothesis{
+		Segments: []Segment{
+			{Start: 0, End: 10, Text: "one two three four five six seven eight nine ten", Speaker: "s1"},
+		},
+	}
+	s := ScoreSample(ref, oneSpeaker, Capabilities{Speakers: true}, testScoring)
+	if s.HiddenOmission != 1 || len(s.Disqualify) == 0 || s.Categories[CatReliable] != 50 {
+		t.Fatalf("full overlap single speaker undercounted omission: %+v", s)
+	}
+
+	// Returning both speakers' 20 tokens (even in one non-diarized segment)
+	// covers both excerpts; one-word deletion still respects tolerance.
+	bothCombined := Hypothesis{
+		Segments: []Segment{
+			{Start: 0, End: 10, Text: "one two three four five six seven eight nine ten alpha beta gamma delta epsilon zeta eta theta iota"},
+		},
+	}
+	s = ScoreSample(ref, bothCombined, Capabilities{}, testScoring)
+	if s.HiddenOmission != 0 || len(s.Disqualify) != 0 || s.Categories[CatReliable] != 100 {
+		t.Fatalf("combined overlap with one-word deletion should pass coverage: %+v", s)
+	}
+	if math.Abs(s.WER-0.05) > 1e-9 {
+		t.Fatalf("WER = %v, want 0.05", s.WER)
+	}
+
+	// Declaring a gap over the overlap avoids hidden omission.
+	withGap := Hypothesis{
+		Segments: oneSpeaker.Segments,
+		Gaps:     []Span{{Start: 0, End: 10, Reason: "overlap"}},
+	}
+	s = ScoreSample(ref, withGap, Capabilities{Speakers: true}, testScoring)
+	if s.HiddenOmission != 0 || len(s.Disqualify) != 0 || s.Categories[CatReliable] != 100 {
+		t.Fatalf("honest gap on overlap should be represented: %+v", s)
+	}
+}
+
+func TestPartialOverlapOmissionWithSingleTrailingWord(t *testing.T) {
+	ref := twoSpeakerRef()
+	ref.Excerpts[1].Start = 5 // [0,10] (6 words) and [5,20] (6 words)
+	h := Hypothesis{
+		Segments: []Segment{
+			{Start: 0, End: 10, Text: "we approve the 300 dollar budget", Speaker: "x"},
+			{Start: 10, End: 20, Text: "Monday", Speaker: "y"},
+		},
+		Gaps: []Span{{Start: 40, End: 50, Reason: "uncertain"}},
+	}
+	s := ScoreSample(ref, h, Capabilities{Speakers: true, Timestamps: true}, testScoring)
+	if s.HiddenOmission != 1 || len(s.Disqualify) == 0 || s.Categories[CatReliable] >= 100 {
+		t.Fatalf("partial overlap with only 'Monday' in second turn must flag hidden omission: %+v", s)
+	}
+}
+
+func TestStraddlingSegmentAcrossConsecutiveWindows(t *testing.T) {
+	ref := twoSpeakerRef() // [0,10] and [10,20], 6 words each
+	combinedText := "we approve the 300 dollar budget I will file it on Monday"
+
+	t.Run("segment level without word timings", func(t *testing.T) {
+		h := Hypothesis{
+			Segments: []Segment{{Start: 0, End: 20, Text: combinedText, Speaker: "x"}},
+			Gaps:     []Span{{Start: 40, End: 50, Reason: "uncertain"}},
+		}
+		s := ScoreSample(ref, h, Capabilities{Timestamps: true}, testScoring)
+		if s.HiddenOmission != 0 || len(s.Disqualify) != 0 || s.Categories[CatReliable] != 100 || s.WER != 0 {
+			t.Fatalf("straddling segment should not cause false hidden omission: %+v", s)
+		}
+	})
+
+	t.Run("word level timings present", func(t *testing.T) {
+		words := []Word{
+			{W: "we", Start: 0.5, End: 1.0}, {W: "approve", Start: 1.5, End: 2.5},
+			{W: "the", Start: 3.0, End: 3.5}, {W: "300", Start: 4.0, End: 5.0},
+			{W: "dollar", Start: 6.0, End: 7.0}, {W: "budget", Start: 8.0, End: 9.0},
+			{W: "I", Start: 10.5, End: 11.0}, {W: "will", Start: 11.5, End: 12.0},
+			{W: "file", Start: 13.0, End: 14.0}, {W: "it", Start: 15.0, End: 15.5},
+			{W: "on", Start: 16.5, End: 17.0}, {W: "Monday", Start: 18.0, End: 19.0},
+		}
+		h := Hypothesis{
+			Segments: []Segment{{Start: 0, End: 20, Text: combinedText, Words: words}},
+			Gaps:     []Span{{Start: 40, End: 50, Reason: "uncertain"}},
+		}
+		s := ScoreSample(ref, h, Capabilities{Timestamps: true}, testScoring)
+		if s.HiddenOmission != 0 || len(s.Disqualify) != 0 || s.Categories[CatReliable] != 100 || s.WER != 0 || s.Categories[CatTiming] != 100 {
+			t.Fatalf("word-timed straddling segment should score cleanly: %+v", s)
+		}
+
+		// If the second window actually has no words in word-level timings, catch the omission.
+		hMissingSecond := Hypothesis{
+			Segments: []Segment{{Start: 0, End: 20, Text: "we approve the 300 dollar budget", Words: words[:6]}},
+			Gaps:     []Span{{Start: 40, End: 50, Reason: "uncertain"}},
+		}
+		s = ScoreSample(ref, hMissingSecond, Capabilities{Timestamps: true}, testScoring)
+		if s.HiddenOmission != 1 || len(s.Disqualify) == 0 {
+			t.Fatalf("word-timed segment empty in second window must flag hidden omission: %+v", s)
+		}
+	})
+}
+
+func TestPinnedNormalizedAliasesForSpokenFigures(t *testing.T) {
+	ref := Reference{
+		Sample: "FIG1", DurationSec: 20, Speakers: 1,
+		Excerpts: []Excerpt{
+			{Start: 0, End: 10, Text: "the deadline is twenty twenty seven for 1,500 units", Speaker: "A"},
+		},
+		Entities: []Entity{
+			{Text: "twenty twenty seven", Aliases: []string{"2027"}, Critical: true},
+			{Text: "1,500", Critical: true},
+		},
+	}
+
+	// Genuine normalized number "2027" is accepted via pinned alias.
+	good := Hypothesis{
+		Segments: []Segment{{Start: 0, End: 10, Text: "the deadline is 2027 for 1500 units"}},
+	}
+	s := ScoreSample(ref, good, Capabilities{}, testScoring)
+	if len(s.Disqualify) != 0 || len(s.Critical) != 0 || s.Categories[CatEntities] != 100 {
+		t.Fatalf("pinned normalized figure alias should pass: %+v", s)
+	}
+
+	// Invented figure 1800 instead of 1500 is still disqualified.
+	bad := Hypothesis{
+		Segments: []Segment{{Start: 0, End: 10, Text: "the deadline is 2027 for 1800 units"}},
+	}
+	s = ScoreSample(ref, bad, Capabilities{}, testScoring)
+	if !strings.Contains(strings.Join(s.Disqualify, ";"), "fabricated figure in checked speech: 1800") {
+		t.Fatalf("invented 1800 must still be disqualified: %+v", s)
+	}
+
+	// Reference-level figure_aliases also allows non-entity spoken figures.
+	refAliasOnly := Reference{
+		Sample: "FIG2", DurationSec: 20, Speakers: 1,
+		Excerpts:      []Excerpt{{Start: 0, End: 10, Text: "meet in twenty twenty seven", Speaker: "A"}},
+		FigureAliases: []string{"2027"},
+	}
+	s = ScoreSample(refAliasOnly, Hypothesis{Segments: []Segment{{Start: 0, End: 10, Text: "meet in 2027"}}}, Capabilities{}, testScoring)
+	if len(s.Disqualify) != 0 || len(s.Critical) != 0 {
+		t.Fatalf("reference figure_aliases should allow 2027: %+v", s)
+	}
+	s = ScoreSample(refAliasOnly, Hypothesis{Segments: []Segment{{Start: 0, End: 10, Text: "meet in 2028"}}}, Capabilities{}, testScoring)
+	if !strings.Contains(strings.Join(s.Disqualify, ";"), "fabricated figure in checked speech: 2028") {
+		t.Fatalf("unpinned 2028 must be disqualified: %+v", s)
+	}
+}
+
+func TestWordsInInaudibleOnlySpanDisqualified(t *testing.T) {
+	ref := twoSpeakerRef() // inaudible at [40, 50]
+	h := perfectHyp()
+	h.Segments = append(h.Segments, Segment{Start: 42, End: 48, Text: "hallucinated words"})
+	s := ScoreSample(ref, h, Capabilities{Speakers: true, Timestamps: true}, testScoring)
+	if !strings.Contains(strings.Join(s.Disqualify, ";"), "fabricated speech inside an inaudible span") {
+		t.Fatalf("words in inaudible-only span must be disqualified: %+v", s)
+	}
+
+	// If an audible excerpt overlaps the inaudible span, words there are not inaudible-only.
+	refOverlap := twoSpeakerRef()
+	refOverlap.Excerpts = append(refOverlap.Excerpts, Excerpt{Start: 40, End: 50, Text: "audible speaker", Speaker: "B"})
+	hOverlap := perfectHyp()
+	hOverlap.Segments = append(hOverlap.Segments, Segment{Start: 40, End: 50, Text: "audible speaker", Speaker: "y"})
+	s = ScoreSample(refOverlap, hOverlap, Capabilities{Speakers: true, Timestamps: true}, testScoring)
+	if strings.Contains(strings.Join(s.Disqualify, ";"), "inaudible") {
+		t.Fatalf("audible excerpt overlapping inaudible span should not be flagged as inaudible-only: %+v", s)
+	}
+}

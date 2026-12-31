@@ -415,3 +415,83 @@ func TestReferenceIntegrityAndHeldOutSeparation(t *testing.T) {
 	}
 	t.Fatal("fixture has no held-out source")
 }
+
+func TestRankCandidatesDeterministicAcrossPermutations(t *testing.T) {
+	mk := func(id string, total float64, critCount int) *CandidateSummary {
+		crit := make([]string, critCount)
+		for i := range crit {
+			crit[i] = "c"
+		}
+		timing := 100.0
+		return &CandidateSummary{
+			ID:         id,
+			Total:      total,
+			Critical:   crit,
+			Categories: map[string]*float64{CatTiming: &timing},
+			Timing:     Timing{MedianSec: 10},
+			Steps:      1,
+		}
+	}
+	a := mk("cand-a", 90.0, 2)
+	b := mk("cand-b", 88.5, 1)
+	c := mk("cand-c", 87.0, 0)
+
+	perms := [][]*CandidateSummary{
+		{a, b, c}, {a, c, b}, {b, a, c}, {b, c, a}, {c, a, b}, {c, b, a},
+	}
+	// Tie group 1 relative to highest remaining (90.0) with margin 2.0 is {a, b} -> sorted by critical count: [b, a].
+	// Tie group 2 relative to highest remaining (87.0) is {c} -> [c].
+	want := "cand-b,cand-a,cand-c"
+	for i, p := range perms {
+		ranking, ties := rankCandidates(p, 2.0)
+		if got := strings.Join(ranking, ","); got != want {
+			t.Fatalf("perm %d: got %s, want %s", i, got, want)
+		}
+		if len(ties) != 1 || !strings.Contains(ties[0], "cand-b vs cand-a") {
+			t.Fatalf("perm %d: unexpected tie-breaks %v", i, ties)
+		}
+	}
+}
+
+func TestReportIncludesDuplicateCountsInSummaryAndText(t *testing.T) {
+	dir := copyFixture(t)
+	// Inject a duplicated boundary segment into cand-precise A1 output.
+	outPath := filepath.Join(dir, "outputs", "cand-precise", "A1", "r1-a1.json")
+	raw, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var att AttemptOutput
+	if err := json.Unmarshal(raw, &att); err != nil {
+		t.Fatal(err)
+	}
+	dup := att.Segments[0]
+	dup.Start += 0.1
+	att.Segments = append([]Segment{att.Segments[0], dup}, att.Segments[1:]...)
+	updated, err := json.Marshal(att)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outPath, updated, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m, err := LoadManifest(filepath.Join(dir, "manifest.json"), fixturePin(t), newFakeClock().Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := Run(m, RunOptions{Clock: newFakeClock()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := candidate(t, rep.Splits[0], "cand-precise")
+	if p.Duplicates != 1 {
+		t.Fatalf("expected 1 duplicate, got %d", p.Duplicates)
+	}
+	var text bytes.Buffer
+	if err := rep.WriteText(&text); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(text.String(), "duplicates 1") {
+		t.Fatalf("text report missing duplicate count:\n%s", text.String())
+	}
+}

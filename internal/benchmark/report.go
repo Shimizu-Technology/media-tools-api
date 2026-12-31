@@ -72,6 +72,7 @@ type CandidateSummary struct {
 	Absent            int                 `json:"absent"`
 	NotPermitted      int                 `json:"not_permitted"`
 	Unverified        int                 `json:"unverified_model"`
+	Duplicates        int                 `json:"duplicates"`
 	FailedAttempts    map[string]int      `json:"failed_attempts"`
 	Timing            Timing              `json:"timing"`
 	ExtraSec          float64             `json:"extra_processing_sec"`
@@ -201,33 +202,7 @@ func buildSplit(m *Manifest, split string, codes []string, refs map[string]Refer
 			ranked = append(ranked, cs)
 		}
 	}
-	margin := m.Scoring.TieMargin
-	sort.SliceStable(ranked, func(i, j int) bool {
-		a, b := ranked[i], ranked[j]
-		if math.Abs(a.Total-b.Total) >= margin {
-			return a.Total > b.Total
-		}
-		if len(a.Critical) != len(b.Critical) {
-			return len(a.Critical) < len(b.Critical)
-		}
-		at, bt := val(a.Categories[CatTiming]), val(b.Categories[CatTiming])
-		if at != bt {
-			return at > bt
-		}
-		if a.Timing.MedianSec != b.Timing.MedianSec {
-			return a.Timing.MedianSec < b.Timing.MedianSec
-		}
-		if a.Steps != b.Steps {
-			return a.Steps < b.Steps
-		}
-		return a.ID < b.ID
-	})
-	for i, cs := range ranked {
-		sr.Ranking = append(sr.Ranking, cs.ID)
-		if i > 0 && math.Abs(ranked[i-1].Total-cs.Total) < margin {
-			sr.TieBreaks = append(sr.TieBreaks, fmt.Sprintf("%s vs %s within %.1f points; tie-break applied", ranked[i-1].ID, cs.ID, margin))
-		}
-	}
+	sr.Ranking, sr.TieBreaks = rankCandidates(ranked, m.Scoring.TieMargin)
 	for _, cs := range sums {
 		sr.Candidates = append(sr.Candidates, *cs)
 	}
@@ -248,6 +223,60 @@ func buildSplit(m *Manifest, split string, codes []string, refs map[string]Refer
 		}
 	}
 	return sr
+}
+
+func rankCandidates(candidates []*CandidateSummary, margin float64) (ranking []string, tieBreaks []string) {
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	remaining := append([]*CandidateSummary(nil), candidates...)
+	sort.Slice(remaining, func(i, j int) bool {
+		if remaining[i].Total != remaining[j].Total {
+			return remaining[i].Total > remaining[j].Total
+		}
+		return tieBreakLess(remaining[i], remaining[j])
+	})
+	for len(remaining) > 0 {
+		top := remaining[0].Total
+		cut := 1
+		for cut < len(remaining) && (remaining[cut].Total == top || top-remaining[cut].Total < margin) {
+			cut++
+		}
+		group := append([]*CandidateSummary(nil), remaining[:cut]...)
+		remaining = remaining[cut:]
+		if len(group) > 1 {
+			sort.Slice(group, func(i, j int) bool {
+				return tieBreakLess(group[i], group[j])
+			})
+			for i := 1; i < len(group); i++ {
+				tieBreaks = append(tieBreaks, fmt.Sprintf("%s vs %s within %.1f points of %.1f; tie-break applied", group[i-1].ID, group[i].ID, margin, top))
+			}
+		}
+		for _, cs := range group {
+			ranking = append(ranking, cs.ID)
+		}
+	}
+	return ranking, tieBreaks
+}
+
+func tieBreakLess(a, b *CandidateSummary) bool {
+	if len(a.Critical) != len(b.Critical) {
+		return len(a.Critical) < len(b.Critical)
+	}
+	at, bt := val(a.Categories[CatTiming]), val(b.Categories[CatTiming])
+	if at != bt {
+		return at > bt
+	}
+	if a.Timing.MedianSec != b.Timing.MedianSec {
+		return a.Timing.MedianSec < b.Timing.MedianSec
+	}
+	if a.Steps != b.Steps {
+		return a.Steps < b.Steps
+	}
+	if a.Total != b.Total {
+		return a.Total > b.Total
+	}
+	return a.ID < b.ID
 }
 
 func val(p *float64) float64 {
@@ -340,6 +369,7 @@ func summarize(m *Manifest, cs *CandidateSummary, inSplit map[string]bool, refs 
 			elapsed = append(elapsed, *run.ElapsedSec)
 		}
 		sc := run.Score
+		cs.Duplicates += sc.Duplicates
 		for _, cat := range []string{CatWords, CatEntities, CatSpeakers, CatTiming} {
 			if v, ok := sc.Categories[cat]; ok && applicable(cat, ref) {
 				vals[cat] = append(vals[cat], v)
@@ -484,8 +514,8 @@ func (r *Report) WriteText(dst io.Writer) error {
 				cost = usd(*c.CostPerHourMicro) + "/finished hour"
 			}
 			fmt.Fprintf(w, "- %s  pinned %s@%s  actual %s\n", c.ID, c.PinnedModel, c.PinnedVersion, strings.Join(orNone(c.ActualModels), ", "))
-			fmt.Fprintf(w, "    total %.1f  eligible %v  complete %v  first-pass %d/%d  eventual %d/%d  failed %d  ambiguous %d  absent %d\n",
-				c.Total, c.Eligible, c.Complete, c.FirstPass, c.Runs, c.Eventual, c.Runs, c.Failed, c.Ambiguous, c.Absent)
+			fmt.Fprintf(w, "    total %.1f  eligible %v  complete %v  first-pass %d/%d  eventual %d/%d  failed %d  ambiguous %d  absent %d  duplicates %d\n",
+				c.Total, c.Eligible, c.Complete, c.FirstPass, c.Runs, c.Eventual, c.Runs, c.Failed, c.Ambiguous, c.Absent, c.Duplicates)
 			fmt.Fprintf(w, "    timing n=%d median %.1fs p90 %.1fs max %.1fs  extra %.1fs  cost %s\n",
 				c.Timing.N, c.Timing.MedianSec, c.Timing.P90Sec, c.Timing.MaxSec, c.ExtraSec, cost)
 			var failures []string

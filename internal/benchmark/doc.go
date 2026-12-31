@@ -53,6 +53,7 @@ var (
 	ErrLedgerCorrupt       = errors.New("trial ledger failed verification")
 	ErrLedgerBusy          = errors.New("trial ledger lock was not acquired in time")
 	ErrCapMismatch         = errors.New("budget cap differs from the cap recorded for this trial")
+	ErrApprovalConflict    = errors.New("approval reference conflicts with recorded trial budget")
 	ErrDuplicateOperation  = errors.New("operation attempt was already reserved")
 	ErrAmbiguousPrior      = errors.New("a prior attempt is unresolved or ambiguous; no automatic replay")
 	ErrAttemptLimit        = errors.New("operation exceeded its attempt limit")

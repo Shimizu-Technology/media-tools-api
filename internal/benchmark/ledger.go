@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -57,6 +58,7 @@ type record struct {
 	ManifestDigest string           `json:"manifest_digest,omitempty"`
 	OpID           string           `json:"op_id,omitempty"`
 	Attempt        int              `json:"attempt,omitempty"`
+	Provider       string           `json:"provider,omitempty"`
 	AmountMicroUSD int64            `json:"amount_micro_usd,omitempty"`
 	Breakdown      map[string]int64 `json:"breakdown,omitempty"`
 	ExpiresAt      *time.Time       `json:"expires_at,omitempty"`
@@ -74,6 +76,7 @@ func (r record) computeHash() (string, error) {
 type ReservationView struct {
 	OpID           string
 	Attempt        int
+	Provider       string
 	ReservedMicro  int64
 	ActualMicro    int64
 	State          string
@@ -173,7 +176,7 @@ func (st *ledgerState) apply(r record) error {
 			return fmt.Errorf("%w: reservation without expiry", ErrLedgerCorrupt)
 		}
 		st.reservations[resKey(r.OpID, r.Attempt)] = &ReservationView{
-			OpID: r.OpID, Attempt: r.Attempt, ReservedMicro: r.AmountMicroUSD,
+			OpID: r.OpID, Attempt: r.Attempt, Provider: r.Provider, ReservedMicro: r.AmountMicroUSD,
 			State: StateOutstanding, ExpiresAt: *r.ExpiresAt, Breakdown: r.Breakdown,
 			ManifestRev: r.ManifestRev,
 		}
@@ -291,18 +294,23 @@ func (l *Ledger) withContext(ctx context.Context, allowTorn bool, fn func(t *txn
 		return fmt.Errorf("%w: journal ends with an incomplete record (run ledger recover)", ErrLedgerCorrupt)
 	}
 	t := &txn{st: st, l: l, torn: tornAt >= 0}
-	if tornAt >= 0 {
-		if err := f.Truncate(tornAt); err != nil {
-			return fmt.Errorf("%w: %v", ErrLedgerUnavailable, err)
-		}
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err := fn(t); err != nil {
 		return err
 	}
+	if tornAt >= 0 {
+		if err := f.Truncate(tornAt); err != nil {
+			return fmt.Errorf("%w: %v", ErrLedgerUnavailable, err)
+		}
+	}
 	if len(t.pending) == 0 {
+		if tornAt >= 0 {
+			if err := f.Sync(); err != nil {
+				return fmt.Errorf("%w: fsync failed: %v", ErrLedgerUnavailable, err)
+			}
+		}
 		return nil
 	}
 	var buf bytes.Buffer
@@ -374,22 +382,174 @@ func (l *Ledger) readState(f *os.File) (*ledgerState, int64, error) {
 	return st, tornAt, nil
 }
 
+type approvalClaim struct {
+	ApprovalRef string `json:"approval_ref"`
+	Trial       string `json:"trial"`
+	CapMicroUSD int64  `json:"cap_micro_usd"`
+}
+
+func (l *Ledger) approvalClaimPath(approval string) string {
+	return filepath.Join(l.dir, "approval-"+DigestBytes([]byte(approval))+".claim.json")
+}
+
+func (l *Ledger) approvalLockPath(approval string) string {
+	return filepath.Join(l.dir, "approval-"+DigestBytes([]byte(approval))+".ledger.lock")
+}
+
+func readApprovalClaim(path string) (*approvalClaim, error) {
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrLedgerUnavailable, err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var c approvalClaim
+	if err := dec.Decode(&c); err != nil || strings.TrimSpace(c.ApprovalRef) == "" || !idPattern.MatchString(c.Trial) {
+		return nil, fmt.Errorf("%w: unreadable approval claim", ErrLedgerCorrupt)
+	}
+	return &c, nil
+}
+
+func writeApprovalClaim(dir, path string, claim approvalClaim) error {
+	raw, err := json.Marshal(claim)
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	tmp, err := os.CreateTemp(dir, ".approval-claim-*")
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrLedgerUnavailable, err)
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("%w: %v", ErrLedgerUnavailable, err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("%w: %v", ErrLedgerUnavailable, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("%w: %v", ErrLedgerUnavailable, err)
+	}
+	if err := os.Chmod(tmpName, 0o600); err != nil {
+		return fmt.Errorf("%w: %v", ErrLedgerUnavailable, err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("%w: %v", ErrLedgerUnavailable, err)
+	}
+	cleanup = false
+	return nil
+}
+
+func (l *Ledger) findApprovalInJournals(approval string) (string, error) {
+	entries, err := os.ReadDir(l.dir)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrLedgerUnavailable, err)
+	}
+	self := l.trial + ".ledger.jsonl"
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || name == self || !strings.HasSuffix(name, ".ledger.jsonl") {
+			continue
+		}
+		f, err := os.Open(filepath.Join(l.dir, name))
+		if err != nil {
+			continue
+		}
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 16*1024), 1024*1024)
+		var r record
+		if sc.Scan() {
+			_ = json.Unmarshal(sc.Bytes(), &r)
+		}
+		_ = f.Close()
+		if r.Type == recOpen && strings.TrimSpace(r.ApprovalRef) == approval && r.Trial != "" && r.Trial != l.trial {
+			return r.Trial, nil
+		}
+	}
+	return "", nil
+}
+
 // RegisterManifest opens the trial on first use and records manifest
-// revisions. The cap is fixed when the trial opens: editing the manifest can
-// never raise it. Revisions only move forward, and a reused revision number
-// with different contents is refused.
-func (l *Ledger) RegisterManifest(m *Manifest) error {
+// revisions. The cap and approval reference are fixed when the trial opens:
+// editing the manifest can never raise the cap or swap approvals, and a second
+// trial ID in the same ledger directory cannot reuse the same approval to
+// reset the shared cap. Revisions only move forward, and a reused revision
+// number with different contents is refused.
+func (l *Ledger) RegisterManifest(m *Manifest) (err error) {
 	if m.TrialID != l.trial {
 		return fmt.Errorf("%w: manifest trial %q does not match ledger %q", ErrStaleManifest, m.TrialID, l.trial)
 	}
+	approval := strings.TrimSpace(m.ApprovalRef)
+	if approval == "" {
+		return fmt.Errorf("%w: approval_ref is required", ErrManifestInvalid)
+	}
+	// Acquire approval lock before trial lock (fixed lock order: approval -> trial).
+	alock, err := os.OpenFile(l.approvalLockPath(approval), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrLedgerUnavailable, err)
+	}
+	defer func() { err = errors.Join(err, alock.Close()) }()
+	if err := lockFile(context.Background(), alock, l.lockTimeout); err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, unlockFile(alock)) }()
+
+	claimPath := l.approvalClaimPath(approval)
 	return l.withTxn(false, func(t *txn) error {
 		st := t.st
+		claim, err := readApprovalClaim(claimPath)
+		if err != nil {
+			return err
+		}
+		if claim != nil {
+			if claim.Trial != l.trial {
+				return fmt.Errorf("%w: approval %q is already bound to trial %q", ErrApprovalConflict, approval, claim.Trial)
+			}
+			if claim.CapMicroUSD != m.Budget.CapMicroUSD {
+				return fmt.Errorf("%w: approval cap %d, manifest %d", ErrCapMismatch, claim.CapMicroUSD, m.Budget.CapMicroUSD)
+			}
+		}
 		if !st.opened {
-			if err := t.append(record{Type: recOpen, CapMicroUSD: m.Budget.CapMicroUSD, ApprovalRef: m.ApprovalRef}); err != nil {
+			if claim == nil {
+				if owner, err := l.findApprovalInJournals(approval); err != nil {
+					return err
+				} else if owner != "" {
+					return fmt.Errorf("%w: approval %q is already bound to trial %q", ErrApprovalConflict, approval, owner)
+				}
+				if err := writeApprovalClaim(l.dir, claimPath, approvalClaim{
+					ApprovalRef: approval, Trial: l.trial, CapMicroUSD: m.Budget.CapMicroUSD,
+				}); err != nil {
+					return err
+				}
+			}
+			if err := t.append(record{Type: recOpen, CapMicroUSD: m.Budget.CapMicroUSD, ApprovalRef: approval}); err != nil {
 				return err
 			}
-		} else if st.capMicro != m.Budget.CapMicroUSD {
-			return fmt.Errorf("%w: ledger %d, manifest %d", ErrCapMismatch, st.capMicro, m.Budget.CapMicroUSD)
+		} else {
+			if strings.TrimSpace(st.approval) != approval {
+				return fmt.Errorf("%w: trial %q is bound to approval %q, manifest has %q", ErrApprovalConflict, l.trial, st.approval, approval)
+			}
+			if st.capMicro != m.Budget.CapMicroUSD {
+				return fmt.Errorf("%w: ledger %d, manifest %d", ErrCapMismatch, st.capMicro, m.Budget.CapMicroUSD)
+			}
+			if claim == nil {
+				if err := writeApprovalClaim(l.dir, claimPath, approvalClaim{
+					ApprovalRef: approval, Trial: l.trial, CapMicroUSD: st.capMicro,
+				}); err != nil {
+					return err
+				}
+			}
 		}
 		switch {
 		case m.Revision < st.manifestRev:
@@ -405,13 +565,15 @@ func (l *Ledger) RegisterManifest(m *Manifest) error {
 
 // ReserveRequest asks for a worst-case amount before one attempt.
 type ReserveRequest struct {
-	OpID           string
-	Attempt        int
-	MaxAttempts    int
-	ManifestRev    int
-	ManifestDigest string
-	Breakdown      map[string]int64
-	Lease          time.Duration
+	OpID             string
+	Attempt          int
+	MaxAttempts      int
+	Provider         string
+	AvailableBalance *int64
+	ManifestRev      int
+	ManifestDigest   string
+	Breakdown        map[string]int64
+	Lease            time.Duration
 }
 
 // Reservation is a granted, durable reservation.
@@ -485,13 +647,30 @@ func (l *Ledger) reserve(ctx context.Context, req ReserveRequest) (*Reservation,
 		if amount > snap.RemainingMicro {
 			return fmt.Errorf("%w: need %d, remaining %d", ErrOverCap, amount, snap.RemainingMicro)
 		}
+		if req.AvailableBalance != nil {
+			// Count only pending (in-flight) reservations against the provider's
+			// reported balance. Settled spend is already reflected in the balance,
+			// so excluding it avoids double counting.
+			var pendingForProvider int64
+			for _, r := range st.reservations {
+				if r.state(now) != StateOutstanding {
+					continue
+				}
+				if req.Provider == "" || r.Provider == "" || r.Provider == req.Provider {
+					pendingForProvider += r.ReservedMicro
+				}
+			}
+			if *req.AvailableBalance < pendingForProvider || *req.AvailableBalance-pendingForProvider < amount {
+				return fmt.Errorf("%w: balance %d, pending %d, need %d", ErrInsufficientBalance, *req.AvailableBalance, pendingForProvider, amount)
+			}
+		}
 		exp := now.Add(req.Lease).UTC()
 		bd := make(map[string]int64, len(req.Breakdown))
 		for k, v := range req.Breakdown {
 			bd[k] = v
 		}
 		if err := t.append(record{
-			Type: recReserve, OpID: req.OpID, Attempt: req.Attempt, AmountMicroUSD: amount,
+			Type: recReserve, OpID: req.OpID, Attempt: req.Attempt, Provider: req.Provider, AmountMicroUSD: amount,
 			Breakdown: bd, ExpiresAt: &exp, ManifestRev: req.ManifestRev, ManifestDigest: req.ManifestDigest,
 		}); err != nil {
 			return err
@@ -504,21 +683,44 @@ func (l *Ledger) reserve(ctx context.Context, req ReserveRequest) (*Reservation,
 
 // Settle records the confirmed actual cost of an attempt (zero when the
 // request provably never left the machine). An actual above the reservation is
-// recorded honestly and freezes the trial for review.
+// recorded honestly and freezes the trial for review, even if the lease
+// expired or the attempt was previously marked ambiguous. Lower actuals on an
+// expired or ambiguous reservation never refund the reserved amount.
 func (l *Ledger) Settle(op string, attempt int, actualMicro int64) error {
 	if actualMicro < 0 {
 		return fmt.Errorf("%w: negative actual cost", ErrUnknownCost)
 	}
 	var overrun bool
+	var wasExpired bool
 	err := l.withTxn(false, func(t *txn) error {
-		res, err := t.liveReservation(op, attempt, l.clock.Now())
-		if err != nil {
-			return err
+		res, ok := t.st.reservations[resKey(op, attempt)]
+		if !ok {
+			return ErrUnknownReservation
 		}
+		state := res.state(l.clock.Now())
 		overrun = actualMicro > res.ReservedMicro
-		return t.append(record{Type: recSettle, OpID: op, Attempt: attempt, AmountMicroUSD: actualMicro})
+		switch state {
+		case StateOutstanding:
+			return t.append(record{Type: recSettle, OpID: op, Attempt: attempt, AmountMicroUSD: actualMicro})
+		case StateExpired:
+			if !overrun {
+				return ErrExpiredReservation
+			}
+			wasExpired = true
+			return t.append(record{Type: recSettle, OpID: op, Attempt: attempt, AmountMicroUSD: actualMicro})
+		case StateAmbiguous:
+			if !overrun {
+				return fmt.Errorf("%w: attempt already %s", ErrDuplicateOperation, res.State)
+			}
+			return t.append(record{Type: recSettle, OpID: op, Attempt: attempt, AmountMicroUSD: actualMicro})
+		default:
+			return fmt.Errorf("%w: attempt already %s", ErrDuplicateOperation, res.State)
+		}
 	})
 	if err == nil && overrun {
+		if wasExpired {
+			return fmt.Errorf("%w: %w", ErrTrialFrozen, ErrExpiredReservation)
+		}
 		return ErrTrialFrozen
 	}
 	return err

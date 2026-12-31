@@ -169,6 +169,7 @@ func (g *Gate) Authorize(ctx context.Context, req DispatchRequest) (*Permit, err
 	}
 	_, err = g.Ledger.reserve(ctx, ReserveRequest{
 		OpID: req.OpID, Attempt: req.Attempt, MaxAttempts: m.MaxAttempts,
+		Provider: c.Provider, AvailableBalance: &bal,
 		ManifestRev: m.Revision, ManifestDigest: m.Digest, Breakdown: breakdown,
 		Lease: time.Duration(m.Budget.LeaseSeconds) * time.Second,
 	})

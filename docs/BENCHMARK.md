@@ -39,8 +39,8 @@ split; the held-out split needs `--unseal-heldout`. For each candidate it shows:
   actually used. A run that records no model is flagged as unverifiable. A
   run that reports a different model or version fails as a substitution.
 - first-pass completions apart from eventual completions, failed and
-  ambiguous attempts counted by category, and runs that have no recorded
-  output. Missing outputs are flagged and never filled in.
+  ambiguous attempts counted by category, duplicate boundary counts, and runs
+  that have no recorded output. Missing outputs are flagged and never filled in.
 - median, p90 and max time to readable evidence. Each run adds the elapsed
   times of all attempts, and reports time lost to failures separately. Include
   backoff and queuing in recorded intervals so they cover the full wait.
@@ -51,11 +51,18 @@ split; the held-out split needs `--unseal-heldout`. For each candidate it shows:
   reported as unknown and is not estimated.
 - category scores (words, names and numbers, reliability, speed, speakers,
   timing, cost), using the weights, tie margin, timing tolerance and speed
-  targets declared in the manifest.
+  targets declared in the manifest. Ranking forms deterministic tie groups
+  relative to the highest remaining total (within the tie margin) and orders
+  each group by secondary criteria: fewer critical mistakes, better timing,
+  lower median wait, fewer steps, higher total, then candidate ID.
 - disqualifications for unmarked gaps, broken citations, speech in checked
-  silence or invented figures in checked speech. Numbers outside the reviewed
-  windows do not affect the score. Speaker attribution counts every active
-  speaker in overlapping frames. An unsupported capability scores zero.
+  silence or inaudible-only spans, or invented figures in checked speech.
+  References may pin normalized aliases (`aliases` on an entity or
+  `figure_aliases` on the reference) for spoken figures such as `"2027"` for
+  `"twenty twenty seven"` so genuine normalized numbers are accepted while
+  invented figures stay disqualified. Numbers outside the reviewed windows do
+  not affect the score. Speaker attribution counts every active speaker in
+  overlapping frames. An unsupported capability scores zero.
 - routes declared `unavailable`, listed with their reason and no scores.
 
 A synthetic manifest always says `SYNTHETIC FIXTURES - not provider evidence`
@@ -70,10 +77,23 @@ report.
 
 ## Checked speech and omissions
 
-Each output segment contributes words once when its midpoint falls inside
-any audible checked excerpt. Overlapping speakers can share that window.
-Order the reference turns as spoken. Review simultaneous turns by hand
-because word error rate still depends on their order.
+Each output word contributes once to WER/entity scoring when it falls inside
+any audible checked excerpt, and each word can support at most one audible
+reference excerpt for coverage. Across exact or partial overlapping speaker
+turns, a single speaker's words cannot satisfy both speakers' coverage.
+
+When complete word-level timestamps are present on a segment, words are
+assigned to the checked windows they fall in. When word-level timestamps are
+absent, a segment straddling consecutive checked windows allocates its tokens
+across overlapping audible excerpts up to each excerpt's expected word count;
+treat segment-only straddling as an approximation and review those spans by
+hand when word timestamps are unavailable. Order the reference turns as spoken
+and review simultaneous turns by hand because word error rate still depends on
+their order.
+
+Speech emitted inside a checked inaudible-only span (where no audible excerpt
+is active) is disqualified as fabricated speech. Staying silent or declaring a
+gap with no words is valid.
 
 The coverage score uses the actual union of speech and declared gaps inside
 each excerpt. A short trim at either outer edge reduces measured coverage.
@@ -111,10 +131,11 @@ across development and held-out data is refused. The operator still controls
 which finalists run and when to unseal the held-out split.
 
 Every selected sample is fingerprinted (SHA-256 and size) before anything is
-scored. An unapproved, missing or modified sample stops the whole run. A
-sample that isn't approved for a given candidate is reported as
-`not_permitted` and makes that candidate ineligible, because the comparison no
-longer uses matched inputs.
+scored, and `mtbench verify` also verifies every sample's pinned
+`reference_sha256` and reference structure. An unapproved, missing or modified
+sample or reference stops the whole run. A sample that isn't approved for a
+given candidate is reported as `not_permitted` and makes that candidate
+ineligible, because the comparison no longer uses matched inputs.
 
 ## Trial budget ledger
 
@@ -125,8 +146,10 @@ across processes by an exclusive `flock`. Every call takes the lock, re-reads
 and verifies the whole journal, makes its decision, appends, and fsyncs before
 it returns. Nothing is cached between calls.
 
-- **Cap.** The cap is fixed when the trial opens. A new manifest revision with
-  a different cap is refused, so editing the manifest can't raise it.
+- **Cap and approval binding.** Both the cap and `approval_ref` are fixed when
+  the trial opens. A new manifest revision with a different cap or a different
+  `approval_ref` is refused, and a second `trial_id` in the same ledger
+  directory cannot reuse the same `approval_ref` to reset the shared cap.
 - **Manifest revisions.** Revisions only move forward. A process still
   holding an older revision can't reserve, and reusing a revision number with
   different contents is refused. Spend counts across all revisions of the
@@ -141,17 +164,20 @@ it returns. Nothing is cached between calls.
 - **Attempts.** Attempts are numbered in order. A retry needs the previous
   attempt to have settled. An outstanding, expired or ambiguous attempt
   blocks retries, because replay is never automatic.
-- **Expiry.** Once its lease runs out, a reservation can no longer be settled
-  or released. It stays counted at the full amount.
+- **Expiry and overruns.** Once its lease runs out (or it is marked ambiguous),
+  a reservation can no longer be refunded or reduced: a lower actual cost is
+  refused and the full reserved amount stays counted. If a confirmed actual
+  cost comes back higher than the reservation—even after lease expiry or an
+  ambiguous mark—the overrun is still recorded atomically and the trial freezes
+  immediately so no remaining allowance can be spent.
 - **Crashes.** The kernel drops a crashed process's lock, and its durable
   reservation stays counted. A torn final line (a crash in the middle of an
   append) makes the ledger refuse to work until `mtbench ledger recover`
-  truncates that line and logs a recovery record. That truncation is safe:
-  a reservation returns only after its line is complete and fsynced, so
-  nothing could have been dispatched against a torn record. A broken hash
-  chain is never repaired automatically.
-- **Overrun.** If a settled actual cost is higher than its reservation, it is
-  recorded as is and the trial freezes.
+  truncates that line and logs a recovery record. `Recover` validates that the
+  trial was opened before truncating, so an only torn first line is never
+  silently truncated. That truncation is safe: a reservation returns only after
+  its line is complete and fsynced, so nothing could have been dispatched
+  against a torn record. A broken hash chain is never repaired automatically.
 - **Unavailable ledger.** A missing directory, an unwritable directory, a lock
   timeout or an unsupported platform refuses the operation.
 
@@ -172,7 +198,10 @@ live manifest and live evidence, the explicit network flag, approval expiry,
 a non-fixture candidate, a pinned version, an approved step host, an approved
 and fingerprinted sample, the sample's permitted destinations, a known worst
 case cost, a known balance at or above that cost, and finally the ledger
-reservation. If any earlier check fails, it returns before touching the
+reservation. Under the ledger lock, the reservation check also subtracts
+pending (in-flight) reservations for the same provider from the reported
+account balance while excluding already-settled spend so spent funds are not
+double counted. If any earlier check fails, it returns before touching the
 ledger.
 
 `GuardedTransport` sends a request only with a valid, unused permit for that

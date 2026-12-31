@@ -548,3 +548,177 @@ func TestLedgerOverrunFreezesTrial(t *testing.T) {
 		t.Fatalf("snapshot %+v", s)
 	}
 }
+
+func TestLedgerExpiredAndAmbiguousOverrunFreezesAndDoesNotRefund(t *testing.T) {
+	t.Run("expired reservation overrun", func(t *testing.T) {
+		clock := newFakeClock()
+		m := ledgerManifest(1, 100)
+		l := openTestLedger(t, t.TempDir(), clock, m)
+		if _, err := l.Reserve(reserveReq(m, "op1", 1, 60)); err != nil {
+			t.Fatal(err)
+		}
+		clock.Advance(2 * time.Minute)
+		// Lower actual must not refund an expired reservation.
+		if err := l.Settle("op1", 1, 30); !errors.Is(err, ErrExpiredReservation) {
+			t.Fatalf("lower settle after expiry: got %v", err)
+		}
+		s, err := l.Status()
+		if err != nil || s.AmbiguousMicro != 60 || s.Frozen {
+			t.Fatalf("lower settle mutated expired state: %+v %v", s, err)
+		}
+		// Actual cost 95 > reserved 60 must record overrun and freeze atomically.
+		err = l.Settle("op1", 1, 95)
+		if !errors.Is(err, ErrTrialFrozen) || !errors.Is(err, ErrExpiredReservation) {
+			t.Fatalf("expired overrun must freeze and report expiry: got %v", err)
+		}
+		s, err = l.Status()
+		if err != nil || !s.Frozen || s.SettledMicro != 95 || s.CommittedMicro != 95 {
+			t.Fatalf("unexpected state after expired overrun: %+v %v", s, err)
+		}
+		// Remaining 40 (or even 1) must not be allowed.
+		if _, err := l.Reserve(reserveReq(m, "op2", 1, 40)); !errors.Is(err, ErrTrialFrozen) {
+			t.Fatalf("expected frozen refusal for 40, got %v", err)
+		}
+		if _, err := l.Reserve(reserveReq(m, "op2", 1, 1)); !errors.Is(err, ErrTrialFrozen) {
+			t.Fatalf("expected frozen refusal for 1, got %v", err)
+		}
+	})
+
+	t.Run("ambiguous reservation overrun", func(t *testing.T) {
+		clock := newFakeClock()
+		m := ledgerManifest(1, 100)
+		l := openTestLedger(t, t.TempDir(), clock, m)
+		if _, err := l.Reserve(reserveReq(m, "op1", 1, 60)); err != nil {
+			t.Fatal(err)
+		}
+		if err := l.MarkAmbiguous("op1", 1, "timeout"); err != nil {
+			t.Fatal(err)
+		}
+		// Lower actual must not refund an ambiguous reservation.
+		if err := l.Settle("op1", 1, 20); !errors.Is(err, ErrDuplicateOperation) {
+			t.Fatalf("lower settle after ambiguous: got %v", err)
+		}
+		s, err := l.Status()
+		if err != nil || s.AmbiguousMicro != 60 || s.Frozen {
+			t.Fatalf("lower settle mutated ambiguous state: %+v %v", s, err)
+		}
+		// Known overrun 95 > 60 records overrun and freezes atomically.
+		if err := l.Settle("op1", 1, 95); !errors.Is(err, ErrTrialFrozen) {
+			t.Fatalf("ambiguous overrun must freeze: got %v", err)
+		}
+		s, err = l.Status()
+		if err != nil || !s.Frozen || s.SettledMicro != 95 || s.CommittedMicro != 95 {
+			t.Fatalf("unexpected state after ambiguous overrun: %+v %v", s, err)
+		}
+		if _, err := l.Reserve(reserveReq(m, "op2", 1, 1)); !errors.Is(err, ErrTrialFrozen) {
+			t.Fatalf("frozen trial must refuse: got %v", err)
+		}
+	})
+}
+
+func TestLedgerSharedCapCannotResetAcrossTrialsOrApprovalChanges(t *testing.T) {
+	dir := t.TempDir()
+	clock := newFakeClock()
+
+	m1 := ledgerManifest(1, 100)
+	m1.TrialID = "trial-1"
+	m1.ApprovalRef = "APR-2027-01"
+	l1, err := OpenLedger(dir, m1.TrialID, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l1.RegisterManifest(m1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l1.Reserve(reserveReq(m1, "op1", 1, 100)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Second trial ID reusing the same approval must fail closed.
+	m2 := ledgerManifest(1, 100)
+	m2.TrialID = "trial-2"
+	m2.ApprovalRef = "APR-2027-01"
+	l2, err := OpenLedger(dir, m2.TrialID, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l2.RegisterManifest(m2); !errors.Is(err, ErrApprovalConflict) {
+		t.Fatalf("second trial with same approval must be refused, got %v", err)
+	}
+
+	// Changing approval_ref on the same trial must fail closed.
+	m1Rev2 := ledgerManifest(2, 100)
+	m1Rev2.TrialID = "trial-1"
+	m1Rev2.ApprovalRef = "APR-2027-02"
+	if err := l1.RegisterManifest(m1Rev2); !errors.Is(err, ErrApprovalConflict) {
+		t.Fatalf("changing approval on same trial must be refused, got %v", err)
+	}
+
+	// The rejected approval change must not block a distinct trial using APR-2027-02.
+	m3 := ledgerManifest(1, 100)
+	m3.TrialID = "trial-3"
+	m3.ApprovalRef = "APR-2027-02"
+	l3, err := OpenLedger(dir, m3.TrialID, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l3.RegisterManifest(m3); err != nil {
+		t.Fatalf("distinct approval on distinct trial should succeed: %v", err)
+	}
+
+	// Concurrent trials racing to claim the same approval: only one may succeed.
+	var wg sync.WaitGroup
+	var won, conflict atomic.Int64
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			tid := fmt.Sprintf("race-trial-%d", i)
+			rm := ledgerManifest(1, 100)
+			rm.TrialID = tid
+			rm.ApprovalRef = "APR-RACE"
+			rl, openErr := OpenLedger(dir, tid, clock)
+			if openErr != nil {
+				t.Error(openErr)
+				return
+			}
+			err := rl.RegisterManifest(rm)
+			switch {
+			case err == nil:
+				won.Add(1)
+			case errors.Is(err, ErrApprovalConflict):
+				conflict.Add(1)
+			default:
+				t.Error(err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if won.Load() != 1 || conflict.Load() != 7 {
+		t.Fatalf("concurrent approval claim: won=%d conflict=%d", won.Load(), conflict.Load())
+	}
+}
+
+func TestLedgerRecoverDoesNotTruncateOnlyTornFirstLine(t *testing.T) {
+	dir := t.TempDir()
+	l, err := OpenLedger(dir, "trial-x", newFakeClock())
+	if err != nil {
+		t.Fatal(err)
+	}
+	torn := `{"seq":1,"prev":"","type":"open","trial":"trial-x"`
+	path := filepath.Join(dir, "trial-x.ledger.jsonl")
+	if err := os.WriteFile(path, []byte(torn), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := l.Recover("test torn first line")
+	if recovered || !errors.Is(err, ErrLedgerUnavailable) {
+		t.Fatalf("expected ErrLedgerUnavailable without recovery, got recovered=%v err=%v", recovered, err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != torn {
+		t.Fatalf("torn first line was truncated before validation: got %q, want %q", string(after), torn)
+	}
+}

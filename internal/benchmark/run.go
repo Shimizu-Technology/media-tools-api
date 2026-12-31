@@ -320,6 +320,28 @@ func LoadReference(m *Manifest, s *Sample) (Reference, error) {
 			return Reference{}, fmt.Errorf("%w: reference excerpt out of range for %q", ErrManifestInvalid, s.Code)
 		}
 	}
+	for _, e := range ref.Entities {
+		if len(normalize(e.Text)) == 0 {
+			return Reference{}, fmt.Errorf("%w: empty entity text for %q", ErrManifestInvalid, s.Code)
+		}
+		for _, alias := range e.Aliases {
+			if len(normalize(alias)) == 0 {
+				return Reference{}, fmt.Errorf("%w: empty entity alias for %q", ErrManifestInvalid, s.Code)
+			}
+		}
+	}
+	for _, alias := range ref.FigureAliases {
+		hasNum := false
+		for _, t := range normalize(alias) {
+			if isNumeric(t) {
+				hasNum = true
+				break
+			}
+		}
+		if !hasNum {
+			return Reference{}, fmt.Errorf("%w: figure alias %q has no numeric token for %q", ErrManifestInvalid, alias, s.Code)
+		}
+	}
 	return ref, nil
 }
 
@@ -386,14 +408,7 @@ func Inspect(m *Manifest, candidate, sample string, repeat int, unseal bool) (*I
 	ins.Run = rw.RunResult
 	for _, ex := range ref.Excerpts {
 		ie := InspectedExcerpt{Start: ex.Start, End: ex.End, Reference: ex.Text, Inaudible: ex.Inaudible}
-		var buf bytes.Buffer
-		for _, seg := range segmentsIn(rw.hyp, ex.Start, ex.End) {
-			if buf.Len() > 0 {
-				buf.WriteByte(' ')
-			}
-			buf.WriteString(seg.Text)
-		}
-		ie.Hypothesis = buf.String()
+		ie.Hypothesis = excerptHypothesisText(rw.hyp, ex)
 		ie.GapDeclared = unionDuration(ex, append([]Span(nil), rw.hyp.Gaps...)) > 0
 		ins.Excerpts = append(ins.Excerpts, ie)
 	}

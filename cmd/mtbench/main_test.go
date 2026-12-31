@@ -103,3 +103,39 @@ func TestReportWriteErrorFailsCommand(t *testing.T) {
 		t.Fatal("lost output reported as success")
 	}
 }
+
+func TestVerifyChecksReferencePins(t *testing.T) {
+	dst := t.TempDir()
+	err := filepath.Walk(fixture, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(fixture, p)
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			return os.MkdirAll(filepath.Join(dst, rel), 0o755)
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(dst, rel), b, 0o644)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	refPath := filepath.Join(dst, "references", "A1.json")
+	raw, err := os.ReadFile(refPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(refPath, append(raw, ' '), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, _, errOut := mtbench("verify", "--manifest", filepath.Join(dst, "manifest.json"), "--pin", pin(t))
+	if code == 0 || !strings.Contains(errOut, "refused") {
+		t.Fatalf("verify must refuse tampered reference: exit %d err %q", code, errOut)
+	}
+}

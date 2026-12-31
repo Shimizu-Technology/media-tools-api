@@ -509,3 +509,66 @@ func TestApprovalRechecksInputAndContext(t *testing.T) {
 		t.Fatalf("unexpected reservation %+v %v", s, err)
 	}
 }
+
+func TestGatePendingReservationsCountAgainstSharedBalanceWithoutDoubleCountingSpent(t *testing.T) {
+	clock := newFakeClock()
+	m := liveManifest(t, clock, nil) // cap 20,000; one attempt reserves 3,065
+	g, l := newGate(t, clock, m)
+	bal := &fakeBalance{micro: 5000, known: true}
+	g.Balance = bal
+
+	// First reservation (3,065) fits within 5,000 balance.
+	req1 := dispatch
+	req1.OpID = "op-1"
+	if _, err := g.Authorize(context.Background(), req1); err != nil {
+		t.Fatalf("first authorize: %v", err)
+	}
+
+	// While op-1 is pending (3,065 in flight), a second 3,065 reservation
+	// against the same 5,000 shared balance must be refused.
+	req2 := dispatch
+	req2.OpID = "op-2"
+	if _, err := g.Authorize(context.Background(), req2); !errors.Is(err, ErrInsufficientBalance) {
+		t.Fatalf("second pending reservation exceeded shared balance: got %v", err)
+	}
+
+	// Once op-1 settles at 1,200, provider balance reflects the deduction (3,800).
+	// Settled spend must NOT be subtracted again, so op-2 (3,065) is now allowed.
+	if err := l.Settle(req1.OpID, 1, 1200); err != nil {
+		t.Fatal(err)
+	}
+	bal.micro = 3800
+	if _, err := g.Authorize(context.Background(), req2); err != nil {
+		t.Fatalf("settled spend was double counted against balance: %v", err)
+	}
+	if err := l.Settle(req2.OpID, 1, 1200); err != nil {
+		t.Fatal(err)
+	}
+
+	// Concurrent authorization against shared balance 5,000 grants at most one 3,065 reservation.
+	bal.micro = 5000
+	results := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		go func(i int) {
+			req := dispatch
+			req.OpID = "conc-" + string(rune('a'+i))
+			_, err := g.Authorize(context.Background(), req)
+			results <- err
+		}(i)
+	}
+	granted, insuff := 0, 0
+	for i := 0; i < 4; i++ {
+		err := <-results
+		switch {
+		case err == nil:
+			granted++
+		case errors.Is(err, ErrInsufficientBalance):
+			insuff++
+		default:
+			t.Fatal(err)
+		}
+	}
+	if granted != 1 || insuff != 3 {
+		t.Fatalf("concurrent shared balance: granted=%d insuff=%d", granted, insuff)
+	}
+}
