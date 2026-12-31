@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
-import { Check } from 'lucide-react';
+import { AlertCircle, Check } from 'lucide-react';
 import { AIContentReportButton } from '../AIContentReportButton';
 import { CitationRow } from '../CitationChip';
 import { Button } from '../ui/Button';
@@ -22,7 +22,7 @@ export type SummaryView = {
  * The summary comes first. While it is being written the section says so,
  * after a reload too, and it keeps waiting however long that takes.
  */
-export function SummarySection({ summary, onSummarize, busy, onCitationClick, automaticSummaries, canSummarize = true }: {
+export function SummarySection({ summary, onSummarize, busy, onCitationClick, automaticSummaries, canSummarize = true, isPartialTranscript = false }: {
   summary: SummaryView;
   onSummarize: () => void;
   busy: boolean;
@@ -30,6 +30,8 @@ export function SummarySection({ summary, onSummarize, busy, onCitationClick, au
   /** The account summarizes new transcripts by itself. */
   automaticSummaries?: boolean;
   canSummarize?: boolean;
+  /** True when the underlying audio transcript has missing speech or warnings. */
+  isPartialTranscript?: boolean;
 }) {
   const pending = summary.status === 'pending' || summary.status === 'processing';
   // Fade the summary in only when it arrives while the page is open.
@@ -71,6 +73,12 @@ export function SummarySection({ summary, onSummarize, busy, onCitationClick, au
       )}
       {hasSummary && (
         <motion.div initial={arrived ? { opacity: 0 } : false} animate={{ opacity: 1 }} transition={{ duration: 0.24, ease: [0.23, 1, 0.32, 1] }}>
+          {isPartialTranscript && (
+            <p className="mb-3 flex items-start gap-2 rounded-md bg-warning-surface px-3 py-2 text-meta text-text" role="status">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-warning" aria-hidden="true" />
+              <span>This summary is based on a partial transcript. Speech from missing sections is not reflected below.</span>
+            </p>
+          )}
           {summary.text.trim() && (
             <div className="mt-2">
               {summary.text.trim().split(/\n{2,}/).map((paragraph, index) => <p key={index} className="mt-2 max-w-[68ch] text-reading first:mt-0">{paragraph}</p>)}

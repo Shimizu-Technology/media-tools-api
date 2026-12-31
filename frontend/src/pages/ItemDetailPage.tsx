@@ -40,6 +40,7 @@ import { displayTitle, type ItemDetailType } from '../lib/library';
 import { formatClock, formatDuration, formatItemDate, pluralize } from '../lib/format';
 import { notifyLibraryActivityChanged } from '../lib/libraryActivityEvents';
 import { addVideoLink } from '../lib/mediaUpload';
+import { canRetryPartialAudio, getPartialCoverage } from '../lib/partialCoverage';
 import { parseKeyPoints } from '../lib/summaries';
 import { activeSegmentId } from '../lib/waveform';
 import { useAIProcessingConsent } from '../contexts/useAIProcessingConsent';
@@ -162,6 +163,8 @@ export function ItemDetailPage() {
 
   const status = item?.status ?? '';
   const audio = type === 'audio' ? (item as AudioTranscription | null) : null;
+  const partialCoverage = useMemo(() => (audio ? getPartialCoverage(audio) : null), [audio]);
+  const partialRetry = useMemo(() => canRetryPartialAudio(audio), [audio]);
   const complete = status === 'completed';
   const canRead = complete || Boolean(audio?.transcript_text);
   // A successful retry replaces the segments and removes the old chat.
@@ -387,6 +390,18 @@ export function ItemDetailPage() {
     setDialog(null);
   });
 
+  const retryAudio = () => void run('retry', async () => {
+    if (!audio) return;
+    setItem(await retryAudioTranscription(audio.id));
+    notifyLibraryActivityChanged();
+  }, { ai: true });
+
+  const seekAudioRange = (seconds: number) => {
+    if (!audioURL) return;
+    playerRef.current?.seek(seconds);
+    document.getElementById('player')?.scrollIntoView({ block: 'nearest' });
+  };
+
   const stopProcessing = () => void run('cancel', async () => {
     if (!audio) return;
     setItem(await cancelAudioTranscription(audio.id));
@@ -451,7 +466,7 @@ export function ItemDetailPage() {
         )}
 
         {message && <div className="mt-4"><Notice tone="success">{message}</Notice></div>}
-        {error && dialog !== 'summarize' && <div className="mt-4"><Notice tone="error">{error}</Notice></div>}
+        {error && dialog !== 'summarize' && dialog !== 'rename' && <div className="mt-4"><Notice tone="error">{error}</Notice></div>}
 
         {isActive(status) && <ProgressNote label={view.progressLabel} progress={view.progress} onStop={audio ? stopProcessing : undefined} stopping={busy === 'cancel'} />}
 
@@ -473,11 +488,17 @@ export function ItemDetailPage() {
           />
         )}
 
-        {audio?.quality_warning && (
-          <div className="mt-4"><Notice>
-            <span className="font-semibold">Part of this recording could not be transcribed.</span> {audio.quality_warning}
-            {(audio.omitted_ranges || []).length > 0 && <span className="mt-1 block text-meta text-text-secondary tabular">Missing: {audio.omitted_ranges?.map((range) => `${formatClock(range.start)}–${formatClock(range.end)}`).join(', ')}</span>}
-          </Notice></div>
+        {partialCoverage?.is_partial && (
+          <PartialCoverageBanner
+            coverage={partialCoverage}
+            canPlayAudio={Boolean(audioURL)}
+            audioDuration={audio?.duration ?? 0}
+            onSeekRange={seekAudioRange}
+            retryAllowed={partialRetry.allowed && status !== 'failed'}
+            retryReason={status === 'failed' ? undefined : partialRetry.reason}
+            retryBusy={busy === 'retry'}
+            onRetry={retryAudio}
+          />
         )}
 
         {canRead && type !== 'pdf' && (
@@ -495,6 +516,7 @@ export function ItemDetailPage() {
               onCitationClick={openCitation}
               automaticSummaries={type === 'audio' ? automaticSummaries : undefined}
               canSummarize={complete}
+              isPartialTranscript={Boolean(partialCoverage?.is_partial)}
             />
           </div>
         )}
@@ -540,8 +562,8 @@ export function ItemDetailPage() {
       )}
 
       <AddToCollectionModal open={dialog === 'collection'} onClose={() => setDialog(null)} itemType={type} itemId={item.id} itemTitle={view.title} />
-      {audio && <RenameDialog open={dialog === 'rename'} name={audio.original_name} onClose={() => setDialog(null)} onSave={(name) => void run('rename', async () => { setItem(await renameAudioTranscription(audio.id, name)); setDialog(null); })} busy={busy === 'rename'} />}
-      <ExportDialog open={dialog === 'export'} formats={exportFormats} onClose={() => setDialog(null)} onChoose={(format) => void exportItem(format)} busy={busy === 'export'} />
+      {audio && <RenameDialog open={dialog === 'rename'} name={audio.original_name} error={dialog === 'rename' ? error : ''} onClose={() => setDialog(null)} onSave={(name) => void run('rename', async () => { setItem(await renameAudioTranscription(audio.id, name)); setDialog(null); })} busy={busy === 'rename'} />}
+      <ExportDialog open={dialog === 'export'} formats={exportFormats} isPartial={Boolean(partialCoverage?.is_partial)} onClose={() => setDialog(null)} onChoose={(format) => void exportItem(format)} busy={busy === 'export'} />
       <TagsDialog open={dialog === 'tags'} tags={preferences.tags} onClose={() => setDialog(null)} onSave={(tags) => void savePreferences({ tags })} busy={busy === 'preferences'} />
       {audio && <SummarizeDialog open={dialog === 'summarize'} initial={audio.content_type || 'general'} error={error} onClose={() => setDialog(null)} onSubmit={(contentType) => void summarize(contentType)} busy={busy === 'summary'} />}
     </div>
@@ -599,9 +621,102 @@ function exportFormatsFor(type: ItemDetailType): { format: ExportFormat; label: 
   return [{ ...txt, hint: '.txt · the extracted text' }];
 }
 
-function ExportDialog({ open, formats, onClose, onChoose, busy }: { open: boolean; formats: { format: ExportFormat; label: string; hint: string }[]; onClose: () => void; onChoose: (format: ExportFormat) => void; busy: boolean }) {
+function PartialCoverageBanner({
+  coverage,
+  canPlayAudio,
+  audioDuration,
+  onSeekRange,
+  retryAllowed,
+  retryReason,
+  retryBusy,
+  onRetry,
+}: {
+  coverage: NonNullable<ReturnType<typeof getPartialCoverage>>;
+  canPlayAudio: boolean;
+  audioDuration: number;
+  onSeekRange: (seconds: number) => void;
+  retryAllowed: boolean;
+  retryReason?: string;
+  retryBusy: boolean;
+  onRetry: () => void;
+}) {
+  const ranges = coverage.missing_ranges;
+  const canSeek = canPlayAudio && audioDuration > 0;
+  return (
+    <section className="mt-4 rounded-lg bg-warning-surface p-4" role="status" aria-labelledby="partial-coverage-heading">
+      <div className="flex items-start gap-2.5">
+        <AlertCircle className="mt-0.5 h-[18px] w-[18px] shrink-0 text-warning" aria-hidden="true" />
+        <div className="min-w-0 flex-1">
+          <h2 id="partial-coverage-heading" className="text-body font-semibold text-text">
+            Partial transcript — speech is missing
+          </h2>
+          {coverage.warning && (
+            <p className="mt-1 break-words text-callout text-text">{coverage.warning}</p>
+          )}
+          {ranges.length > 0 ? (
+            <div className="mt-3">
+              <p className="text-meta font-semibold text-text-secondary">
+                {canSeek ? 'Missing sections (select a range to listen):' : 'Missing sections:'}
+              </p>
+              <div className="mt-1.5 flex flex-wrap gap-2">
+                {ranges.map((range, index) => {
+                  const label = `${formatClock(range.start)}–${formatClock(range.end)}`;
+                  const detail = range.reason ? `${label} (${range.reason})` : label;
+                  return canSeek ? (
+                    <button
+                      key={`${range.start}-${range.end}-${index}`}
+                      type="button"
+                      onClick={() => onSeekRange(range.start)}
+                      className="pressable inline-flex min-h-11 items-center gap-1.5 rounded-md border border-separator bg-surface px-3 py-2 text-meta font-medium text-text tabular hover:bg-fill"
+                    >
+                      <Play className="h-3.5 w-3.5 shrink-0 fill-current text-accent-text" aria-hidden="true" />
+                      <span>{detail}</span>
+                    </button>
+                  ) : (
+                    <span
+                      key={`${range.start}-${range.end}-${index}`}
+                      className="inline-flex min-h-11 items-center rounded-md border border-separator bg-surface px-3 py-2 text-meta text-text tabular"
+                    >
+                      {detail}
+                    </span>
+                  );
+                })}
+              </div>
+              {!canSeek && (
+                <p className="mt-2 text-meta text-text-secondary">
+                  Audio playback is unavailable for this recording, so timestamps cannot be played directly.
+                </p>
+              )}
+            </div>
+          ) : (
+            <p className="mt-2 text-meta text-text-secondary">
+              Exact missing time ranges are not available for this recording. Listen to the saved audio to check for gaps.
+            </p>
+          )}
+          {retryAllowed ? (
+            <div className="mt-3 flex flex-wrap items-center gap-3">
+              <Button variant="primary" onClick={onRetry} busy={retryBusy} icon={<RefreshCw className="h-4 w-4" />}>
+                Re-transcribe recording
+              </Button>
+              <span className="text-meta text-text-secondary">Uses the saved audio without re-uploading.</span>
+            </div>
+          ) : retryReason ? (
+            <p className="mt-2 text-meta text-text-secondary">{retryReason}</p>
+          ) : null}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function ExportDialog({ open, formats, isPartial = false, onClose, onChoose, busy }: { open: boolean; formats: { format: ExportFormat; label: string; hint: string }[]; isPartial?: boolean; onClose: () => void; onChoose: (format: ExportFormat) => void; busy: boolean }) {
   return (
     <Dialog open={open} onClose={onClose} title="Export">
+      {isPartial && (
+        <p className="mb-3 rounded-md bg-warning-surface px-3 py-2 text-meta text-text">
+          Markdown includes the partial-transcript warning and missing ranges. JSON includes structured coverage. Plain text exports only the spoken words.
+        </p>
+      )}
       <ul className="divide-y divide-separator">
         {formats.map((option) => (
           <li key={option.format}>
@@ -616,7 +731,7 @@ function ExportDialog({ open, formats, onClose, onChoose, busy }: { open: boolea
   );
 }
 
-function RenameDialog({ open, name, onClose, onSave, busy }: { open: boolean; name: string; onClose: () => void; onSave: (name: string) => void; busy: boolean }) {
+function RenameDialog({ open, name, error = '', onClose, onSave, busy }: { open: boolean; name: string; error?: string; onClose: () => void; onSave: (name: string) => void; busy: boolean }) {
   const [value, setValue] = useState(name);
   useEffect(() => { if (open) queueMicrotask(() => setValue(name)); }, [name, open]);
   const save = () => { if (value.trim() && value.trim() !== name) onSave(value.trim()); else onClose(); };
@@ -626,6 +741,7 @@ function RenameDialog({ open, name, onClose, onSave, busy }: { open: boolean; na
         <Input value={value} onChange={(event) => setValue(event.target.value)} aria-label="Title" maxLength={255} autoFocus />
       </form>
       <p className="mt-2 text-meta text-text-secondary">A title you set is never replaced by an automatic one.</p>
+      {error && <div className="mt-3"><Notice tone="error">{error}</Notice></div>}
     </Dialog>
   );
 }

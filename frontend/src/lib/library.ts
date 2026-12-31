@@ -1,6 +1,7 @@
 import type { LibraryItem, LibraryItemCollection } from './api';
 import { formatClock } from './format';
 import { dayLabel } from './libraryQuery';
+import { canonicalTitleForItem } from './partialCoverage';
 import { normalizeWaveform } from './waveform';
 
 export type ItemDetailType = 'transcript' | 'audio' | 'pdf';
@@ -41,6 +42,11 @@ const MEDIA_EXTENSION = /\.(m4a|mp3|wav|caf|aac|ogg|flac|webm|mp4|mov|qta)$/i;
 export function displayTitle(title: string): string {
   const trimmed = title.trim();
   return trimmed.replace(MEDIA_EXTENSION, '') || trimmed;
+}
+
+/** Clean display title for a LibraryItem, preferring canonical_title over decorated compatibility labels. */
+export function canonicalLibraryTitle(item: Pick<LibraryItem, 'title' | 'canonical_title'>): string {
+  return displayTitle(canonicalTitleForItem(item)) || displayTitle(item.title);
 }
 
 export type ItemRowView = {

@@ -263,8 +263,24 @@ export interface BatchResponse {
 
 export type AudioContentType = 'general' | 'phone_call' | 'meeting' | 'voice_memo' | 'interview' | 'lecture';
 
+export interface OmittedAudioRange {
+  start: number;
+  end: number;
+  reason?: string;
+}
+
+export interface TranscriptCoverage {
+  status: 'complete' | 'partial' | 'unknown';
+  is_partial: boolean;
+  warning?: string;
+  missing_ranges: OmittedAudioRange[];
+  missing_count: number;
+  detail_path?: string;
+}
+
 export interface AudioTranscription {
   id: string;
+  title?: string;
   filename: string;
   original_name: string;
   audio_s3_key?: string;
@@ -285,7 +301,8 @@ export interface AudioTranscription {
   status: 'pending' | 'processing' | 'completed' | 'failed';
   error_message?: string;
   quality_warning?: string;
-  omitted_ranges?: Array<{ start: number; end: number; reason: string }>;
+  omitted_ranges?: OmittedAudioRange[];
+  coverage?: TranscriptCoverage;
   content_type: AudioContentType;
   summary_text?: string;
   key_points: string[];
@@ -385,12 +402,16 @@ export interface LibraryItem {
   id: string;
   item_type: 'youtube' | 'audio' | 'pdf';
   title: string;
+  canonical_title?: string;
   subtitle: string;
   status: string;
   word_count: number;
   duration: number;
   page_count: number;
   summary_status: string;
+  quality_warning?: string;
+  omitted_ranges?: OmittedAudioRange[];
+  coverage?: TranscriptCoverage;
   favorite: boolean;
   archived: boolean;
   tags: string[];
@@ -864,7 +885,7 @@ export async function renameAudioTranscription(id: string, name: string): Promis
   const res = await fetchWithAuth(`${API_BASE}/audio/transcriptions/${id}`, {
     method: 'PATCH',
     headers: await getHeaders(),
-    body: JSON.stringify({ name }),
+    body: JSON.stringify({ name, canonical_name: name }),
   });
   return handleResponse<AudioTranscription>(res);
 }
@@ -1106,7 +1127,11 @@ export interface CollectionItem {
   item_type: 'transcript' | 'audio' | 'pdf';
   item_id: string;
   item_title?: string;
+  canonical_title?: string;
   item_status?: string;
+  quality_warning?: string;
+  omitted_ranges?: OmittedAudioRange[];
+  coverage?: TranscriptCoverage;
   position: number;
   added_at: string;
 }

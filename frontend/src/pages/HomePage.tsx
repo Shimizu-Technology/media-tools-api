@@ -5,7 +5,8 @@ import { getErrorMessage, listLibraryItems, retryAudioTranscription, type Librar
 import { APP_ROUTES } from '../lib/appRoutes';
 import { downloadBlob } from '../lib/download';
 import { formatClock, formatTimeOfDay } from '../lib/format';
-import { displayTitle, itemAttention, itemDetailPath, itemRowView } from '../lib/library';
+import { canonicalLibraryTitle, itemAttention, itemDetailPath, itemRowView } from '../lib/library';
+import { isPartialItem } from '../lib/partialCoverage';
 import { notifyLibraryActivityChanged } from '../lib/libraryActivityEvents';
 import { isAbortError, recordingFileName, uploadAudio } from '../lib/mediaUpload';
 import { greeting, limitNeedsYou, selectNeedsYou, type NeedsYouEntry } from '../lib/needsYou';
@@ -14,7 +15,7 @@ import { deleteRecordingDraft, listRecordingDrafts, recoverInterruptedRecordings
 import { useAIProcessingConsent } from '../contexts/useAIProcessingConsent';
 import { useLibraryActivity } from '../contexts/useLibraryActivity';
 import { RecordCard } from '../components/home/RecordCard';
-import { AttentionLabel, CollectionTag } from '../components/library/ItemRow';
+import { AttentionLabel, CollectionTag, PartialCoverageLabel } from '../components/library/ItemRow';
 import { ProcessingLink } from '../components/ProcessingLink';
 import { Button, ButtonLink } from '../components/ui/Button';
 import { Notice } from '../components/ui/Field';
@@ -180,16 +181,19 @@ export function HomePage() {
 function RecentCard({ item, now }: { item: LibraryItem; now: Date }) {
   const view = itemRowView(item, now);
   const attention = itemAttention(item);
+  const partial = isPartialItem(item);
   const when = view.day === 'Today' ? formatTimeOfDay(item.created_at) : view.day;
   return (
     <li>
       <Link to={itemDetailPath(item.item_type, item.id)} state={FROM_HOME} className="pressable block rounded-lg bg-surface p-3.5 hover:bg-fill">
         <span className="flex items-baseline justify-between gap-3">
-          <span className="min-w-0 truncate font-display text-[1.0625rem] font-bold leading-6">{displayTitle(item.title)}</span>
+          <span className="min-w-0 truncate font-display text-[1.0625rem] font-bold leading-6">{canonicalLibraryTitle(item)}</span>
           <span className="shrink-0 text-meta text-text-secondary">{when}</span>
         </span>
         {view.excerpt && <span className="mt-0.5 line-clamp-2 text-excerpt text-text-secondary">{view.excerpt}</span>}
-        <span className="mt-1 flex min-w-0 items-center gap-1.5 text-meta text-text-secondary">
+        <span className="mt-1 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-meta text-text-secondary">
+          {partial && <PartialCoverageLabel item={item} />}
+          {partial && (attention || view.collection || view.source || view.length) && <span aria-hidden="true">·</span>}
           {attention ? <AttentionLabel item={item} /> : (
             <>
               {view.collection && <CollectionTag collection={view.collection} />}
@@ -218,7 +222,7 @@ function NeedsYouRow({ entry, upload, retrying, onTranscribe, onDelete, onRetry 
     const { item } = entry;
     const path = itemDetailPath(item.item_type, item.id);
     return (
-      <AttentionRow title={<Link to={path} state={FROM_HOME} className="underline-offset-2 hover:underline">{displayTitle(item.title)}</Link>} meta={itemAttention(item)?.label ?? 'Failed'}>
+      <AttentionRow title={<Link to={path} state={FROM_HOME} className="underline-offset-2 hover:underline">{canonicalLibraryTitle(item)}</Link>} meta={itemAttention(item)?.label ?? 'Failed'}>
         {item.item_type === 'audio'
           ? <Button variant="primary" className="rounded-full" busy={retrying === item.id} onClick={() => onRetry(item)}>Try again</Button>
           : <ButtonLink to={path} state={FROM_HOME} className="rounded-full bg-surface-2">Open</ButtonLink>}

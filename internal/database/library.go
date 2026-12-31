@@ -141,6 +141,12 @@ func (db *DB) ListLibraryItems(ctx context.Context, params models.LibraryListPar
 		if items[i].Excerpt == "" {
 			items[i].Excerpt = plainExcerpt(items[i].ExcerptFallback)
 		}
+		if items[i].ItemType == "audio" {
+			items[i].ApplyAudioCoverage()
+		} else {
+			items[i].QualityWarning = ""
+			items[i].OmittedRanges = nil
+		}
 		if len(items[i].Waveform) > 0 {
 			var peaks []int
 			if err := json.Unmarshal(items[i].Waveform, &peaks); err != nil {
@@ -173,6 +179,8 @@ func libraryPageQuery(sortDir string) string {
  WHEN 'audio' THEN (SELECT left(a.transcript_text,4096) FROM audio_transcriptions a WHERE a.id=page.id)
  WHEN 'youtube' THEN (SELECT left(t.transcript_text,4096) FROM transcripts t WHERE t.id=page.id)
  ELSE '' END AS excerpt_fallback,
+ COALESCE((SELECT a.quality_warning FROM audio_transcriptions a WHERE page.item_type='audio' AND a.id=page.id),'') AS quality_warning,
+ COALESCE((SELECT a.omitted_ranges FROM audio_transcriptions a WHERE page.item_type='audio' AND a.id=page.id),'[]'::jsonb) AS omitted_ranges,
  COALESCE((SELECT a.waveform::text FROM audio_transcriptions a WHERE page.item_type='audio' AND a.id=page.id),'')::bytea AS waveform,
  COALESCE((SELECT jsonb_agg(jsonb_build_object('id',c.id,'name',c.name,'color',c.color) ORDER BY c.created_at,c.id)
  FROM collection_items ci JOIN collections c ON c.id=ci.collection_id

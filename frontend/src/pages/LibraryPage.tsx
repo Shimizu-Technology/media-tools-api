@@ -12,7 +12,7 @@ import {
   updateLibraryPreferences,
   type LibraryItem,
 } from '../lib/api';
-import { normalizeItemType } from '../lib/library';
+import { canonicalLibraryTitle, normalizeItemType } from '../lib/library';
 import { DEFAULT_LIBRARY_QUERY, hasLibraryFilters, parseLibraryQuery, serializeLibraryQuery, updateLibraryQuery, type LibraryQuery } from '../lib/libraryQuery';
 import { notifyLibraryActivityChanged } from '../lib/libraryActivityEvents';
 import { useLibraryActivity } from '../contexts/useLibraryActivity';
@@ -147,7 +147,7 @@ export function LibraryPage() {
   };
 
   const remove = async (row: LibraryItem) => {
-    if (!window.confirm(`Delete “${row.title}”? This removes the transcript, summary and conversation.`)) return;
+    if (!window.confirm(`Delete “${canonicalLibraryTitle(row)}”? This removes the transcript, summary and conversation.`)) return;
     try {
       if (row.item_type === 'youtube') await deleteTranscript(row.id);
       else if (row.item_type === 'audio') await deleteAudioTranscription(row.id);
@@ -239,7 +239,7 @@ export function LibraryPage() {
       )}
 
       {collectionFor && (
-        <AddToCollectionModal open onClose={() => setCollectionFor(null)} itemType={normalizeItemType(collectionFor.item_type)} itemId={collectionFor.id} itemTitle={collectionFor.title} onChanged={() => { pageCache.clear(); refresh(); }} />
+        <AddToCollectionModal open onClose={() => setCollectionFor(null)} itemType={normalizeItemType(collectionFor.item_type)} itemId={collectionFor.id} itemTitle={canonicalLibraryTitle(collectionFor)} onChanged={() => { pageCache.clear(); refresh(); }} />
       )}
     </div>
   );
