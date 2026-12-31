@@ -744,28 +744,52 @@ func applyAliases(words, heard []string, forms [][]string) []string {
 		surplus[match.form]--
 	}
 
+	// Some phrase positions have no equivalent in the transcript.
+	// Leave those verbatim before shifting an alias out of order.
+	missing := -surplus[0]
+	unmatched := missing
+	for _, n := range surplus[1:] {
+		unmatched -= max(0, n)
+	}
+	reserved := func(form int) bool {
+		return form != 0 && surplus[form] <= 0
+	}
+
 	var result []string
 	start := 0
 	for _, match := range ref {
+		// Never shorten a phrase already present in the transcript.
+		if missing <= 0 || len(hyp) == 0 {
+			break
+		}
+		if match.form != 0 {
+			if match.form == hyp[0].form {
+				hyp = hyp[1:]
+			}
+			continue
+		}
+		if unmatched > 0 && reserved(hyp[0].form) {
+			unmatched--
+			continue
+		}
+		// Skip forms reserved for literals, even if the literal appears
+		// later in the reference. Another alias may still be available.
+		for len(hyp) > 0 && reserved(hyp[0].form) {
+			hyp = hyp[1:]
+		}
 		if len(hyp) == 0 {
 			break
 		}
 		next := hyp[0].form
-		if match.form == next {
-			hyp = hyp[1:]
-			continue
-		}
-		// Never shorten a phrase already present in the transcript.
-		// An extra alias must not lower the expected word count.
-		if match.form != 0 || surplus[0] >= 0 || surplus[next] <= 0 {
+		hyp = hyp[1:]
+		if next == 0 {
 			continue
 		}
 		result = append(result, words[start:match.start]...)
 		result = append(result, forms[next]...)
 		start = match.start + len(forms[0])
 		surplus[next]--
-		surplus[0]++
-		hyp = hyp[1:]
+		missing--
 	}
 	return append(result, words[start:]...)
 }

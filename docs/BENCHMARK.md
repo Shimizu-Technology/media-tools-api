@@ -97,7 +97,10 @@ reference. One alias cannot replace multiple occurrences in an excerpt.
 If the reference contains both “2027” and “twenty twenty seven”, the scorer
 reserves one “2027” for the literal before using any extra matches to shorten
 the spoken phrase. An isolated “2027” cannot cover both. An extra alias also
-cannot shorten a phrase already present in the transcript. A standalone
+cannot shorten a phrase already present in the transcript. Each approved
+short form has its own count. If some words are missing, inspect the original
+excerpt because matching repeated figures in order can misplace an error.
+A standalone
 `figure_aliases` entry only exempts that figure from the invented-number check.
 
 Each output word contributes once to WER/entity scoring when it falls inside

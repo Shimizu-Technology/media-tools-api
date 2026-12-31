@@ -933,3 +933,15 @@ func TestExtraAliasCannotMaskOmission(t *testing.T) {
 		}
 	}
 }
+
+func TestReservedLiteralDoesNotBlockAnotherAlias(t *testing.T) {
+	const phrase = "twenty twenty seven"
+	ref := Reference{DurationSec: 5, Excerpts: []Excerpt{{End: 5, Text: phrase + " " + phrase + " 2027"}}, Entities: []Entity{{Text: phrase, Aliases: []string{"2027", "27"}}}}
+	for _, heard := range []string{"2027 27 eight", "27 2027 eight"} {
+		h := Hypothesis{Segments: []Segment{{End: 5, Text: heard}}}
+		s := ScoreSample(ref, h, Capabilities{}, testScoring)
+		if s.HiddenOmission != 0 || len(s.Disqualify) != 0 || s.WER != 0.8 {
+			t.Errorf("%q: reference %q, WER %g, disqualified %v", heard, scoringExcerpts(ref, h)[0].Text, s.WER, s.Disqualify)
+		}
+	}
+}
