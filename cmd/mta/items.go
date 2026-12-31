@@ -262,36 +262,42 @@ type itemCollection struct {
 }
 
 type libraryItem struct {
-	Excerpt       string           `json:"excerpt,omitempty"`
-	Waveform      []int            `json:"waveform,omitempty"`
-	Collections   []itemCollection `json:"collections"`
-	ID            string           `json:"id"`
-	ItemType      string           `json:"item_type"`
-	Title         string           `json:"title"`
-	Status        string           `json:"status"`
-	SummaryStatus string           `json:"summary_status"`
-	WordCount     int              `json:"word_count"`
-	Favorite      bool             `json:"favorite"`
-	Archived      bool             `json:"archived"`
-	Tags          json.RawMessage  `json:"tags"`
-	CreatedAt     string           `json:"created_at"`
+	Excerpt        string              `json:"excerpt,omitempty"`
+	Waveform       []int               `json:"waveform,omitempty"`
+	Collections    []itemCollection    `json:"collections"`
+	ID             string              `json:"id"`
+	ItemType       string              `json:"item_type"`
+	Title          string              `json:"title"`
+	CanonicalTitle string              `json:"canonical_title,omitempty"`
+	Status         string              `json:"status"`
+	SummaryStatus  string              `json:"summary_status"`
+	WordCount      int                 `json:"word_count"`
+	QualityWarning string              `json:"quality_warning,omitempty"`
+	OmittedRanges  json.RawMessage     `json:"omitted_ranges,omitempty"`
+	Coverage       *transcriptCoverage `json:"coverage,omitempty"`
+	Favorite       bool                `json:"favorite"`
+	Archived       bool                `json:"archived"`
+	Tags           json.RawMessage     `json:"tags"`
+	CreatedAt      string              `json:"created_at"`
 }
 
 // itemSummary is the stable JSON shape for list and search results.
 type itemSummary struct {
-	Excerpt     string           `json:"excerpt,omitempty"`
-	Waveform    []int            `json:"waveform,omitempty"`
-	Collections []itemCollection `json:"collections"`
-	Ref         string           `json:"ref"`
-	ID          string           `json:"id"`
-	Type        string           `json:"type"`
-	Title       string           `json:"title"`
-	Status      string           `json:"status"`
-	WordCount   int              `json:"word_count"`
-	Favorite    bool             `json:"favorite"`
-	Archived    bool             `json:"archived"`
-	Tags        []string         `json:"tags"`
-	CreatedAt   string           `json:"created_at"`
+	Excerpt        string              `json:"excerpt,omitempty"`
+	Waveform       []int               `json:"waveform,omitempty"`
+	Collections    []itemCollection    `json:"collections"`
+	Ref            string              `json:"ref"`
+	ID             string              `json:"id"`
+	Type           string              `json:"type"`
+	Title          string              `json:"title"`
+	Status         string              `json:"status"`
+	WordCount      int                 `json:"word_count"`
+	QualityWarning string              `json:"quality_warning,omitempty"`
+	Coverage       *transcriptCoverage `json:"coverage,omitempty"`
+	Favorite       bool                `json:"favorite"`
+	Archived       bool                `json:"archived"`
+	Tags           []string            `json:"tags"`
+	CreatedAt      string              `json:"created_at"`
 }
 
 func summarizeLibraryItem(item libraryItem) (itemSummary, bool) {
@@ -304,10 +310,21 @@ func summarizeLibraryItem(item libraryItem) (itemSummary, bool) {
 	}
 	tags := []string{}
 	_ = json.Unmarshal(item.Tags, &tags)
+	title := item.Title
+	if strings.TrimSpace(item.CanonicalTitle) != "" {
+		title = item.CanonicalTitle
+	} else if kind.name == "audio" && title != "" {
+		title = stripServerPartialDecoration(title)
+	}
+	var cov *transcriptCoverage
+	if kind.name == "audio" {
+		cov = listingCoverage(item.ID, item.QualityWarning, item.OmittedRanges, item.Coverage)
+	}
 	return itemSummary{
 		Excerpt: item.Excerpt, Waveform: item.Waveform, Collections: item.Collections,
-		Ref: kind.name + ":" + item.ID, ID: item.ID, Type: kind.name, Title: item.Title,
-		Status: item.Status, WordCount: item.WordCount, Favorite: item.Favorite,
+		Ref: kind.name + ":" + item.ID, ID: item.ID, Type: kind.name, Title: title,
+		Status: item.Status, WordCount: item.WordCount, QualityWarning: strings.TrimSpace(item.QualityWarning),
+		Coverage: cov, Favorite: item.Favorite,
 		Archived: item.Archived, Tags: tags, CreatedAt: item.CreatedAt,
 	}, true
 }
@@ -371,7 +388,8 @@ func printItemSummaries(stdout io.Writer, items []itemSummary, output string) er
 		return nil
 	}
 	for _, item := range items {
-		fmt.Fprintf(stdout, "%s  %-10s  %s\n", item.Ref, item.Status, item.Title)
+		title := listingTitle(item.Title, item.Status, item.Coverage)
+		fmt.Fprintf(stdout, "%s  %-10s  %s\n", item.Ref, item.Status, title)
 	}
 	return nil
 }
@@ -503,21 +521,24 @@ type itemSegment struct {
 
 // itemDetail is the stable JSON contract for `items get`.
 type itemDetail struct {
-	Ref        string            `json:"ref"`
-	ID         string            `json:"id"`
-	Type       string            `json:"type"`
-	Title      string            `json:"title"`
-	Status     string            `json:"status"`
-	CreatedAt  string            `json:"created_at,omitempty"`
-	WordCount  int               `json:"word_count"`
-	Source     string            `json:"source,omitempty"`
-	Favorite   bool              `json:"favorite"`
-	Archived   bool              `json:"archived"`
-	Tags       []string          `json:"tags"`
-	Transcript string            `json:"transcript"`
-	Summary    *itemSummaryText  `json:"summary,omitempty"`
-	Segments   *[]itemSegment    `json:"segments,omitempty"`
-	Chats      []itemChatMessage `json:"chats"`
+	Ref            string              `json:"ref"`
+	ID             string              `json:"id"`
+	Type           string              `json:"type"`
+	Title          string              `json:"title"`
+	Status         string              `json:"status"`
+	CreatedAt      string              `json:"created_at,omitempty"`
+	WordCount      int                 `json:"word_count"`
+	Source         string              `json:"source,omitempty"`
+	QualityWarning string              `json:"quality_warning,omitempty"`
+	OmittedRanges  []omittedAudioRange `json:"omitted_ranges,omitempty"`
+	Coverage       *transcriptCoverage `json:"coverage,omitempty"`
+	Favorite       bool                `json:"favorite"`
+	Archived       bool                `json:"archived"`
+	Tags           []string            `json:"tags"`
+	Transcript     string              `json:"transcript"`
+	Summary        *itemSummaryText    `json:"summary,omitempty"`
+	Segments       *[]itemSegment      `json:"segments,omitempty"`
+	Chats          []itemChatMessage   `json:"chats"`
 }
 
 func fetchSegments(ref itemRef) ([]itemSegment, error) {
@@ -567,25 +588,39 @@ func fetchItem(ref itemRef) (*itemDetail, error) {
 		}
 	case "audio":
 		var a struct {
-			OriginalName        string          `json:"original_name"`
-			TranscriptText      string          `json:"transcript_text"`
-			FormattedTranscript string          `json:"formatted_transcript_text"`
-			WordCount           int             `json:"word_count"`
-			Status              string          `json:"status"`
-			CreatedAt           string          `json:"created_at"`
-			SummaryText         string          `json:"summary_text"`
-			KeyPoints           json.RawMessage `json:"key_points"`
+			Title               string              `json:"title"`
+			OriginalName        string              `json:"original_name"`
+			TranscriptText      string              `json:"transcript_text"`
+			FormattedTranscript string              `json:"formatted_transcript_text"`
+			WordCount           int                 `json:"word_count"`
+			Status              string              `json:"status"`
+			CreatedAt           string              `json:"created_at"`
+			SummaryText         string              `json:"summary_text"`
+			KeyPoints           json.RawMessage     `json:"key_points"`
+			QualityWarning      string              `json:"quality_warning"`
+			OmittedRanges       json.RawMessage     `json:"omitted_ranges"`
+			Coverage            *transcriptCoverage `json:"coverage"`
 		}
 		if err := apiGetJSON(base, &a); err != nil {
 			return nil, err
 		}
-		detail.Title, detail.Status, detail.CreatedAt = a.OriginalName, a.Status, a.CreatedAt
+		title := a.OriginalName
+		if strings.TrimSpace(title) == "" && a.Title != "" {
+			title = stripServerPartialDecoration(a.Title)
+		}
+		detail.Title, detail.Status, detail.CreatedAt = title, a.Status, a.CreatedAt
 		detail.WordCount, detail.Transcript = a.WordCount, a.TranscriptText
 		if a.FormattedTranscript != "" {
 			detail.Transcript = a.FormattedTranscript
 		}
 		if a.SummaryText != "" {
 			detail.Summary = &itemSummaryText{Text: a.SummaryText, KeyPoints: flattenKeyPoints(a.KeyPoints)}
+		}
+		cov := normalizeCoverage(ref.id, a.Status, a.QualityWarning, a.OmittedRanges, a.Coverage)
+		detail.Coverage = cov
+		detail.QualityWarning = strings.TrimSpace(a.QualityWarning)
+		if len(cov.MissingRanges) > 0 {
+			detail.OmittedRanges = cov.MissingRanges
 		}
 	case "pdf":
 		var p struct {
@@ -798,7 +833,10 @@ func itemsRename(args []string, stdout, stderr io.Writer) error {
 	if ref.kind.name != "audio" {
 		return fmt.Errorf("renaming is only available for audio items, not %s", ref.kind.name)
 	}
-	if _, err := apiCall(http.MethodPatch, ref.kind.path+ref.id, map[string]string{"name": name}); err != nil {
+	if _, err := apiCall(http.MethodPatch, ref.kind.path+ref.id, map[string]string{
+		"name":           name,
+		"canonical_name": name,
+	}); err != nil {
 		return err
 	}
 	return printMutation(stdout, output, mutationResult{OK: true, Action: "renamed", Ref: ref.String()})

@@ -327,19 +327,30 @@ func cmdList(args []string) error {
 			fmt.Printf("  (error: %v)\n", err)
 		} else {
 			var items []struct {
-				ID        string `json:"id"`
-				Title     string `json:"title"`
-				Status    string `json:"status"`
-				CreatedAt string `json:"created_at"`
+				ID             string              `json:"id"`
+				Title          string              `json:"title"`
+				OriginalName   string              `json:"original_name"`
+				Status         string              `json:"status"`
+				QualityWarning string              `json:"quality_warning"`
+				OmittedRanges  json.RawMessage     `json:"omitted_ranges"`
+				Coverage       *transcriptCoverage `json:"coverage"`
+				CreatedAt      string              `json:"created_at"`
 			}
 			json.Unmarshal(body, &items)
 			if len(items) == 0 {
 				fmt.Println("  (none)")
 			}
 			for _, a := range items {
-				title := a.Title
+				title := a.OriginalName
+				if strings.TrimSpace(title) == "" {
+					title = stripServerPartialDecoration(a.Title)
+				}
 				if title == "" {
 					title = "(untitled)"
+				}
+				cov := normalizeCoverage(a.ID, a.Status, a.QualityWarning, a.OmittedRanges, a.Coverage)
+				if cov != nil && cov.IsPartial {
+					title = "[partial] " + title
 				}
 				fmt.Printf("  %s  %-50s  %s\n", a.ID[:8], truncate(title, 50), a.Status)
 			}

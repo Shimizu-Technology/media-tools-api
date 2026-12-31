@@ -27,6 +27,12 @@ func renderItemMarkdown(item *itemDetail, frontmatter bool) string {
 		fmt.Fprintf(&b, "title: %s\n", yamlString(item.Title))
 		fmt.Fprintf(&b, "type: %s\n", item.Type)
 		fmt.Fprintf(&b, "status: %s\n", item.Status)
+		if item.Coverage != nil && item.Coverage.Status != "" {
+			fmt.Fprintf(&b, "coverage: %s\n", item.Coverage.Status)
+			if item.Coverage.IsPartial {
+				fmt.Fprintf(&b, "missing_ranges_count: %d\n", item.Coverage.MissingCount)
+			}
+		}
 		if item.CreatedAt != "" {
 			fmt.Fprintf(&b, "created: %s\n", yamlString(item.CreatedAt))
 		}
@@ -51,7 +57,13 @@ func renderItemMarkdown(item *itemDetail, frontmatter bool) string {
 		if len(item.Tags) > 0 {
 			fmt.Fprintf(&b, "- tags: %s\n", strings.Join(item.Tags, ", "))
 		}
+		if item.Coverage != nil && item.Coverage.Status != "" {
+			fmt.Fprintf(&b, "- coverage: %s\n", item.Coverage.Status)
+		}
 		b.WriteString("\n")
+	}
+	if item.Coverage != nil && item.Coverage.IsPartial {
+		writePartialCoverageMarkdown(&b, item.Coverage)
 	}
 	if item.Summary != nil {
 		b.WriteString("## Summary\n\n")
@@ -204,10 +216,11 @@ func writeFileAtomic(path string, content []byte) error {
 }
 
 type syncEntry struct {
-	Ref    string `json:"ref"`
-	Path   string `json:"path,omitempty"`
-	Action string `json:"action"`
-	Error  string `json:"error,omitempty"`
+	Ref      string              `json:"ref"`
+	Path     string              `json:"path,omitempty"`
+	Action   string              `json:"action"`
+	Coverage *transcriptCoverage `json:"coverage,omitempty"`
+	Error    string              `json:"error,omitempty"`
 }
 
 type syncResult struct {
@@ -285,6 +298,11 @@ func runSync(args []string, stdout, stderr io.Writer) error {
 		}
 		entry := syncEntry{Ref: summary.Ref}
 		detail, err := fetchItem(ref)
+		// The completed-only listing is a snapshot. A retry can start before
+		// the detail request, so never replace a saved note with that attempt.
+		if err == nil && ref.kind.name == "audio" && detail.Status != "completed" {
+			err = fmt.Errorf("recording is no longer complete (%s), try syncing again later", detail.Status)
+		}
 		if err != nil {
 			entry.Action, entry.Error = "failed", err.Error()
 			result.Failed++
@@ -306,6 +324,7 @@ func runSync(args []string, stdout, stderr io.Writer) error {
 			}
 		}
 		entry.Path = path
+		entry.Coverage = detail.Coverage
 		if previous, readErr := os.ReadFile(path); readErr == nil && string(previous) == string(content) {
 			entry.Action = "unchanged"
 			result.Unchanged++

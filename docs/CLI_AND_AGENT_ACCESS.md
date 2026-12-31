@@ -22,7 +22,9 @@ mta transcribe --content-type voice_memo '/path/to/memo.m4a'
 mta pdf --output json '/path/to/document.pdf'
 ```
 
-Flags may appear before or after the URL or file path. By default, stdout contains only the completed transcript or extracted PDF text. `--output json` emits a stable object: for `transcribe`, `kind`, `id`, `status`, and, on completion, `transcript_text` and `word_count`; for `pdf`, `kind`, `ref`, `id`, `status`, `title`, `page_count`, `word_count`, and `text_content` (use `mta items get pdf:<id> --segments` to read page-indexed segments). Progress and errors go to stderr. An unsuccessful command exits nonzero.
+Place flags before or after the URL or file path. Default output contains only the transcript or extracted PDF text. Progress, warnings and errors go to stderr.
+
+With `--output json`, `transcribe` returns `kind`, `id`, `status` and, on completion, `transcript_text` and `word_count`. Audio results also include `coverage` and any available `quality_warning` and `omitted_ranges`. For PDFs, the fields are `kind`, `ref`, `id`, `status`, `title`, `page_count`, `word_count` and `text_content`. Use `mta items get pdf:<id> --segments` for page numbers.
 
 For a job that outlasts an agent turn:
 
@@ -31,7 +33,15 @@ mta transcribe --no-wait --output json 'https://www.youtube.com/watch?v=VIDEO_ID
 mta transcribe --resume video:RETURNED_ID --output json
 ```
 
-Use `audio:RETURNED_ID` to resume a local file upload. `--timeout` defaults to 30 minutes and `--interval` to 5 seconds. A timeout does not cancel the accepted job. Before repeating a submission after a network failure, check the Media Tools library to avoid duplicates.
+Use `audio:RETURNED_ID` to resume a local file upload. `--timeout` defaults to 30 minutes and `--interval` to 5 seconds. A timeout does not cancel the accepted server job. Before repeating a submission after a network failure, check the Media Tools library to avoid duplicates.
+
+### Check for missing speech
+
+A partial transcription succeeds with exit code 0. For both new recordings and `--resume`, the CLI warns on stderr before printing the transcript. It lists known gaps or tells you when exact times are unavailable. Raw stdout contains only the words.
+
+**Scripts that need complete audio must check both `status == "completed"` and `coverage.status == "complete"`** in JSON. A false `is_partial` can also mean coverage is unknown. On older servers, list, search and collection rows can lack all coverage fields. The CLI marks them as unknown. Use `mta items get audio:<id>` to check the recording details. When coverage is partial, `coverage.missing_ranges` gives known start and end times in seconds. Older recordings can have a warning with an empty list of ranges.
+
+A failed, cancelled or timed-out transcription exits nonzero with empty stdout. If the API showed an earlier transcript during the retry, the CLI prints the command to retrieve it on stderr. You can also run `mta items get audio:<id>` while waiting.
 
 Local uploads accept MP3, WAV, CAF, M4A, MP4, OGG, FLAC, and WebM, up to the API's 2 GB limit. The file is streamed to the API, which sends audio for AI transcription. Use only recordings authorized for this Media Tools account; client, student, payroll, and other restricted data may need a different approved workspace.
 
@@ -80,7 +90,9 @@ mta collection "Brain Dump" --output json
 mta chat-collection "Brain Dump" "What deadlines came up?" --output json
 ```
 
-`--since` takes a date (`2026-11-01`) or an RFC 3339 time and keeps items created at or after it. `audio-url`, `retry`, and `rename` are audio only; `summarize` covers audio and video.
+`--since` accepts a date (`2026-11-01`) or an RFC 3339 time and keeps items created at or after it. `audio-url`, `retry` and `rename` apply to audio. `summarize` covers audio and video.
+
+`items list`, `items search`, `items get` and `collection` separate the stored title from the partial warning. JSON includes structured coverage for audio. If you type `[Partial transcript]` as part of a title, `items rename` preserves it.
 
 ## Sync to Markdown
 
@@ -89,7 +101,13 @@ mta sync --dir ~/Notes/Media\ Tools --collection "Brain Dump"
 mta sync --dir ~/Notes/Media\ Tools --all --since 2026-11-01
 ```
 
-Sync writes one Markdown note per completed item, with `media_tools_id` in the frontmatter. A rerun updates the matching note in place, even after the item is renamed, and leaves unchanged notes alone. Notes you add to the folder are never touched. You must pass `--collection` or `--all`, so a sync never copies the whole library by accident.
+Choose `--collection` or `--all`. Sync writes one Markdown note per completed item. New filenames use the stored title. A partial audio note has `coverage: partial` in its frontmatter and a warning above the summary and transcript. If a retry starts between listing the recording and reading its details, sync reports the item as failed and leaves the note alone.
+
+After a repair, rerun sync to remove the warning. Sync matches notes by `media_tools_id` and updates the content in place. Even if the recording title changes, existing filenames stay the same, including any warning added by an older client.
+
+### Older clients and exports
+
+Upgrade `mta` before relying on coverage checks. Older binaries can return partial words without warning or show a compatibility label in the title. Re-export cached files or rerun sync to refresh their contents. See [client compatibility](PARTIAL_TRANSCRIPT_COMPATIBILITY.md).
 
 ## Safety for agents
 
