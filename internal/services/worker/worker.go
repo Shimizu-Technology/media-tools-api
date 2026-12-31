@@ -605,12 +605,16 @@ func (p *Pool) RecoverSummaryJobs(ctx context.Context, limit int) (int, error) {
 	requeued := 0
 	var recoveryErrs []string
 	for _, s := range rows {
-		// Existing durable jobs keep their stored explicit model via ON CONFLICT
-		// DO NOTHING. Legacy recovery rebuilt from a summary row never treats
-		// model_used as an explicit user selection and uses the current default.
+		// A new video summary records its request before publication. If
+		// a legacy row already has a result, its model belongs to that
+		// output, never to a new request. Existing jobs retain their payload.
+		requested := ""
+		if strings.TrimSpace(s.SummaryText) == "" {
+			requested = strings.TrimSpace(s.ModelUsed)
+		}
 		payload, err := json.Marshal(SummaryPayload{
 			TranscriptID: s.TranscriptID,
-			Model:        "",
+			Model:        requested,
 			Length:       s.Length,
 			Style:        s.Style,
 			ContentType:  s.ContentType,
@@ -1566,13 +1570,31 @@ func (p *Pool) generateAudioTitle(ctx context.Context, job Job, at *models.Audio
 	// Keep names a person chose, such as a named Voice Memo or a manual rename.
 	// Only placeholders without a manual edit get a generated title.
 	if source != "" && !at.TitleManuallySet && at.OriginalName == source && isGeneratedRecordingName(at.OriginalName) {
-		titleModel := strings.TrimSpace(os.Getenv("OPENROUTER_TITLE_MODEL"))
 		text := at.TranscriptText
 		if len(text) > 12000 {
 			text = strings.ToValidUTF8(text[:12000], "")
 		}
 		dispatchCtx := p.withJobUsage(ctx, job, at.UserID, at.APIKeyID, "title")
-		title, _, err := p.summarizer.GenerateTitle(dispatchCtx, text, titleModel)
+		// The summary provider and quota locks can take long enough for a
+		// manual rename. Recheck before each title request, including fallback.
+		changed := errors.New("automatic title no longer needed")
+		dispatchCtx = modelpolicy.WithDispatchGuard(dispatchCtx, func(c context.Context) error {
+			var eligible bool
+			if err := p.db.GetContext(c, &eligible, `SELECT EXISTS(SELECT FROM audio_transcriptions
+                WHERE id=$1 AND original_name=$2 AND NOT title_manually_set
+                  AND status='completed' AND user_id IS NOT DISTINCT FROM $3::uuid
+                  AND api_key_id IS NOT DISTINCT FROM $4::uuid)`, at.ID, source, at.UserID, at.APIKeyID); err != nil {
+				return fmt.Errorf("check automatic title eligibility: %w", err)
+			}
+			if !eligible {
+				return changed
+			}
+			return nil
+		})
+		title, _, err := p.summarizer.GenerateTitle(dispatchCtx, text)
+		if errors.Is(err, changed) {
+			return nil
+		}
 		if err != nil {
 			log.Printf("Automatic title failed for audio %s: %v", at.ID, err)
 			return err

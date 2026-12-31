@@ -264,12 +264,13 @@ func (h *Handler) CreateSummary(c *gin.Context) {
 		return
 	}
 
-	// Keep model_used empty until completion so historic attribution stays
-	// separate from the explicit choice stored in the durable job payload.
+	// Each video summary has its own row. Until an output exists, keep
+	// the requested model here too so a missing queue entry can be rebuilt.
+	// Completion writes the actual provider attribution atomically.
 	summaryRecord := &models.Summary{
 		ID:           uuid.NewString(),
 		TranscriptID: req.TranscriptID,
-		ModelUsed:    "",
+		ModelUsed:    req.Model,
 		KeyPoints:    json.RawMessage(`[]`),
 		Length:       req.Length,
 		Style:        req.Style,

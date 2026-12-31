@@ -68,10 +68,13 @@ func TestModelSelectionAllowlistExemptAndRetiredRules(t *testing.T) {
 		return rec.Code, rec.Body.String(), ok
 	}
 
-	// Default (empty) and configured qualified defaults are allowed for regular users.
-	for _, m := range []string{"", "fixture/qualified-summary", " fixture/qualified-chat "} {
-		if code, body, ok := check(t, m, false, h.Summarizer.CheckSummary); !ok {
-			t.Errorf("regular user model %q refused: %d %s", m, code, body)
+	// Omission selects the server default. Config does not expand public overrides.
+	if code, body, ok := check(t, "", false, h.Summarizer.CheckSummary); !ok {
+		t.Errorf("omitted model refused: %d %s", code, body)
+	}
+	for _, m := range []string{"fixture/qualified-summary", " fixture/qualified-chat "} {
+		if code, body, ok := check(t, m, false, h.Summarizer.CheckSummary); ok || code != http.StatusBadRequest || !strings.Contains(body, "invalid_model") {
+			t.Fatalf("configured default became a public override: %q %d %s", m, code, body)
 		}
 	}
 	// Unlisted non-retired model is rejected with 400 invalid_model for regular users,

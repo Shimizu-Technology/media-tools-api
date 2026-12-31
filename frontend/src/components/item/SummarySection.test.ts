@@ -98,6 +98,25 @@ describe('SummarySection and ChatPanel availability states (UX-02, UX-05)', () =
     expect(onSummarize).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps a late load retry out of the next collection', async () => {
+    const panel = (itemId: string) => createElement(MemoryRouter, null,
+      createElement(ChatPanel, { itemId, itemType: 'collection', placeholder: 'Ask a question' }));
+    let finish!: (value: unknown) => void;
+    apiMocks.getChat
+      .mockRejectedValueOnce(new Error('Offline'))
+      .mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }))
+      .mockResolvedValueOnce({ messages: [{ id: 'b', role: 'user', content: 'Second collection' }] });
+
+    await dom.render(panel('a'));
+    const retry = Array.from(dom.container.querySelectorAll('button')).find((b) => b.textContent === 'Try again');
+    expect(retry).toBeTruthy();
+    await act(async () => { retry?.click(); });
+    await dom.render(panel('b'));
+    await act(async () => { finish({ messages: [{ id: 'a', role: 'user', content: 'First collection' }] }); });
+    expect(dom.container.textContent).toContain('Second collection');
+    expect(dom.container.textContent).not.toContain('First collection');
+  });
+
   it('preserves chat draft across send failure and offers Try again on chat load error', async () => {
     apiMocks.getChat.mockRejectedValueOnce(new Error('Could not load conversation.'));
     apiMocks.getChat.mockResolvedValueOnce({ session: { id: 's1' }, messages: [] });

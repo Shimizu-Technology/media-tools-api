@@ -214,9 +214,9 @@ configuration, so pre-rollout queued enrichment also counts.
 
 All client-supplied `model` overrides are allowlisted server-side and checked
 against active model retirement cutoffs before provider dispatch. Omit `model`
-to use the operator's current qualified default. Clients may also explicitly
-name the server's configured qualified summary/chat default or a non-retired
-allowlisted choice. Each OpenRouter request enforces zero data retention
+to use the operator's current qualified default. Explicit overrides must be on
+the public allowlist unless the account is exempt. Configuring a default does
+not add a public override. Each OpenRouter request enforces zero data retention
 (`data_collection: "deny"`, `zdr: true`). Historical results retain their
 recorded `model_used` / `summary_model` attribution separately from new request
 choices. Unknown overrides return `400 invalid_model` unless the account is the

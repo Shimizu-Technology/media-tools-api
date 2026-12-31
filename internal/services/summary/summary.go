@@ -45,48 +45,20 @@ type Service struct {
 	openRouterRetryAt   time.Time
 }
 
-// WithTitleModel configures an optional default model for automatic recording
-// titles. When empty, title generation inherits the configured chat/summary default.
+// WithTitleModel sets the operator-selected title route independently of
+// chat. Changing the chat default must never switch automatic titles.
 func (s *Service) WithTitleModel(model string) *Service {
 	s.titleModel = strings.TrimSpace(model)
 	return s
 }
 
-// DefaultTitleModel returns the configured default model for automatic titles.
-func (s *Service) DefaultTitleModel() string {
-	if s == nil {
-		return ""
+func (s *Service) defaultTitleModel() string {
+	if s.titleModel != "" {
+		return s.titleModel
 	}
-	if m := strings.TrimSpace(s.titleModel); m != "" {
-		return m
-	}
-	if m := strings.TrimSpace(s.chatModel); m != "" {
-		return m
-	}
-	return strings.TrimSpace(s.model)
-}
-
-// AllowedConfiguredModels returns the non-empty server-configured summary and
-// chat default models so clients explicitly naming the current default stay
-// allowlisted across a model migration.
-func (s *Service) AllowedConfiguredModels() []string {
-	if s == nil {
-		return nil
-	}
-	seen := make(map[string]struct{}, 2)
-	models := make([]string, 0, 2)
-	for _, raw := range []string{s.model, s.chatModel} {
-		m := strings.TrimSpace(raw)
-		if m == "" {
-			continue
-		}
-		if _, ok := seen[m]; ok {
-			continue
-		}
-		seen[m] = struct{}{}
-		models = append(models, m)
-	}
-	return models
+	// Keep the existing production route until a replacement is qualified.
+	// The normal retirement guard still applies when it expires.
+	return "openai/gpt-4o-mini"
 }
 
 // WithOpenAIFallback configures a direct OpenAI route for provider failures.
@@ -111,20 +83,6 @@ func (s *Service) CheckChat(override string) error {
 		return &modelpolicy.Unavailable{Operation: modelpolicy.Text}
 	}
 	return s.checkModel(s.chatModel, override)
-}
-
-// CheckTitle checks availability of the default title route (or a configured
-// title model override) without treating a server-configured title model as an
-// explicit user selection.
-func (s *Service) CheckTitle(configuredTitleModel string) error {
-	if s == nil {
-		return &modelpolicy.Unavailable{Operation: modelpolicy.Text}
-	}
-	defaultModel := strings.TrimSpace(configuredTitleModel)
-	if defaultModel == "" {
-		defaultModel = s.DefaultTitleModel()
-	}
-	return s.checkModel(defaultModel, "")
 }
 
 type selectedModelKey struct{}
@@ -578,16 +536,14 @@ func (s *Service) ChatTranscript(ctx context.Context, contextLabel, transcriptTe
 	return s.chatTranscriptWithModel(ctx, contextLabel, transcriptText, messages, model)
 }
 
-// GenerateTitle produces a concise recording title using the configured title
-// model (or the chat/summary default when unset). Because this is a server
-// default route rather than an explicit user override, direct fallback and
-// model-migration defaults apply consistently.
-func (s *Service) GenerateTitle(ctx context.Context, transcriptText string, configuredTitleModel string) (string, string, error) {
-	model := strings.TrimSpace(configuredTitleModel)
-	if model == "" {
-		model = s.DefaultTitleModel()
+// GenerateTitle uses the configured server default. A retired default
+// yields an availability error, never a user selection error.
+func (s *Service) GenerateTitle(ctx context.Context, transcriptText string) (string, string, error) {
+	if s == nil {
+		return "", "", &modelpolicy.Unavailable{Operation: modelpolicy.Text}
 	}
-	if err := s.CheckTitle(model); err != nil {
+	model := s.defaultTitleModel()
+	if err := s.checkModel(model, ""); err != nil {
 		return "", "", err
 	}
 	messages := []ChatMessage{{

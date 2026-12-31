@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent } from 'react';
 import { ArrowUp, Loader2 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -19,7 +19,7 @@ import { Notice } from './ui/Field';
  * scrolls inside its own box, and only when a new message arrives: opening an
  * item never moves the page.
  */
-export function ChatPanel({ itemId, itemType, placeholder, onCitationClick, autoFocus = false, fill = false, readOnly = false }: {
+type ChatPanelProps = {
   itemId: string;
   itemType: ChatItemType;
   placeholder: string;
@@ -28,7 +28,16 @@ export function ChatPanel({ itemId, itemType, placeholder, onCitationClick, auto
   /** Grow to the container's height (sheet, side panel) instead of a fixed box. */
   fill?: boolean;
   readOnly?: boolean;
-}) {
+};
+
+export function ChatPanel(props: ChatPanelProps) {
+  const { user } = useAuthContext();
+  // Late loads and sends belong to their original conversation, even if the
+  // next collection uses the same panel. Drafts persist separately per user.
+  return <Conversation key={JSON.stringify([user?.id, props.itemType, props.itemId])} {...props} />;
+}
+
+function Conversation({ itemId, itemType, placeholder, onCitationClick, autoFocus = false, fill = false, readOnly = false }: ChatPanelProps) {
   const { requestConsent } = useAIProcessingConsent();
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const { user } = useAuthContext();
@@ -42,30 +51,22 @@ export function ChatPanel({ itemId, itemType, placeholder, onCitationClick, auto
   const loadedRef = useRef(false);
   const navigate = useNavigate();
 
-  const loadChat = useCallback((isCurrent?: () => boolean) => {
-    setIsLoading(true);
-    setLoadError('');
-    loadedRef.current = false;
-    getChat(itemType, itemId)
-      .then((response) => {
-        if (!isCurrent || isCurrent()) {
-          setMessages(response.messages || []);
-          setLoadError('');
-        }
-      })
-      .catch((err: unknown) => {
-        if (!isCurrent || isCurrent()) setLoadError(getErrorMessage(err));
-      })
-      .finally(() => {
-        if (!isCurrent || isCurrent()) setIsLoading(false);
-      });
-  }, [itemId, itemType]);
-
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let current = true;
-    loadChat(() => current);
+    loadedRef.current = false;
+    getChat(itemType, itemId)
+      .then((response) => { if (current) setMessages(response.messages || []); })
+      .catch((err: unknown) => { if (current) setLoadError(getErrorMessage(err)); })
+      .finally(() => { if (current) setIsLoading(false); });
     return () => { current = false; };
-  }, [loadChat]);
+  }, [itemId, itemType, attempt]);
+
+  const retryLoad = () => {
+    setLoadError('');
+    setIsLoading(true);
+    setAttempt((n) => n + 1);
+  };
 
   // Scroll the conversation box itself, never the page. The first load lands
   // on the latest message without animating.
@@ -88,7 +89,7 @@ export function ChatPanel({ itemId, itemType, placeholder, onCitationClick, auto
   const send = async (event?: FormEvent) => {
     event?.preventDefault();
     const text = input.trim();
-    if (!text || isSending || readOnly) return;
+    if (!text || isLoading || isSending || readOnly) return;
     if (!(await requestConsent())) return;
     setIsSending(true);
     setError('');
@@ -109,7 +110,7 @@ export function ChatPanel({ itemId, itemType, placeholder, onCitationClick, auto
           <p className="flex min-h-11 items-center gap-2 text-callout text-text-secondary" role="status"><Loader2 className="h-4 w-4 animate-spin" />Loading the conversation…</p>
         ) : loadError && messages.length === 0 ? (
           <div className="py-2">
-            <Notice tone="error" action={<Button variant="plain" onClick={() => loadChat()}>Try again</Button>}>
+            <Notice tone="error" action={<Button variant="plain" onClick={retryLoad}>Try again</Button>}>
               {loadError}
             </Notice>
           </div>
@@ -157,7 +158,7 @@ export function ChatPanel({ itemId, itemType, placeholder, onCitationClick, auto
             data-autofocus={autoFocus || undefined}
             className="max-h-40 min-h-[42px] flex-1 resize-none bg-transparent py-2.5 leading-6 text-text outline-none placeholder:text-text-secondary [field-sizing:content]"
           />
-          <button type="submit" aria-label="Send" disabled={isSending || !input.trim()} className="pressable flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-accent-fill text-on-accent disabled:opacity-40">
+          <button type="submit" aria-label="Send" disabled={isLoading || isSending || !input.trim()} className="pressable flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-accent-fill text-on-accent disabled:opacity-40">
             {isSending ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowUp className="h-[18px] w-[18px]" />}
           </button>
         </form>

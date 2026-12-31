@@ -56,7 +56,7 @@ type Config struct {
 	OpenRouterAPIKey       string
 	OpenRouterModel        string // Default model for summaries
 	OpenRouterChatModel    string // Optional faster model for interactive chat
-	OpenRouterTitleModel   string // Optional model for automatic recording titles (defaults to chat/summary model)
+	OpenRouterTitleModel   string // Optional model for automatic recording titles (independent of chat)
 	OpenRouterProviderSort string // price, latency, or throughput
 
 	// OpenAI settings (for Whisper/audio transcription and summary fallback)

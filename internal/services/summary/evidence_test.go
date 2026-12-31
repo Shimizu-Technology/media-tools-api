@@ -652,8 +652,8 @@ func TestFallbackCutoffAtFinalDispatch(t *testing.T) {
 func TestGenerateTitleFollowsQualifiedDefaultsAndPrivacy(t *testing.T) {
 	cutoff := time.Date(2027, 1, 13, 0, 0, 0, 0, time.UTC)
 
-	t.Run("inherits migrated chat default with ZDR when title model unset", func(t *testing.T) {
-		service := NewWithModels("fixture-key", "fixture/summary-v2", "fixture/chat-v2", "throughput")
+	t.Run("uses independently configured title model with ZDR", func(t *testing.T) {
+		service := NewWithModels("fixture-key", "fixture/summary-v2", "fixture/chat-v2", "throughput").WithTitleModel("fixture/title-v2")
 		service.Policy.Now = func() time.Time { return cutoff }
 		var seenModel string
 		var seenZDR bool
@@ -674,14 +674,14 @@ func TestGenerateTitleFollowsQualifiedDefaultsAndPrivacy(t *testing.T) {
 			return &http.Response{
 				StatusCode: 200,
 				Header:     make(http.Header),
-				Body:       io.NopCloser(strings.NewReader(`{"model":"fixture/chat-v2","choices":[{"message":{"content":"Quarterly Planning Sync"}}]}`)),
+				Body:       io.NopCloser(strings.NewReader(`{"model":"fixture/title-v2","choices":[{"message":{"content":"Quarterly Planning Sync"}}]}`)),
 			}, nil
 		})}
-		title, model, err := service.GenerateTitle(context.Background(), "We reviewed Q1 goals.", "")
+		title, model, err := service.GenerateTitle(context.Background(), "We reviewed Q1 goals.")
 		if err != nil {
 			t.Fatalf("GenerateTitle error: %v", err)
 		}
-		if title != "Quarterly Planning Sync" || model != "fixture/chat-v2" || seenModel != "fixture/chat-v2" {
+		if title != "Quarterly Planning Sync" || model != "fixture/title-v2" || seenModel != "fixture/title-v2" {
 			t.Fatalf("got title=%q model=%q sent=%q", title, model, seenModel)
 		}
 		if !seenZDR || seenCollection != "deny" {
@@ -710,21 +710,23 @@ func TestGenerateTitleFollowsQualifiedDefaultsAndPrivacy(t *testing.T) {
 				Body:       io.NopCloser(strings.NewReader(`{"model":"fixture-direct-qualified","choices":[{"message":{"content":"Team Standup"}}]}`)),
 			}, nil
 		})}
-		title, model, err := service.GenerateTitle(context.Background(), "Standup notes.", "")
+		title, model, err := service.GenerateTitle(context.Background(), "Standup notes.")
 		if err != nil || title != "Team Standup" || model != "fixture-direct-qualified" || seenModel != "fixture-direct-qualified" {
 			t.Fatalf("got title=%q model=%q sent=%q err=%v", title, model, seenModel, err)
 		}
 	})
 
 	t.Run("retired title model is refused as default unavailable without explicit selection", func(t *testing.T) {
-		service := NewWithModels("fixture-key", "fixture/summary-v2", "fixture/chat-v2", "").
-			WithTitleModel("openai/gpt-4o-mini")
+		service := NewWithModels("fixture-key", "fixture/summary-v2", "fixture/chat-v2", "")
+		if got := service.defaultTitleModel(); got != "openai/gpt-4o-mini" {
+			t.Fatalf("changing chat switched titles to %q", got)
+		}
 		service.Policy.Now = func() time.Time { return cutoff }
 		service.httpClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 			t.Fatal("retired title model dispatched")
 			return nil, nil
 		})}
-		_, _, err := service.GenerateTitle(context.Background(), "Notes.", "")
+		_, _, err := service.GenerateTitle(context.Background(), "Notes.")
 		var unavailable *modelpolicy.Unavailable
 		if !errors.As(err, &unavailable) || unavailable.ExplicitSelection {
 			t.Fatalf("got err=%v, want default Unavailable", err)
