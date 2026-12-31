@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"path/filepath"
@@ -19,9 +20,10 @@ import (
 )
 
 // TestWorkerRetryNotificationsFollowReplacementDecision drives the real
-// worker through a first transcription and four retries with a stubbed
+// worker through a first transcription and six retries with a stubbed
 // provider. Only accepted publications may notify: a retry that produces no
-// usable speech, one whose words fail the quality check, and one stopped
+// usable speech, one whose words fail the quality check, two that dropped
+// earlier speech without declaring a gap, and one stopped
 // mid-flight must keep the earlier words and send nothing, including no
 // audio.failed (#150).
 func TestWorkerRetryNotificationsFollowReplacementDecision(t *testing.T) {
@@ -70,11 +72,16 @@ func TestWorkerRetryNotificationsFollowReplacementDecision(t *testing.T) {
 	var response atomic.Value
 	response.Store("")
 	var gate atomic.Pointer[chan struct{}]
-	inProvider := make(chan struct{}, 4)
+	inProvider := make(chan struct{}, 16)
 	originalTransport := http.DefaultTransport
 	http.DefaultTransport = checkpointTransport(func(r *http.Request) (*http.Response, error) {
 		_, _ = io.Copy(io.Discard, r.Body)
-		inProvider <- struct{}{}
+		// Never block the provider on the signal; the stopped step drains
+		// earlier signals before it waits.
+		select {
+		case inProvider <- struct{}{}:
+		default:
+		}
 		if g := gate.Load(); g != nil {
 			select {
 			case <-*g:
@@ -139,11 +146,38 @@ func TestWorkerRetryNotificationsFollowReplacementDecision(t *testing.T) {
 		}
 		return got
 	}
-	const first = "First verified transcript words."
-	const replacement = "Replacement verified transcript words."
+	// timed builds a Whisper answer from (start, end, text) segments.
+	type timedSegment struct {
+		start, end float64
+		text       string
+		noSpeech   float64
+	}
+	timed := func(segments ...timedSegment) string {
+		var texts []string
+		var parts []string
+		for _, segment := range segments {
+			encoded, _ := json.Marshal(segment.text)
+			texts = append(texts, segment.text)
+			parts = append(parts, fmt.Sprintf(`{"start":%g,"end":%g,"text":%s,"no_speech_prob":%g}`, segment.start, segment.end, encoded, segment.noSpeech))
+		}
+		full, _ := json.Marshal(strings.Join(texts, " "))
+		return `{"text":` + string(full) + `,"language":"en","duration":60.0,"segments":[` + strings.Join(parts, ",") + `]}`
+	}
+	const first = "First verified transcript words about the launch plan. We agreed on dates and owners. Then we reviewed the budget and risks."
+	firstAnswer := timed(
+		timedSegment{0, 18, "First verified transcript words about the launch plan.", 0},
+		timedSegment{20, 38, "We agreed on dates and owners.", 0},
+		timedSegment{40, 58, "Then we reviewed the budget and risks.", 0},
+	)
+	const replacement = "Replacement verified transcript about the launch plan. We agreed on dates and owners again. Then we reviewed the budget, risks and next steps."
+	replacementAnswer := timed(
+		timedSegment{0, 18.5, "Replacement verified transcript about the launch plan.", 0},
+		timedSegment{19.5, 38, "We agreed on dates and owners again.", 0},
+		timedSegment{40.5, 58, "Then we reviewed the budget, risks and next steps.", 0},
+	)
 
 	// 1. First attempt publishes and notifies once.
-	response.Store(whisper(first))
+	response.Store(firstAnswer)
 	pool.runClaimedJob(0, claim("first"))
 	if got := current(); got.Status != "completed" || got.TranscriptText != first {
 		t.Fatalf("first attempt: status=%q text=%q", got.Status, got.TranscriptText)
@@ -171,7 +205,31 @@ func TestWorkerRetryNotificationsFollowReplacementDecision(t *testing.T) {
 		t.Fatalf("quality-rejected retry: status=%q text=%q message=%q", got.Status, got.TranscriptText, got.ErrorMessage)
 	}
 
-	// 4. A retry stopped while the provider is working keeps the earlier
+	// 4. Retries that look complete but dropped earlier speech are rejected
+	// by the publication check: a "Thank you." loop that cleanup removes,
+	// and a single word.
+	// Whisper's classic loop over quiet audio: one phrase with a high
+	// no-speech probability, which cleanup collapses to a single segment.
+	loop := []timedSegment{{0, 5, "First words before the loop.", 0.1}}
+	for i := 0; i < 10; i++ {
+		loop = append(loop, timedSegment{5 + float64(i)*5, 10 + float64(i)*5, "Thank you.", 0.9})
+	}
+	for _, step := range []struct {
+		name, answer string
+	}{
+		{"loop", timed(loop...)},
+		{"one-word", timed(timedSegment{0, 0.6, "you", 0})},
+	} {
+		retry()
+		response.Store(step.answer)
+		pool.runClaimedJob(0, claim(step.name))
+		if got := current(); got.Status != "failed" || got.TranscriptText != first ||
+			!strings.Contains(got.ErrorMessage, "so your earlier transcript was kept") {
+			t.Fatalf("%s retry: status=%q text=%q message=%q", step.name, got.Status, got.TranscriptText, got.ErrorMessage)
+		}
+	}
+
+	// 5. A retry stopped while the provider is working keeps the earlier
 	// words and does not notify when the late answer arrives.
 	retry()
 	// Drain the earlier calls' signals so the wait below sees this attempt.
@@ -209,9 +267,9 @@ func TestWorkerRetryNotificationsFollowReplacementDecision(t *testing.T) {
 		t.Fatalf("stopped retry: status=%q text=%q message=%q", got.Status, got.TranscriptText, got.ErrorMessage)
 	}
 
-	// 5. An accepted replacement publishes and notifies with the new words.
+	// 6. An accepted replacement publishes and notifies with the new words.
 	retry()
-	response.Store(whisper(replacement))
+	response.Store(replacementAnswer)
 	pool.runClaimedJob(0, claim("accepted"))
 	got := current()
 	if got.Status != "completed" || got.TranscriptText != replacement {
@@ -226,7 +284,26 @@ func TestWorkerRetryNotificationsFollowReplacementDecision(t *testing.T) {
 	if err := db.SelectContext(ctx, &payloads, `SELECT payload FROM webhook_deliveries WHERE webhook_id = $1 ORDER BY created_at, id`, wh.ID); err != nil {
 		t.Fatal(err)
 	}
-	if len(payloads) != 2 || !strings.Contains(payloads[0], first) || !strings.Contains(payloads[1], replacement) {
-		t.Fatalf("notifications must carry each committed version, got %v", payloads)
+	if len(payloads) != 2 {
+		t.Fatalf("delivery payloads = %d, want 2", len(payloads))
+	}
+	for i, want := range []struct {
+		text     string
+		revision int64
+	}{{first, 1}, {replacement, 2}} {
+		var envelope struct {
+			Data struct {
+				TranscriptText string `json:"transcript_text"`
+				SourceRevision int64  `json:"source_revision"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(payloads[i]), &envelope); err != nil {
+			t.Fatalf("decode payload %d: %v", i, err)
+		}
+		// The committed row carries the advanced revision; the worker's
+		// in-memory copy would not.
+		if envelope.Data.TranscriptText != want.text || envelope.Data.SourceRevision != want.revision {
+			t.Fatalf("payload %d = text %q revision %d, want %q revision %d", i, envelope.Data.TranscriptText, envelope.Data.SourceRevision, want.text, want.revision)
+		}
 	}
 }

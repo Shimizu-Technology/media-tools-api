@@ -266,3 +266,46 @@ func TestEffectiveCoverageReportsKeptTranscript(t *testing.T) {
 		t.Fatalf("first failure coverage = %+v, want unknown", got)
 	}
 }
+
+func TestEvaluateSpeechRetention(t *testing.T) {
+	seg := func(startS, endS float64) MediaSegment {
+		a, b := int64(startS*1000), int64(endS*1000)
+		return MediaSegment{StartMS: &a, EndMS: &b}
+	}
+	// Earlier: continuous speech across a minute with short natural pauses.
+	prior := []MediaSegment{seg(0, 9), seg(10, 19.5), seg(21, 30), seg(31, 40), seg(42, 50), seg(51, 60)}
+	for _, tc := range []struct {
+		name       string
+		priorWords int
+		segments   []MediaSegment
+		words      int
+		accept     bool
+		reasonHas  string
+	}{
+		{"same speech with shifted boundaries", 84, []MediaSegment{seg(0.4, 8.6), seg(10.5, 20), seg(20.8, 29.2), seg(31.5, 40.4), seg(41.2, 49.6), seg(51.3, 59.7)}, 80, true, ""},
+		{"loop cleanup left one real segment", 84, []MediaSegment{seg(0, 5)}, 9, false, "0:05–1:00"},
+		{"single word", 84, []MediaSegment{seg(0, 0.6)}, 1, false, "left out speech"},
+		{"middle section lost", 84, []MediaSegment{seg(0, 19.5), seg(42, 60)}, 70, false, "0:19–0:42"},
+		{"short gap within tolerance", 84, []MediaSegment{seg(0, 30), seg(36, 60)}, 78, true, ""},
+		{"untimed candidate with far fewer words", 84, nil, 30, false, "30 words where your earlier transcript had 84"},
+		{"untimed candidate with similar words", 84, nil, 70, true, ""},
+		{"tiny earlier transcript", 4, nil, 1, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := EvaluateSpeechRetention(tc.priorWords, prior, tc.words, tc.segments)
+			if got.Accepted != tc.accept {
+				t.Fatalf("accepted = %v, want %v (%s)", got.Accepted, tc.accept, got.Reason)
+			}
+			if tc.reasonHas != "" && !strings.Contains(got.Reason, tc.reasonHas) {
+				t.Fatalf("reason %q does not mention %q", got.Reason, tc.reasonHas)
+			}
+			if !tc.accept && !strings.Contains(got.Reason, "your earlier transcript was kept") {
+				t.Fatalf("reason %q must explain what was kept", got.Reason)
+			}
+		})
+	}
+	// An earlier transcript without timestamps falls back to word counts.
+	if got := EvaluateSpeechRetention(84, nil, 9, []MediaSegment{seg(0, 5)}); got.Accepted {
+		t.Fatalf("untimed earlier transcript accepted a 9-word replacement")
+	}
+}

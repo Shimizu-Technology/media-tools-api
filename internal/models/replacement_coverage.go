@@ -75,7 +75,9 @@ func EvaluateAudioReplacementCoverage(prior, candidate ReplacementCoverageSnapsh
 		}
 	}
 
-	// A complete, non-empty candidate always preserves or improves coverage.
+	// A complete, non-empty candidate declares no gaps. Whether it actually
+	// kept the earlier speech is checked separately by EvaluateSpeechRetention,
+	// because repeated-segment cleanup can drop speech without declaring a gap.
 	if !candPartial {
 		return ReplacementCoverageDecision{Accepted: true}
 	}
@@ -243,4 +245,82 @@ func (a *AudioTranscription) HasUsableTranscript() bool {
 		return false
 	}
 	return a.Status == "completed" || a.Status == "failed"
+}
+
+// Speech retention thresholds. Whisper's segment timestamps and pause
+// boundaries shift between runs, so short pauses are bridged and only a
+// sizeable uncovered span counts as lost speech. Word counts catch losses on
+// recordings without timestamps.
+const (
+	speechPauseBridgeSeconds = 5.0
+	minLostSpeechSeconds     = 8.0
+	minLostWords             = 5
+)
+
+// EvaluateSpeechRetention rejects a retry that dropped earlier speech without
+// declaring a gap (#150). The worker removes repeated or hallucinated segments
+// without recording a missing range, so a candidate can look complete while
+// covering only a fraction of the earlier speaking time. It compares the time
+// spans the earlier and new segments cover, and the word counts. Call it only
+// when an earlier usable transcript exists.
+func EvaluateSpeechRetention(priorWords int, priorSegments []MediaSegment, candidateWords int, candidateSegments []MediaSegment) ReplacementCoverageDecision {
+	priorSpeech := speechIntervals(priorSegments)
+	candidateSpeech := speechIntervals(candidateSegments)
+	if len(priorSpeech) > 0 && len(candidateSpeech) > 0 {
+		var lost []OmittedAudioRange
+		for _, span := range subtractOmittedRanges(priorSpeech, candidateSpeech, coverageIntervalEpsilon) {
+			if span.End-span.Start >= minLostSpeechSeconds {
+				lost = append(lost, OmittedAudioRange{Start: span.Start, End: span.End})
+			}
+		}
+		if len(lost) > 0 {
+			return ReplacementCoverageDecision{
+				Accepted:       false,
+				NewlyUncovered: lost,
+				Reason: fmt.Sprintf(
+					"The new transcription attempt left out speech that your earlier transcript covered (%s), so your earlier transcript was kept.",
+					FormatOmittedRangesSummary(lost),
+				),
+			}
+		}
+	}
+	if priorWords-candidateWords >= minLostWords && candidateWords*2 < priorWords {
+		return ReplacementCoverageDecision{
+			Accepted: false,
+			Reason: fmt.Sprintf(
+				"The new transcription attempt found %d words where your earlier transcript had %d, so your earlier transcript was kept.",
+				candidateWords, priorWords,
+			),
+		}
+	}
+	return ReplacementCoverageDecision{Accepted: true}
+}
+
+// speechIntervals merges timestamped segments into speaking spans in seconds,
+// bridging pauses shorter than speechPauseBridgeSeconds. Segments without
+// usable timestamps are ignored.
+func speechIntervals(segments []MediaSegment) []OmittedAudioRange {
+	spans := make([]OmittedAudioRange, 0, len(segments))
+	for _, segment := range segments {
+		if segment.StartMS == nil || segment.EndMS == nil || *segment.EndMS <= *segment.StartMS || *segment.StartMS < 0 {
+			continue
+		}
+		spans = append(spans, OmittedAudioRange{Start: float64(*segment.StartMS) / 1000, End: float64(*segment.EndMS) / 1000})
+	}
+	merged := mergeOmittedRanges(spans)
+	if len(merged) == 0 {
+		return nil
+	}
+	bridged := []OmittedAudioRange{merged[0]}
+	for _, next := range merged[1:] {
+		last := &bridged[len(bridged)-1]
+		if next.Start-last.End < speechPauseBridgeSeconds {
+			if next.End > last.End {
+				last.End = next.End
+			}
+			continue
+		}
+		bridged = append(bridged, next)
+	}
+	return bridged
 }

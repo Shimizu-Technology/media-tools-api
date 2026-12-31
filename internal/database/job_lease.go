@@ -322,6 +322,21 @@ func (db *DB) CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome(
 	if !decision.Accepted {
 		return rejectAudioReplacementTx(ctx, tx, lease, audio.ID, decision.Reason)
 	}
+	// A candidate can look complete after repeated-segment cleanup while
+	// covering far less speech than the earlier version, so compare the
+	// speaking time and words too. Only this path writes these segments.
+	if strings.TrimSpace(prior.TranscriptText) != "" {
+		var priorSegments []models.MediaSegment
+		if err := tx.SelectContext(ctx, &priorSegments, `
+			SELECT start_ms, end_ms FROM media_segments
+			WHERE item_type = 'audio' AND item_id = $1`, audio.ID); err != nil {
+			return AudioCompletionOutcome{}, fmt.Errorf("load prior audio segments: %w", err)
+		}
+		retention := models.EvaluateSpeechRetention(prior.WordCount, priorSegments, audio.WordCount, segments)
+		if !retention.Accepted {
+			return rejectAudioReplacementTx(ctx, tx, lease, audio.ID, retention.Reason)
+		}
+	}
 
 	// A live formatter or automatic title job may still hold the previous
 	// words. Retire its claim before publishing the new source, so its late
@@ -479,7 +494,7 @@ func (db *DB) RejectAudioReplacementWithLease(ctx context.Context, lease JobLeas
 // rejectAudioReplacementTx keeps the earlier transcript, records why the new
 // attempt was not used, clears that attempt's checkpoints and closes its
 // claim. The status stays failed so the CLI and API report the attempt as
-// unsuccessful; readers use HasRetainedTranscript to keep the earlier words
+// unsuccessful; readers use HasUsableTranscript to keep the earlier words
 // usable. The caller must already hold the transcription job lease.
 func rejectAudioReplacementTx(ctx context.Context, tx *sqlx.Tx, lease JobLease, audioID, reason string) (AudioCompletionOutcome, error) {
 	var retained models.AudioTranscription

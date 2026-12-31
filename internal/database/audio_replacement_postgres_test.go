@@ -314,8 +314,7 @@ func runAudioReplacementCoverageSuite(t *testing.T, db *DB) {
 		}
 	})
 
-	// 3. In-flight failure, cancellation, stale lease, and deletion preserve invariants.
-	// 4. A rejected retry stays failed for the CLI and API but keeps the
+	// 3a. A rejected retry stays failed for the CLI and API but keeps the
 	// earlier words usable, and publication never holds the audio row while
 	// it waits for a derivative writer's job lock.
 	t.Run("rejected_retry_keeps_transcript_usable_and_releases_derivative_writers", func(t *testing.T) {
@@ -448,7 +447,7 @@ func runAudioReplacementCoverageSuite(t *testing.T, db *DB) {
 		}
 	})
 
-	// 5. A layout waiting when a retry starts cannot finish once the attempt
+	// 3b. A layout waiting when a retry starts cannot finish once the attempt
 	// fails, stops or is rejected, so each path settles it.
 	t.Run("failed_stopped_and_rejected_retries_settle_waiting_layout", func(t *testing.T) {
 		audioID := insertTestAudioCtx(ctx, t, db, "pending")
@@ -517,6 +516,7 @@ func runAudioReplacementCoverageSuite(t *testing.T, db *DB) {
 		})
 	})
 
+	// 3. In-flight failure, cancellation, stale lease, and deletion preserve invariants.
 	t.Run("failure_cancel_stale_lease_and_deletion", func(t *testing.T) {
 		audioID := insertTestAudioCtx(ctx, t, db, "pending")
 		_, err := db.ExecContext(ctx, `UPDATE audio_transcriptions SET user_id=$2, audio_s3_key='recordings/race.m4a', audio_s3_status='uploaded' WHERE id=$1`, audioID, userID)
