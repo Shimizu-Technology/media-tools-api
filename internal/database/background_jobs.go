@@ -24,6 +24,41 @@ const backgroundJobColumns = `
 // unguarded follow-up update.
 const InvalidAudioSourcePublicMessage = "This recording file was not finalized correctly and cannot be transcribed. Retry will not repair it; replace the file with the original recording if available."
 
+const (
+	// PriorityForeground is used by transcription, summaries, auth emails, and deletions.
+	PriorityForeground = 0
+	// PriorityAudioTranscriptFormatting keeps local paragraph layout behind foreground
+	// transcription and summaries, and ahead of waveforms and backfills.
+	PriorityAudioTranscriptFormatting = 3
+	// PriorityAudioWaveform keeps waveform generation behind foreground work and layout.
+	PriorityAudioWaveform = 5
+	// PriorityAdminBackfill keeps admin backfills behind all user-triggered work.
+	PriorityAdminBackfill = 10
+)
+
+func defaultBackgroundJobPriority(jobType string) int {
+	switch jobType {
+	case "audio_transcript_formatting":
+		return PriorityAudioTranscriptFormatting
+	case "audio_waveform":
+		return PriorityAudioWaveform
+	case "admin_backfill":
+		return PriorityAdminBackfill
+	default:
+		return PriorityForeground
+	}
+}
+
+// effectiveBackgroundJobPriorityExpr normalizes legacy priority-0
+// audio_transcript_formatting rows to PriorityAudioTranscriptFormatting
+// without requiring a schema change or data migration.
+func effectiveBackgroundJobPriorityExpr(prefix string) string {
+	return fmt.Sprintf(
+		"CASE WHEN %sjob_type = 'audio_transcript_formatting' AND %spriority < %d THEN %d ELSE %spriority END",
+		prefix, prefix, PriorityAudioTranscriptFormatting, PriorityAudioTranscriptFormatting, prefix,
+	)
+}
+
 var ErrAudioSummaryNotQueueable = errors.New("audio summary is already active or audio is not completed")
 var ErrAudioFormattingNotQueueable = errors.New("transcript formatting is already active or audio is not completed")
 
@@ -135,9 +170,10 @@ func (db *DB) EnqueueBackgroundJob(ctx context.Context, jobType, resourceID stri
 	}
 
 	var id string
+	priority := defaultBackgroundJobPriority(jobType)
 	err = tx.QueryRowContext(ctx, `
-		INSERT INTO background_jobs (job_type, resource_id, payload)
-		VALUES ($1::text, $2::uuid, $3::jsonb)
+		INSERT INTO background_jobs (job_type, resource_id, payload, priority)
+		VALUES ($1::text, $2::uuid, $3::jsonb, $4)
 		ON CONFLICT (job_type, resource_id)
 			WHERE status IN ('queued', 'running')
 		DO UPDATE SET
@@ -149,12 +185,18 @@ func (db *DB) EnqueueBackgroundJob(ctx context.Context, jobType, resourceID stri
 				THEN EXCLUDED.payload || jsonb_build_object('temp_file_path', background_jobs.payload->'temp_file_path')
 				ELSE EXCLUDED.payload
 			END,
+			priority = CASE
+				WHEN background_jobs.job_type = 'audio_transcript_formatting'
+				 AND background_jobs.priority < EXCLUDED.priority
+				THEN EXCLUDED.priority
+				ELSE background_jobs.priority
+			END,
 			updated_at = NOW()
 		WHERE background_jobs.status = 'queued'
 		RETURNING id`,
 		// JSON must cross database/sql as text. A []byte is encoded as bytea by
 		// pgx's simple protocol, and its hex representation is not valid JSON.
-		jobType, resourceID, string(payload),
+		jobType, resourceID, string(payload), priority,
 	).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -200,13 +242,14 @@ func (db *DB) EnsureBackgroundJob(ctx context.Context, kind, id string, payload 
 		return false, err
 	}
 
+	priority := defaultBackgroundJobPriority(kind)
 	result, err := tx.ExecContext(ctx, `
-		INSERT INTO background_jobs (job_type, resource_id, payload)
-		VALUES ($1::text, $2::uuid, $3::jsonb)
+		INSERT INTO background_jobs (job_type, resource_id, payload, priority)
+		VALUES ($1::text, $2::uuid, $3::jsonb, $4)
 		ON CONFLICT (job_type, resource_id)
 			WHERE status IN ('queued', 'running')
 		DO NOTHING`,
-		kind, id, string(payload),
+		kind, id, string(payload), priority,
 	)
 	if err != nil {
 		return false, err
@@ -302,8 +345,9 @@ func (db *DB) QueueAudioSummary(
 }
 
 // QueueAudioTranscriptFormatting atomically exposes the pending UI state and
-// persists its durable job. Completed formatting can be requested again after
-// a formatter upgrade; simultaneous requests remain idempotent.
+// persists its durable job. Local deterministic paragraph layout makes no AI
+// reservation and remains available at the monthly AI limit, including explicit
+// retries of historically cap-skipped items.
 func (db *DB) QueueAudioTranscriptFormatting(ctx context.Context, audioID string) error {
 	payload, err := marshalAudioTranscriptFormattingPayload(audioID)
 	if err != nil {
@@ -315,14 +359,6 @@ func (db *DB) QueueAudioTranscriptFormatting(ctx context.Context, audioID string
 		return fmt.Errorf("begin transcript formatting queue transaction: %w", err)
 	}
 	defer tx.Rollback()
-
-	var capped bool
-	if err = tx.GetContext(ctx, &capped, `SELECT EXISTS(SELECT 1 FROM audio_transcriptions a LEFT JOIN api_keys k ON k.id=a.api_key_id JOIN account_usage_policies p ON p.user_id=COALESCE(a.user_id,k.user_id) LEFT JOIN account_monthly_usage u ON u.user_id=p.user_id AND u.month=date_trunc('month',NOW() AT TIME ZONE 'UTC')::date WHERE a.id=$1 AND NOT p.exempt AND COALESCE(u.ai_requests,0)>=p.ai_request_limit)`, audioID); err != nil {
-		return err
-	}
-	if capped {
-		return ErrMonthlyUsageCap
-	}
 
 	result, err := tx.ExecContext(ctx, `
 		UPDATE audio_transcriptions
@@ -343,15 +379,27 @@ func (db *DB) QueueAudioTranscriptFormatting(ctx context.Context, audioID string
 		return ErrAudioFormattingNotQueueable
 	}
 
-	_, err = tx.ExecContext(ctx, `
-		INSERT INTO background_jobs (job_type, resource_id, payload)
-		VALUES ('audio_transcript_formatting', $1, $2::jsonb)
+	result, err = tx.ExecContext(ctx, `
+		INSERT INTO background_jobs (job_type, resource_id, payload, priority)
+		VALUES ('audio_transcript_formatting', $1, $2::jsonb, $3)
 		ON CONFLICT (job_type, resource_id)
 			WHERE status IN ('queued', 'running')
-		DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()
-		WHERE background_jobs.status = 'queued'`, audioID, payload)
+		DO UPDATE SET
+			payload = EXCLUDED.payload,
+			priority = EXCLUDED.priority,
+			run_at = LEAST(background_jobs.run_at, NOW()),
+			attempts = 0,
+			max_attempts = GREATEST(background_jobs.max_attempts, 1),
+			last_error = '',
+			updated_at = NOW()
+		WHERE background_jobs.status = 'queued'`, audioID, payload, PriorityAudioTranscriptFormatting)
 	if err != nil {
 		return fmt.Errorf("store transcript formatting job: %w", err)
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return fmt.Errorf("inspect transcript formatting job upsert: %w", err)
+	} else if n != 1 {
+		return ErrAudioFormattingNotQueueable
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit transcript formatting queue transaction: %w", err)
@@ -396,22 +444,38 @@ func (db *DB) ClaimBackgroundJob(ctx context.Context, workerID string, lease tim
 		return nil, err
 	}
 
+	effPriority := effectiveBackgroundJobPriorityExpr("")
+	busyEffPriority := effectiveBackgroundJobPriorityExpr("busy.")
+	// A heartbeat can still be committing after the old deadline. Only treat
+	// an expired maintenance lease as free if we can lock it and confirm expiry.
+	// A locked row keeps the slot busy without blocking foreground claims.
 	var job models.BackgroundJob
 	err = tx.GetContext(ctx, &job, `
+		WITH reclaimable AS MATERIALIZED (
+			SELECT id FROM background_jobs
+			WHERE status = 'running' AND (`+effPriority+`) > 0
+			  AND lease_expires_at <= clock_timestamp()
+			FOR UPDATE SKIP LOCKED
+		)
 		SELECT `+backgroundJobColumns+`
 		FROM background_jobs
-		WHERE (priority = 0 OR NOT EXISTS (SELECT 1 FROM background_jobs busy WHERE busy.priority > 0 AND busy.status='running' AND busy.lease_expires_at > clock_timestamp())) AND ((
+		WHERE ((`+effPriority+`) = 0 OR NOT EXISTS (
+			SELECT 1 FROM background_jobs busy
+			WHERE busy.status = 'running' AND (`+busyEffPriority+`) > 0
+			  AND busy.lease_expires_at IS NOT NULL
+			  AND NOT EXISTS (SELECT 1 FROM reclaimable WHERE reclaimable.id = busy.id)
+		)) AND ((
 			status = 'queued'
 			AND run_at <= NOW()
 			AND attempts < max_attempts
 		) OR (
 			status = 'running'
 			AND lease_expires_at <= clock_timestamp()
- AND (attempts < max_attempts OR job_type = 'account_deletion')
+			AND (attempts < max_attempts OR job_type = 'account_deletion')
 		))
-		ORDER BY CASE WHEN priority=0 THEN 0 ELSE 1 END,
-            CASE WHEN priority>0 AND status='running' THEN 0 ELSE 1 END,
-            priority ASC,
+		ORDER BY CASE WHEN (`+effPriority+`) = 0 THEN 0 ELSE 1 END,
+			CASE WHEN (`+effPriority+`) > 0 AND status = 'running' THEN 0 ELSE 1 END,
+			(`+effPriority+`) ASC,
 			CASE WHEN status = 'queued' THEN 0 ELSE 1 END,
 			run_at ASC,
 			created_at ASC
@@ -453,6 +517,8 @@ func (db *DB) ClaimBackgroundJob(ctx context.Context, workerID string, lease tim
 // work can become claimable. A nil result means there is no queued or leased
 // work, allowing event-driven workers to sleep without a recurring DB poll.
 func (db *DB) NextBackgroundJobWake(ctx context.Context) (*time.Time, error) {
+	effPriority := effectiveBackgroundJobPriorityExpr("")
+	busyEffPriority := effectiveBackgroundJobPriorityExpr("busy.")
 	var next sql.NullTime
 	err := db.GetContext(ctx, &next, `
 		SELECT MIN(wake_at)
@@ -460,12 +526,12 @@ func (db *DB) NextBackgroundJobWake(ctx context.Context) (*time.Time, error) {
 			SELECT run_at AS wake_at
 			FROM background_jobs
 			WHERE status = 'queued' AND attempts < max_attempts
- AND (priority=0 OR NOT EXISTS (SELECT 1 FROM background_jobs busy WHERE busy.priority>0 AND busy.status='running' AND busy.lease_expires_at >= NOW()))
+			  AND ((`+effPriority+`) = 0 OR NOT EXISTS (SELECT 1 FROM background_jobs busy WHERE (`+busyEffPriority+`) > 0 AND busy.status = 'running' AND busy.lease_expires_at >= NOW()))
 			UNION ALL
 			SELECT lease_expires_at AS wake_at
 			FROM background_jobs
 			WHERE status = 'running' AND lease_expires_at IS NOT NULL
- AND (priority=0 OR NOT EXISTS (SELECT 1 FROM background_jobs busy WHERE busy.priority>0 AND busy.status='running' AND busy.lease_expires_at>=NOW() AND busy.id<>background_jobs.id))
+			  AND ((`+effPriority+`) = 0 OR NOT EXISTS (SELECT 1 FROM background_jobs busy WHERE (`+busyEffPriority+`) > 0 AND busy.status = 'running' AND busy.lease_expires_at >= NOW() AND busy.id <> background_jobs.id))
 		) AS deferred_jobs`)
 	if err != nil {
 		return nil, fmt.Errorf("find next background job wake: %w", err)
@@ -566,7 +632,7 @@ func completeClaim(ctx context.Context, exec sqlx.ExecerContext, lease JobLease)
 		lease.JobID, lease.Owner, lease.Token,
 	)
 	if err != nil {
-		return fmt.Errorf("complete background job: %w", err)
+		return fmt.Errorf("complete background job: %w", failureWriteError(err))
 	}
 	rows, err := result.RowsAffected()
 	if err != nil {

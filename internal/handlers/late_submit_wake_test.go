@@ -74,7 +74,7 @@ func TestTransactionalHandlersWakeWithoutPostCommitSubmit(t *testing.T) {
 				DB:                  db,
 				Worker:              pool,
 				AudioTranscriber:    audio.NewTranscriber("synthetic-key"),
-				TranscriptFormatter: transcriptformat.New("", ""),
+				TranscriptFormatter: transcriptformat.New(),
 			}
 
 			gin.SetMode(gin.TestMode)

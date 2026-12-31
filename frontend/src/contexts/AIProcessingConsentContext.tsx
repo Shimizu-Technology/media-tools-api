@@ -94,8 +94,11 @@ function AIProcessingDisclosureDialog({ onAllow, onDecline }: { onAllow: () => v
         </p>
         <ul className="list-disc space-y-3 pl-5">
           <li><strong className="text-text">OpenAI</strong> receives audio for transcription and may process text if the primary AI route is unavailable.</li>
-          <li><strong className="text-text">OpenRouter and its selected model provider</strong> receive transcript or document text and chat prompts for readable formatting, summaries, and answers. Requests require zero-data-retention providers.</li>
+          <li><strong className="text-text">OpenRouter and its selected model provider</strong> receive transcript or document text and chat prompts for summaries, titles, and answers. Requests require zero-data-retention providers.</li>
         </ul>
+        <p>
+          Readable paragraph layout runs on our server without sending text to an AI provider or using your monthly AI allowance. This permission still controls new formatting requests on this device.
+        </p>
         <p>
           API content is not used to train OpenAI models by default. You can revoke this permission for future requests in Settings. Existing processing may finish.
         </p>

@@ -38,8 +38,13 @@ export function UsageSection() {
       {usage && (
         <div className="grid gap-5 sm:grid-cols-2">
           <Meter label="Transcription" used={secondsToMinutes(usage.transcription_seconds)} limit={usage.exempt ? 0 : secondsToMinutes(usage.transcription_limit_seconds)} unit="min" />
-          <Meter label="Summaries and chat" used={usage.ai_requests} limit={usage.exempt ? 0 : usage.ai_request_limit} unit="requests" />
+          <Meter label="Summaries, titles, and chat" used={usage.ai_requests} limit={usage.exempt ? 0 : usage.ai_request_limit} unit="requests" />
         </div>
+      )}
+      {usage && (
+        <p className="mt-3 text-xs" style={{ color: 'var(--color-text-secondary)' }}>
+          Paragraph layout runs on our server and does not use your monthly AI allowance.
+        </p>
       )}
     </SettingsCard>
   );

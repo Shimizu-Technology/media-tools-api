@@ -774,8 +774,9 @@ func audioSourceRetryBlocked(at *models.AudioTranscription) bool {
 		worker.IsInvalidAudioSourceError(errors.New(at.ErrorMessage)))
 }
 
-// FormatAudioTranscript queues a word-preserving readability pass. It also
-// supports existing recordings and explicit retries after a provider failure.
+// FormatAudioTranscript queues deterministic local paragraph layout on the
+// server. It supports existing recordings and explicit retries (including
+// historically cap-skipped items) without consuming the monthly AI allowance.
 // POST /api/v1/audio/transcriptions/:id/format
 func (h *Handler) FormatAudioTranscript(c *gin.Context) {
 	id := c.Param("id")
@@ -794,18 +795,7 @@ func (h *Handler) FormatAudioTranscript(c *gin.Context) {
 		return
 	}
 
-	if writeModelUnavailable(c, h.TranscriptFormatter.CheckAvailability()) {
-		return
-	}
-
-	if account := usageAccount(c); account != "" && !h.ensureUsage(c, account) {
-		return
-	}
 	if err := h.DB.QueueAudioTranscriptFormatting(c.Request.Context(), at.ID); err != nil {
-		if database.IsUsageCap(err) {
-			authError(c, 402, "monthly_ai_cap", "Monthly AI limit reached; try again next month")
-			return
-		}
 		if errors.Is(err, database.ErrAudioFormattingNotQueueable) {
 			c.JSON(http.StatusConflict, models.ErrorResponse{
 				Error: "already_processing", Message: "Readable formatting is already in progress.", Code: http.StatusConflict,

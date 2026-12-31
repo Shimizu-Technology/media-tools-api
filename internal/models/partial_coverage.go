@@ -175,12 +175,30 @@ func (a AudioTranscription) partialDisplayTitle() string {
 	return DecoratePartialDisplayTitle(base)
 }
 
+// LegacyFormattingCapSkipMessage replaces obsolete "try again next month"
+// formatting skip notices in API responses without mutating stored rows.
+const LegacyFormattingCapSkipMessage = "Paragraph layout was skipped under an older AI limit. Layout now runs on our server without using your AI allowance, so you can format this transcript now."
+
+// NormalizeLegacyFormattingSkipMessage retires obsolete wait-a-month messages
+// on historical AI-cap-skipped formatting rows while leaving the database untouched.
+func NormalizeLegacyFormattingSkipMessage(status, message string) string {
+	if status != "skipped" {
+		return message
+	}
+	lower := strings.ToLower(strings.TrimSpace(message))
+	if lower == "" || strings.Contains(lower, "monthly ai limit") || strings.Contains(lower, "next month") {
+		return LegacyFormattingCapSkipMessage
+	}
+	return message
+}
+
 // MarshalJSON ensures every serialized AudioTranscription—including detail, list,
 // search, rename, retry, JSON export, and completion webhooks—includes consistent
 // additive coverage and the display-only compatibility title when partial.
 func (a AudioTranscription) MarshalJSON() ([]byte, error) {
 	type audioTranscriptionJSON AudioTranscription
 	out := audioTranscriptionJSON(a)
+	out.FormattingError = NormalizeLegacyFormattingSkipMessage(out.FormattingStatus, out.FormattingError)
 	cov := a.EffectiveCoverage()
 	out.Coverage = &cov
 	if cov.IsPartial {

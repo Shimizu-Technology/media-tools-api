@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/jmoiron/sqlx"
 
@@ -15,6 +16,10 @@ import (
 // ErrJobLeaseLost indicates that a worker no longer owns the active lease for
 // a durable job (due to expiry, reclaim, cancellation, deletion, or completion).
 var ErrJobLeaseLost = errors.New("background job lease is no longer owned")
+
+// ErrAudioFormattingNotActive indicates that the target audio row is no longer
+// eligible for a formatting transition (e.g. deleted, replaced, or already terminal).
+var ErrAudioFormattingNotActive = errors.New("transcript formatting is no longer active")
 
 // JobLease authenticates a single claimed processing attempt. Every claim gets
 // a distinct database-generated lease_token even when the same worker pool
@@ -304,12 +309,12 @@ func (db *DB) CompleteAudioTranscriptionWithSegmentsWithLease(
 			return false, err
 		}
 		_, err = tx.ExecContext(ctx, `
-			INSERT INTO background_jobs (job_type, resource_id, payload)
-			VALUES ('audio_transcript_formatting', $1, $2::jsonb)
+			INSERT INTO background_jobs (job_type, resource_id, payload, priority)
+			VALUES ('audio_transcript_formatting', $1, $2::jsonb, $3)
 			ON CONFLICT (job_type, resource_id)
 				WHERE status IN ('queued', 'running')
-			DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()
-			WHERE background_jobs.status = 'queued'`, audio.ID, payload)
+			DO UPDATE SET payload = EXCLUDED.payload, priority = EXCLUDED.priority, updated_at = NOW()
+			WHERE background_jobs.status = 'queued'`, audio.ID, payload, PriorityAudioTranscriptFormatting)
 		if err != nil {
 			return false, fmt.Errorf("queue transcript formatting: %w", err)
 		}
@@ -424,7 +429,7 @@ func (db *DB) StartAudioTranscriptFormattingWithLease(ctx context.Context, lease
 		WHERE id = $1 AND status = 'completed'
 		  AND formatting_status IN ('pending', 'processing')`, audioID)
 	if err != nil {
-		return false, fmt.Errorf("start transcript formatting: %w", err)
+		return false, fmt.Errorf("start transcript formatting: %w", failureWriteError(err))
 	}
 	rows, err := result.RowsAffected()
 	if err != nil {
@@ -440,12 +445,16 @@ func (db *DB) StartAudioTranscriptFormattingWithLease(ctx context.Context, lease
 }
 
 func (db *DB) CompleteAudioTranscriptFormattingWithLease(ctx context.Context, lease JobLease, audioID, text, model, version string) error {
+	if strings.TrimSpace(text) == "" {
+		return fmt.Errorf("formatted transcript output is empty")
+	}
 	tx, err := db.BeginTxx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := lockJobLeaseTx(ctx, tx, lease, "audio_transcript_formatting", audioID); err != nil {
+	lease.Token, err = lockJobLeaseTx(ctx, tx, lease, "audio_transcript_formatting", audioID)
+	if err != nil {
 		return err
 	}
 	result, err := tx.ExecContext(ctx, `
@@ -459,16 +468,16 @@ func (db *DB) CompleteAudioTranscriptFormattingWithLease(ctx context.Context, le
 		  AND formatting_status IN ('pending', 'processing')`,
 		audioID, text, model, version)
 	if err != nil {
-		return fmt.Errorf("complete transcript formatting: %w", err)
+		return fmt.Errorf("complete transcript formatting: %w", failureWriteError(err))
 	}
 	rows, err := result.RowsAffected()
 	if err != nil {
 		return err
 	}
 	if rows == 0 {
-		return fmt.Errorf("transcript formatting is no longer active")
+		return ErrAudioFormattingNotActive
 	}
-	if err := verifyJobLeaseActiveTx(ctx, tx, lease); err != nil {
+	if err := completeJobLeaseTx(ctx, tx, lease); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -480,7 +489,8 @@ func (db *DB) FailAudioTranscriptFormattingWithLease(ctx context.Context, lease 
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := lockJobLeaseTx(ctx, tx, lease, "audio_transcript_formatting", audioID); err != nil {
+	lease.Token, err = lockJobLeaseTx(ctx, tx, lease, "audio_transcript_formatting", audioID)
+	if err != nil {
 		return err
 	}
 	result, err := tx.ExecContext(ctx, `
@@ -490,16 +500,16 @@ func (db *DB) FailAudioTranscriptFormattingWithLease(ctx context.Context, lease 
 		WHERE id = $1 AND status = 'completed'
 		  AND formatting_status IN ('pending', 'processing')`, audioID, message)
 	if err != nil {
-		return fmt.Errorf("fail transcript formatting: %w", err)
+		return fmt.Errorf("fail transcript formatting: %w", failureWriteError(err))
 	}
 	rows, err := result.RowsAffected()
 	if err != nil {
 		return err
 	}
 	if rows == 0 {
-		return fmt.Errorf("transcript formatting is no longer active")
+		return ErrAudioFormattingNotActive
 	}
-	if err := verifyJobLeaseActiveTx(ctx, tx, lease); err != nil {
+	if err := closeFailedClaim(ctx, tx, lease, message); err != nil {
 		return err
 	}
 	return tx.Commit()

@@ -336,12 +336,15 @@ struct UsageSummaryView: View {
                 fraction: usage.exempt ? nil : fraction(usage.transcriptionSeconds, of: usage.transcriptionLimitSeconds)
             )
             meter(
-                title: "Summaries and chat",
+                title: "Summaries, titles, and chat",
                 detail: usage.exempt
                     ? "\(usage.aiRequests) requests"
                     : "\(usage.aiRequests) of \(usage.aiRequestLimit) requests",
                 fraction: usage.exempt ? nil : fraction(usage.aiRequests, of: usage.aiRequestLimit)
             )
+            Text("Paragraph layout runs on our server and does not use your monthly AI allowance.")
+                .font(.footnote)
+                .foregroundStyle(Theme.textSecondary)
             if !usage.exempt, let resetDate {
                 Text("Resets \(resetDate).")
                     .font(.footnote)

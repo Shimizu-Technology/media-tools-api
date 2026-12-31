@@ -3,12 +3,14 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/summary"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/transcriptformat"
 	"io"
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -149,7 +151,7 @@ func TestFormattingJobsChargeCapAndCannotRequeueWhenCapped(t *testing.T) {
 	if err != nil {
 		t.Fatal("connect local database")
 	}
-	defer db.Close()
+	t.Cleanup(func() { _ = db.Close() })
 	if err = db.RunMigrations("../../../migrations"); err != nil {
 		t.Fatal(err)
 	}
@@ -164,48 +166,62 @@ func TestFormattingJobsChargeCapAndCannotRequeueWhenCapped(t *testing.T) {
 	calls := 0
 	original := http.DefaultTransport
 	http.DefaultTransport = emailTestTransport(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Host != "api.openai.com" {
-			return original.RoundTrip(r)
+		if r.URL.Host == "api.openai.com" || r.URL.Host == "openrouter.ai" {
+			calls++
+			return nil, errors.New("unexpected remote formatting call")
 		}
-		calls++
-		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":"{\"text\":\"Synthetic quota fixture.\"}"}}],"model":"gpt-4.1-mini"}`))}, nil
+		return original.RoundTrip(r)
 	})
 	t.Cleanup(func() { http.DefaultTransport = original })
 	pool := NewPool(1, 10, db, nil, nil)
 	defer pool.cancel()
-	formatter := transcriptformat.New("synthetic-test-key", "")
-	formatter.Policy.Now = func() time.Time { return time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC) }
-	pool.SetTranscriptFormatter(formatter)
+	pool.SetTranscriptFormatter(transcriptformat.New())
+	// Exhaust the monthly AI cap first to prove local formatting still succeeds
+	// with zero remote calls and zero usage change.
+	if _, err = db.ReserveAIRequest(context.Background(), userID); err != nil {
+		t.Fatal(err)
+	}
 	var ids []string
+	t.Cleanup(func() {
+		for _, id := range ids {
+			_, _ = db.Exec(`DELETE FROM background_jobs WHERE resource_id=$1`, id)
+			_, _ = db.Exec(`DELETE FROM audio_transcriptions WHERE id=$1`, id)
+		}
+	})
 	for i := 0; i < 2; i++ {
 		var audioID string
 		if err = db.QueryRow(`INSERT INTO audio_transcriptions(filename,original_name,status,transcript_text,formatting_status,user_id) VALUES('quota.m4a','Quota fixture','completed','Synthetic quota fixture.','pending',$1) RETURNING id`, userID).Scan(&audioID); err != nil {
 			t.Fatal(err)
 		}
 		ids = append(ids, audioID)
-		job := Job{ID: audioID, leaseOwner: uuid.NewString()}
-		if err = db.QueryRow(`INSERT INTO background_jobs(job_type,resource_id,status,attempts,locked_by,lease_expires_at)
-			VALUES('audio_transcript_formatting',$1,'running',1,$2,NOW()+interval '1 minute') RETURNING id,lease_token`, audioID, job.leaseOwner).Scan(&job.QueueID, &job.leaseToken); err != nil {
+		var closed atomic.Bool
+		job := Job{ID: audioID, leaseOwner: uuid.NewString(), alreadyClosed: &closed}
+		if err = db.QueryRow(`INSERT INTO background_jobs(job_type,resource_id,status,attempts,locked_by,lease_expires_at,priority)
+			VALUES('audio_transcript_formatting',$1,'running',1,$2,NOW()+interval '1 minute',3) RETURNING id,lease_token`, audioID, job.leaseOwner).Scan(&job.QueueID, &job.leaseToken); err != nil {
 			t.Fatal(err)
 		}
 		if err = pool.processAudioTranscriptFormatting(job); err != nil {
 			t.Fatal(err)
 		}
-		if err = db.CompleteBackgroundJob(context.Background(), job.QueueID, job.leaseOwner); err != nil {
-			t.Fatal(err)
+		if !closed.Load() {
+			t.Fatalf("expected atomic lease close for formatting job %s", job.QueueID)
+		}
+		var jobStatus string
+		if err = db.QueryRow(`SELECT status FROM background_jobs WHERE id=$1`, job.QueueID).Scan(&jobStatus); err != nil || jobStatus != "completed" {
+			t.Fatalf("formatting job status = %q (err=%v), want completed", jobStatus, err)
 		}
 	}
 	usage, err := db.AccountUsage(context.Background(), userID)
-	if err != nil || usage.AIRequests != 1 || calls != 1 {
-		t.Fatal("formatting bypassed or double charged cap", err)
-	}
-	var status, transcriptionStatus, message string
-	if err = db.QueryRow(`SELECT formatting_status,status,formatting_error_message FROM audio_transcriptions WHERE id=$1`, ids[1]).Scan(&status, &transcriptionStatus, &message); err != nil || status != "skipped" || transcriptionStatus != "completed" || !strings.Contains(message, "monthly AI limit") {
-		t.Fatal("capped formatting did not skip safely", err)
+	if err != nil || usage.AIRequests != 1 || calls != 0 {
+		t.Fatalf("local formatting charged AI quota or made remote calls: usage=%v calls=%d err=%v", usage, calls, err)
 	}
 	for _, id := range ids {
-		if err = db.QueueAudioTranscriptFormatting(context.Background(), id); !database.IsUsageCap(err) {
-			t.Fatal("capped account requeued formatting", err)
+		var status, transcriptionStatus, formatted string
+		if err = db.QueryRow(`SELECT formatting_status,status,formatted_transcript_text FROM audio_transcriptions WHERE id=$1`, id).Scan(&status, &transcriptionStatus, &formatted); err != nil || status != "completed" || transcriptionStatus != "completed" || formatted != "Synthetic quota fixture." {
+			t.Fatalf("local formatting did not complete cleanly at AI cap: status=%q tx=%q formatted=%q err=%v", status, transcriptionStatus, formatted, err)
+		}
+		if err = db.QueueAudioTranscriptFormatting(context.Background(), id); err != nil {
+			t.Fatalf("local formatting requeue at AI cap failed: %v", err)
 		}
 	}
 }

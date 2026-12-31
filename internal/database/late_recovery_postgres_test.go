@@ -72,6 +72,7 @@ func TestSupersededFormatterCannotPublish(t *testing.T) {
 	t.Setenv("AUTOMATIC_AUDIO_ENRICHMENT_ENABLED", "false")
 	owner := createPasswordTestUser(t, db)
 	id := insertTestAudio(t, db, "completed")
+	cleanupLeaseFixture(t, db, "DELETE FROM background_jobs WHERE resource_id=$1", id)
 	if _, err := db.ExecContext(ctx, "UPDATE audio_transcriptions SET user_id=$2,transcript_text='old',formatting_status='pending' WHERE id=$1", id, owner); err != nil {
 		t.Fatal(err)
 	}

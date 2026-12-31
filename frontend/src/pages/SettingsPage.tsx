@@ -200,7 +200,7 @@ function AIProcessingSection() {
     <SettingsCard
       title="Third-party AI processing"
       description={<>
-        {hasConsent ? 'Allowed for this account. Revoking stops future transcription, formatting, summary, and chat requests.' : 'Not allowed. Media Tools asks before sharing content with OpenAI, OpenRouter, or a selected model provider.'}{' '}
+        {hasConsent ? 'Allowed for this account. Revoking stops future transcription, formatting, summary, and chat requests on this device. Paragraph layout runs on our server without sending text to an AI provider.' : 'Not allowed. Media Tools asks before sharing content with OpenAI, OpenRouter, or a selected model provider. Paragraph layout runs on our server without sending text to an AI provider.'}{' '}
         <a href="/privacy#ai-processing" className="font-semibold text-accent-text underline">AI and privacy details</a>
       </>}
       action={hasConsent ? <Button variant="danger-plain" onClick={revokeConsent}>Revoke permission</Button> : <Button onClick={() => void requestConsent()}>Review and allow</Button>}

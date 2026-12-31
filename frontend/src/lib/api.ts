@@ -293,7 +293,7 @@ export interface AudioTranscription {
   language: string;
   transcript_text: string;
   formatted_transcript_text: string;
-  formatting_status: 'none' | 'pending' | 'processing' | 'completed' | 'failed';
+  formatting_status: 'none' | 'pending' | 'processing' | 'completed' | 'failed' | 'skipped';
   formatting_model?: string;
   formatting_version?: string;
   formatting_error_message?: string;

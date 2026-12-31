@@ -9,8 +9,10 @@ import (
 func TestPipelineFailureAndExpiredLeaseAreBounded(t *testing.T) {
 	db := openPostgresIntegrationDB(t)
 	ctx := context.Background()
+	deferOtherFixtureJobs(t, db)
 	for _, expired := range []bool{false, true} {
 		id := insertTestAudio(t, db, "completed")
+		cleanupLeaseFixture(t, db, `DELETE FROM background_jobs WHERE resource_id=$1`, id)
 		if _, err := db.ExecContext(ctx, `UPDATE audio_transcriptions SET status='pending', transcript_text='Previous speech', summary_text='Previous summary' WHERE id=$1`, id); err != nil {
 			t.Fatal(err)
 		}
@@ -23,8 +25,18 @@ func TestPipelineFailureAndExpiredLeaseAreBounded(t *testing.T) {
 			t.Fatal(err)
 		}
 		if expired {
-			if _, err := db.ClaimBackgroundJob(ctx, "replacement", time.Minute); err != nil {
+			claimed, err := db.ClaimBackgroundJob(ctx, "replacement", time.Minute)
+			if err != nil {
 				t.Fatal(err)
+			}
+			if claimed != nil {
+				if err := db.CompleteBackgroundJobWithLease(ctx, JobLease{
+					JobID: claimed.ID,
+					Owner: *claimed.LockedBy,
+					Token: *claimed.LeaseToken,
+				}); err != nil {
+					t.Fatal(err)
+				}
 			}
 		} else {
 			if err := db.FailBackgroundJob(ctx, jobID, "pipeline-test", "simulated panic or read failure"); err != nil {

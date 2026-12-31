@@ -198,19 +198,20 @@ reservations make retries and restarts idempotent. Deleting media does not refun
 processed minutes. Usage includes queued reservations, so it may fall after a
 provisional item fails or its actual duration proves shorter.
 
-Summaries, chat, automatic titles/summaries and readability formatting share a
-separate monthly AI request cap. HTTP errors refund a reservation only when no
-provider call occurred. Provider transport failures, malformed output, citation
-validation failures and post-call database failures stay charged. Accepted
-asynchronous summaries retain their reservation. Manual formatting is checked at
-HTTP admission and charged by its durable worker, exactly as automatic formatting
-is. Each automatic title, summary and formatting operation reserves a request
-before its provider call. Durable job/operation keys prevent double charges on
-restart. Capped enrichment ends with `summary_status` or `formatting_status` set
-to `skipped` and a clear limit message; the transcription remains `completed`.
-Formatting requeue checks the cap at the database boundary as well as over HTTP.
-Workers initialize missing policies from the server defaults and exact owner
-configuration, so pre-rollout queued enrichment also counts.
+Summaries, chat, and automatic titles/summaries share a separate monthly AI
+request cap. HTTP errors refund a reservation only when no provider call
+occurred. Provider transport failures, malformed output, citation validation
+failures and post-call database failures stay charged. Accepted asynchronous
+summaries retain their reservation. Each automatic title and summary operation
+reserves a request before its provider call. Durable job/operation keys prevent
+double charges on restart. Capped automatic summaries end with `summary_status`
+set to `skipped` and a clear limit message; the transcription remains
+`completed`. Workers initialize missing policies from the server defaults and
+exact owner configuration, so pre-rollout queued enrichment also counts.
+Readable paragraph layout runs deterministically on our server without making
+remote AI calls or consuming the monthly AI cap; older items previously marked
+`formatting_status = skipped` can be explicitly retried at any time, including
+at the monthly AI limit, with no silent backfill.
 
 All client-supplied `model` overrides are allowlisted server-side and checked
 against active model retirement cutoffs before provider dispatch. Omit `model`

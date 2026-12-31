@@ -85,20 +85,22 @@ export function PrivacyPage() {
               Media Tools asks for your explicit permission before it first sends
               your content to a third-party AI service. Declining leaves recording,
               local recovery, library browsing, playback, export, and non-AI text
-              extraction available, but transcription, readable formatting,
-              AI summaries, and AI chat will not run.
+              extraction available, and blocks new transcription, formatting,
+              AI summary, and AI chat requests on that device. Readable paragraph
+              layout itself runs deterministically on our server without sending
+              text to any AI provider.
             </p>
             <ul className="list-disc space-y-2 pl-5">
               <li>
                 <strong style={{ color: 'var(--color-text)' }}>OpenAI</strong> receives
                 audio segments for speech-to-text transcription. If OpenRouter is
                 unavailable, OpenAI may also receive transcript or document text
-                and chat prompts as a fallback for summaries, formatting, or answers.
+                and chat prompts as a fallback for summaries, titles, or answers.
               </li>
               <li>
                 <strong style={{ color: 'var(--color-text)' }}>OpenRouter and the model provider it selects</strong> receive
                 transcript or document text, relevant source excerpts, and your chat
-                prompts to produce readable formatting, summaries, citations, and answers.
+                prompts to produce summaries, titles, citations, and answers.
                 Media Tools requires OpenRouter to route these requests only to
                 zero-data-retention endpoints and denies provider data collection.
               </li>
@@ -147,7 +149,7 @@ export function PrivacyPage() {
             </li>
             <li>
               <strong style={{ color: 'var(--color-text)' }}>OpenRouter</strong> —
-              Zero-data-retention routing for AI chat, summaries, and readable formatting.{' '}
+              Zero-data-retention routing for AI chat, summaries, and titles.{' '}
               <a href="https://openrouter.ai/privacy" className="underline" style={{ color: 'var(--color-accent-text)' }}>
                 Privacy policy
               </a>

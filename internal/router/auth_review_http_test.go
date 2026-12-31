@@ -214,7 +214,13 @@ func TestAuthHTTPPaidMalformedChatStaysChargedAndModelsAreRestricted(t *testing.
 	if err != nil || usage.AIRequests != 2 {
 		t.Fatal("paid parse failure refunded", err)
 	}
-	f.request("POST", "/api/v1/audio/transcriptions/"+audioID+"/format", gin.H{}, pair.AccessToken, 422)
+	// Local deterministic formatting remains available at the monthly AI cap
+	// without consuming AI quota or calling any remote provider.
+	f.request("POST", "/api/v1/audio/transcriptions/"+audioID+"/format", gin.H{}, pair.AccessToken, 202)
+	usageAfterFormat, err := f.db.AccountUsage(context.Background(), pair.UserID)
+	if err != nil || usageAfterFormat.AIRequests != 2 {
+		t.Fatalf("local format changed AI usage: got %v err=%v", usageAfterFormat, err)
+	}
 }
 
 func TestAuthHTTPOwnerModelBypassUsesExactIdentity(t *testing.T) {
