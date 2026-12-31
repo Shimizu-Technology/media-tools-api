@@ -1,0 +1,42 @@
+{
+  "sample": "C2",
+  "checked": true,
+  "checked_by": "synthetic-fixture",
+  "duration_sec": 2400,
+  "speakers": 2,
+  "excerpts": [
+    {
+      "start": 12,
+      "end": 32,
+      "text": "Quick check in on the app release, Ken owns the store listing.",
+      "speaker": "S1"
+    },
+    {
+      "start": 32,
+      "end": 50,
+      "text": "I can finish the listing by the 21st if the screenshots are ready.",
+      "speaker": "S2"
+    }
+  ],
+  "entities": [
+    {
+      "text": "Ken",
+      "critical": false
+    },
+    {
+      "text": "21st",
+      "critical": true
+    }
+  ],
+  "silence": null,
+  "anchors": [
+    {
+      "word": "release",
+      "time": 22
+    },
+    {
+      "word": "the",
+      "time": 40.31
+    }
+  ]
+}

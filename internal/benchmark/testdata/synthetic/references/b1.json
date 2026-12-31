@@ -1,0 +1,62 @@
+{
+  "sample": "B1",
+  "checked": true,
+  "checked_by": "synthetic-fixture",
+  "duration_sec": 1800,
+  "speakers": 1,
+  "excerpts": [
+    {
+      "start": 5,
+      "end": 30,
+      "text": "Good morning everyone, this is the weekly planning recording for the river cleanup.",
+      "speaker": "S1"
+    },
+    {
+      "start": 900,
+      "end": 930,
+      "text": "After the break we restart with the volunteer list, which now has 42 names.",
+      "speaker": "S1"
+    },
+    {
+      "start": 1750,
+      "end": 1790,
+      "text": "To wrap up, the next session is on the 14th at the Tamuning community center.",
+      "speaker": "S1"
+    }
+  ],
+  "entities": [
+    {
+      "text": "42",
+      "critical": true
+    },
+    {
+      "text": "14th",
+      "critical": true
+    },
+    {
+      "text": "Tamuning",
+      "critical": false
+    }
+  ],
+  "silence": [
+    {
+      "start": 600,
+      "end": 660,
+      "reason": "checked silence control"
+    }
+  ],
+  "anchors": [
+    {
+      "word": "weekly",
+      "time": 16.54
+    },
+    {
+      "word": "volunteer",
+      "time": 915
+    },
+    {
+      "word": "on",
+      "time": 1768.67
+    }
+  ]
+}

@@ -1,0 +1,136 @@
+{
+  "status": "completed",
+  "actual_model": "synthetic-speech-large",
+  "actual_version": "2026-11-01",
+  "elapsed_ms": 42000,
+  "cost_micro_usd": 150000,
+  "segments": [
+    {
+      "start": 3,
+      "end": 28,
+      "text": "This is the second planning recording and it starts with the equipment budget.",
+      "speaker": "spk_0",
+      "words": [
+        {
+          "w": "This",
+          "start": 3,
+          "end": 4.92
+        },
+        {
+          "w": "is",
+          "start": 4.92,
+          "end": 6.85
+        },
+        {
+          "w": "the",
+          "start": 6.85,
+          "end": 8.77
+        },
+        {
+          "w": "second",
+          "start": 8.77,
+          "end": 10.69
+        },
+        {
+          "w": "planning",
+          "start": 10.69,
+          "end": 12.62
+        },
+        {
+          "w": "recording",
+          "start": 12.62,
+          "end": 14.54
+        },
+        {
+          "w": "and",
+          "start": 14.54,
+          "end": 16.46
+        },
+        {
+          "w": "it",
+          "start": 16.46,
+          "end": 18.38
+        },
+        {
+          "w": "starts",
+          "start": 18.38,
+          "end": 20.31
+        },
+        {
+          "w": "with",
+          "start": 20.31,
+          "end": 22.23
+        },
+        {
+          "w": "the",
+          "start": 22.23,
+          "end": 24.15
+        },
+        {
+          "w": "equipment",
+          "start": 24.15,
+          "end": 26.08
+        },
+        {
+          "w": "budget.",
+          "start": 26.08,
+          "end": 28
+        }
+      ]
+    },
+    {
+      "start": 1450,
+      "end": 1480,
+      "text": "Final reminder, the equipment order closes on the 9th.",
+      "speaker": "spk_0",
+      "words": [
+        {
+          "w": "Final",
+          "start": 1450,
+          "end": 1453.33
+        },
+        {
+          "w": "reminder,",
+          "start": 1453.33,
+          "end": 1456.67
+        },
+        {
+          "w": "the",
+          "start": 1456.67,
+          "end": 1460
+        },
+        {
+          "w": "equipment",
+          "start": 1460,
+          "end": 1463.33
+        },
+        {
+          "w": "order",
+          "start": 1463.33,
+          "end": 1466.67
+        },
+        {
+          "w": "closes",
+          "start": 1466.67,
+          "end": 1470
+        },
+        {
+          "w": "on",
+          "start": 1470,
+          "end": 1473.33
+        },
+        {
+          "w": "the",
+          "start": 1473.33,
+          "end": 1476.67
+        },
+        {
+          "w": "9th.",
+          "start": 1476.67,
+          "end": 1480
+        }
+      ]
+    }
+  ],
+  "gaps": null
+}

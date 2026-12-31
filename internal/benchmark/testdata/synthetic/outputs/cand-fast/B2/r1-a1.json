@@ -1,0 +1,20 @@
+{
+  "status": "completed",
+  "actual_model": "synthetic-speech-small",
+  "actual_version": "2026-10-15",
+  "elapsed_ms": 21000,
+  "cost_micro_usd": 107500,
+  "segments": [
+    {
+      "start": 3,
+      "end": 28,
+      "text": "This is the second planning recording and it starts with the equipment budget."
+    },
+    {
+      "start": 1450,
+      "end": 1480,
+      "text": "Final reminder, the equipment order closes on the 9th."
+    }
+  ],
+  "gaps": null
+}

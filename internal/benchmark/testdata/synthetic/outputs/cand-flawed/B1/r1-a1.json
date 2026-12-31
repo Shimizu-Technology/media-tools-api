@@ -1,0 +1,22 @@
+{
+  "status": "completed",
+  "actual_model": "synthetic-speech-legacy",
+  "actual_version": "2025-06-01",
+  "elapsed_ms": 96000,
+  "cost_micro_usd": 75000,
+  "segments": [
+    {
+      "start": 5,
+      "end": 30,
+      "text": "Good morning everyone, this is the weekly planning recording for the river cleanup.",
+      "speaker": "spk_0"
+    },
+    {
+      "start": 1750,
+      "end": 1790,
+      "text": "To wrap up, the next session is on the 14th at the Tamuning community center.",
+      "speaker": "spk_0"
+    }
+  ],
+  "gaps": null
+}

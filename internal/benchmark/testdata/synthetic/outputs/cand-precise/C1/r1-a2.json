@@ -1,0 +1,282 @@
+{
+  "status": "completed",
+  "actual_model": "synthetic-speech-large",
+  "actual_version": "2026-11-01",
+  "elapsed_ms": 96000,
+  "cost_micro_usd": 360000,
+  "segments": [
+    {
+      "start": 10,
+      "end": 30,
+      "text": "Let's start with the grant report, Maria can you take the draft?",
+      "speaker": "spk_0",
+      "words": [
+        {
+          "w": "Let's",
+          "start": 10,
+          "end": 11.67
+        },
+        {
+          "w": "start",
+          "start": 11.67,
+          "end": 13.33
+        },
+        {
+          "w": "with",
+          "start": 13.33,
+          "end": 15
+        },
+        {
+          "w": "the",
+          "start": 15,
+          "end": 16.67
+        },
+        {
+          "w": "grant",
+          "start": 16.67,
+          "end": 18.33
+        },
+        {
+          "w": "report,",
+          "start": 18.33,
+          "end": 20
+        },
+        {
+          "w": "Maria",
+          "start": 20,
+          "end": 21.67
+        },
+        {
+          "w": "can",
+          "start": 21.67,
+          "end": 23.33
+        },
+        {
+          "w": "you",
+          "start": 23.33,
+          "end": 25
+        },
+        {
+          "w": "take",
+          "start": 25,
+          "end": 26.67
+        },
+        {
+          "w": "the",
+          "start": 26.67,
+          "end": 28.33
+        },
+        {
+          "w": "draft?",
+          "start": 28.33,
+          "end": 30
+        }
+      ]
+    },
+    {
+      "start": 30,
+      "end": 45,
+      "text": "Yes, I will send the draft by March 3.",
+      "speaker": "spk_1",
+      "words": [
+        {
+          "w": "Yes,",
+          "start": 30,
+          "end": 31.67
+        },
+        {
+          "w": "I",
+          "start": 31.67,
+          "end": 33.33
+        },
+        {
+          "w": "will",
+          "start": 33.33,
+          "end": 35
+        },
+        {
+          "w": "send",
+          "start": 35,
+          "end": 36.67
+        },
+        {
+          "w": "the",
+          "start": 36.67,
+          "end": 38.33
+        },
+        {
+          "w": "draft",
+          "start": 38.33,
+          "end": 40
+        },
+        {
+          "w": "by",
+          "start": 40,
+          "end": 41.67
+        },
+        {
+          "w": "March",
+          "start": 41.67,
+          "end": 43.33
+        },
+        {
+          "w": "3.",
+          "start": 43.33,
+          "end": 45
+        }
+      ]
+    },
+    {
+      "start": 1800,
+      "end": 1830,
+      "text": "The second item is the 1,500 dollar printer quote from the Dededo shop.",
+      "speaker": "spk_0",
+      "words": [
+        {
+          "w": "The",
+          "start": 1800,
+          "end": 1802.31
+        },
+        {
+          "w": "second",
+          "start": 1802.31,
+          "end": 1804.62
+        },
+        {
+          "w": "item",
+          "start": 1804.62,
+          "end": 1806.92
+        },
+        {
+          "w": "is",
+          "start": 1806.92,
+          "end": 1809.23
+        },
+        {
+          "w": "the",
+          "start": 1809.23,
+          "end": 1811.54
+        },
+        {
+          "w": "1,500",
+          "start": 1811.54,
+          "end": 1813.85
+        },
+        {
+          "w": "dollar",
+          "start": 1813.85,
+          "end": 1816.15
+        },
+        {
+          "w": "printer",
+          "start": 1816.15,
+          "end": 1818.46
+        },
+        {
+          "w": "quote",
+          "start": 1818.46,
+          "end": 1820.77
+        },
+        {
+          "w": "from",
+          "start": 1820.77,
+          "end": 1823.08
+        },
+        {
+          "w": "the",
+          "start": 1823.08,
+          "end": 1825.38
+        },
+        {
+          "w": "Dededo",
+          "start": 1825.38,
+          "end": 1827.69
+        },
+        {
+          "w": "shop.",
+          "start": 1827.69,
+          "end": 1830
+        }
+      ]
+    },
+    {
+      "start": 3500,
+      "end": 3530,
+      "text": "So the action items are the grant draft and the printer decision next week.",
+      "speaker": "spk_1",
+      "words": [
+        {
+          "w": "So",
+          "start": 3500,
+          "end": 3502.14
+        },
+        {
+          "w": "the",
+          "start": 3502.14,
+          "end": 3504.29
+        },
+        {
+          "w": "action",
+          "start": 3504.29,
+          "end": 3506.43
+        },
+        {
+          "w": "items",
+          "start": 3506.43,
+          "end": 3508.57
+        },
+        {
+          "w": "are",
+          "start": 3508.57,
+          "end": 3510.71
+        },
+        {
+          "w": "the",
+          "start": 3510.71,
+          "end": 3512.86
+        },
+        {
+          "w": "grant",
+          "start": 3512.86,
+          "end": 3515
+        },
+        {
+          "w": "draft",
+          "start": 3515,
+          "end": 3517.14
+        },
+        {
+          "w": "and",
+          "start": 3517.14,
+          "end": 3519.29
+        },
+        {
+          "w": "the",
+          "start": 3519.29,
+          "end": 3521.43
+        },
+        {
+          "w": "printer",
+          "start": 3521.43,
+          "end": 3523.57
+        },
+        {
+          "w": "decision",
+          "start": 3523.57,
+          "end": 3525.71
+        },
+        {
+          "w": "next",
+          "start": 3525.71,
+          "end": 3527.86
+        },
+        {
+          "w": "week.",
+          "start": 3527.86,
+          "end": 3530
+        }
+      ]
+    }
+  ],
+  "gaps": null
+}

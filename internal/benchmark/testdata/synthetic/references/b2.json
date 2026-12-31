@@ -1,0 +1,44 @@
+{
+  "sample": "B2",
+  "checked": true,
+  "checked_by": "synthetic-fixture",
+  "duration_sec": 1500,
+  "speakers": 1,
+  "excerpts": [
+    {
+      "start": 3,
+      "end": 28,
+      "text": "This is the second planning recording and it starts with the equipment budget.",
+      "speaker": "S1"
+    },
+    {
+      "start": 1450,
+      "end": 1480,
+      "text": "Final reminder, the equipment order closes on the 9th.",
+      "speaker": "S1"
+    }
+  ],
+  "entities": [
+    {
+      "text": "9th",
+      "critical": true
+    }
+  ],
+  "silence": [
+    {
+      "start": 700,
+      "end": 760,
+      "reason": "checked silence control"
+    }
+  ],
+  "anchors": [
+    {
+      "word": "and",
+      "time": 14.54
+    },
+    {
+      "word": "order",
+      "time": 1463.33
+    }
+  ]
+}

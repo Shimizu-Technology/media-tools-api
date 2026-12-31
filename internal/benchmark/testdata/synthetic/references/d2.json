@@ -1,0 +1,32 @@
+{
+  "sample": "D2",
+  "checked": true,
+  "checked_by": "synthetic-fixture",
+  "duration_sec": 240,
+  "speakers": 1,
+  "excerpts": [
+    {
+      "start": 30,
+      "end": 55,
+      "text": "Windy outside the Yigo office, the generator test passed at 4 o'clock.",
+      "speaker": "S1"
+    }
+  ],
+  "entities": [
+    {
+      "text": "Yigo",
+      "critical": false
+    },
+    {
+      "text": "4",
+      "critical": true
+    }
+  ],
+  "silence": null,
+  "anchors": [
+    {
+      "word": "generator",
+      "time": 42.5
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "status": "completed",
+  "actual_model": "synthetic-speech-small",
+  "actual_version": "2026-10-15",
+  "elapsed_ms": 48000,
+  "cost_micro_usd": 258000,
+  "segments": [
+    {
+      "start": 10,
+      "end": 30,
+      "text": "Let's start with the grant report, Maria can you take the draft?"
+    },
+    {
+      "start": 30,
+      "end": 45,
+      "text": "Yes, I will send the draft by March 3."
+    },
+    {
+      "start": 1800,
+      "end": 1830,
+      "text": "The second item is the 1,800 dollar printer quote from the Dededo shop."
+    },
+    {
+      "start": 3500,
+      "end": 3530,
+      "text": "So the action items are the grant draft and the printer decision next week."
+    }
+  ],
+  "gaps": null
+}
