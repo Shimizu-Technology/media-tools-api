@@ -40,6 +40,9 @@ func (p *Pool) ConfigureUsage(defaults database.UsageDefaults) { p.usageDefaults
 
 // Confirm the admission reservation once across parallel evidence batches.
 func (p *Pool) withSummarySlot(ctx context.Context, job Job) context.Context {
+	if job.QueueID == "" {
+		return ctx
+	}
 	return modelpolicy.WithReservation(ctx, func(ctx context.Context) error {
 		return p.db.ConsumeSummarySlotWithLease(ctx, job.lease())
 	})

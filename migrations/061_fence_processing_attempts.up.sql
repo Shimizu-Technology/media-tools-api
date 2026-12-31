@@ -7,10 +7,16 @@ ALTER TABLE background_jobs
     ADD COLUMN IF NOT EXISTS lease_token UUID,
     ADD COLUMN IF NOT EXISTS revoked_lease_token UUID;
 
--- Stop followed by an explicit retry creates a different job for the same
--- recording. Tie any final pre-dispatch refund to the original charge.
+-- Track overlapping pre-dispatch reservation attempts on durable usage rows.
+-- A charge is released only if it was not already settled by a prior/unknown
+-- dispatch and every overlapping attempt explicitly refused before dispatch.
 ALTER TABLE account_transcription_usage
-    ADD COLUMN IF NOT EXISTS refund_token UUID;
+    ADD COLUMN IF NOT EXISTS pending_attempt_tokens UUID[] NOT NULL DEFAULT '{}',
+    ADD COLUMN IF NOT EXISTS dispatch_settled BOOLEAN NOT NULL DEFAULT TRUE;
+
+ALTER TABLE account_ai_request_reservations
+    ADD COLUMN IF NOT EXISTS pending_attempt_tokens UUID[] NOT NULL DEFAULT '{}',
+    ADD COLUMN IF NOT EXISTS dispatch_settled BOOLEAN NOT NULL DEFAULT TRUE;
 
 UPDATE background_jobs
 SET lease_token = gen_random_uuid(), started_at = COALESCE(started_at, locked_at, updated_at)

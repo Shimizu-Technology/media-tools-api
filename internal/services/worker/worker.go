@@ -174,24 +174,26 @@ type chunkTranscription struct {
 
 // SummaryPayload is the data needed for a summary generation job.
 type SummaryPayload struct {
-	PendingUsage json.RawMessage `json:"pending_usage,omitempty"`
-	TranscriptID string          `json:"transcript_id"`
-	Model        string          `json:"model"`
-	Length       string          `json:"length"`
-	Style        string          `json:"style"`
-	ContentType  string          `json:"content_type"`
-	SummaryID    string          `json:"summary_id"`
+	PendingUsage  json.RawMessage `json:"pending_usage,omitempty"`
+	UsageDispatch json.RawMessage `json:"usage_dispatch,omitempty"`
+	TranscriptID  string          `json:"transcript_id"`
+	Model         string          `json:"model"`
+	Length        string          `json:"length"`
+	Style         string          `json:"style"`
+	ContentType   string          `json:"content_type"`
+	SummaryID     string          `json:"summary_id"`
 }
 
 type AudioSummaryPayload struct {
-	PendingUsage json.RawMessage `json:"pending_usage,omitempty"`
-	Automatic    bool            `json:"automatic,omitempty"`
-	TitleSource  string          `json:"title_source,omitempty"`
-	TitleOnly    bool            `json:"title_only,omitempty"`
-	AudioID      string          `json:"audio_id"`
-	Model        string          `json:"model"`
-	Length       string          `json:"length"`
-	ContentType  string          `json:"content_type"`
+	PendingUsage  json.RawMessage `json:"pending_usage,omitempty"`
+	UsageDispatch json.RawMessage `json:"usage_dispatch,omitempty"`
+	Automatic     bool            `json:"automatic,omitempty"`
+	TitleSource   string          `json:"title_source,omitempty"`
+	TitleOnly     bool            `json:"title_only,omitempty"`
+	AudioID       string          `json:"audio_id"`
+	Model         string          `json:"model"`
+	Length        string          `json:"length"`
+	ContentType   string          `json:"content_type"`
 }
 
 // AudioPayload is the data needed for an audio transcription job.
@@ -1291,7 +1293,7 @@ func (p *Pool) processSummary(job Job) error {
 		return fmt.Errorf("load transcript evidence: %w", err)
 	}
 	dispatchCtx := ctx
-	if len(payload.PendingUsage) > 0 {
+	if len(payload.PendingUsage) > 0 || len(payload.UsageDispatch) > 0 {
 		dispatchCtx = p.withSummarySlot(ctx, job)
 	}
 	result, err := p.summarizer.SummarizeEvidence(
@@ -1449,7 +1451,7 @@ func (p *Pool) processAudioSummary(job Job) (retErr error) {
 	}
 	evidence := evidenceservice.ToSummarySegments(segments, at.OriginalName)
 	dispatchCtx := ctx
-	if len(payload.PendingUsage) > 0 {
+	if len(payload.PendingUsage) > 0 || len(payload.UsageDispatch) > 0 {
 		dispatchCtx = p.withSummarySlot(ctx, job)
 	} else if payload.Automatic {
 		dispatchCtx = p.withJobUsage(ctx, job, at.UserID, at.APIKeyID, "summary")

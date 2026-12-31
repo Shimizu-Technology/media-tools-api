@@ -56,21 +56,19 @@ func lockUsageClaim(ctx context.Context, tx *sqlx.Tx, refund bool) error {
 	return err
 }
 
-func (db *DB) refundClaimUsage(ctx context.Context, account, query string, args ...any) error {
+// Serialize refusal cleanup with reservations through the account policy row.
+// Refusal only removes the calling attempt's own unique token and releases the
+// ledger entry once no other pending or settled attempt remains.
+func (db *DB) withAccountUsageTx(ctx context.Context, account string, fn func(*sqlx.Tx) error) error {
 	tx, err := db.BeginTxx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if err := lockUsageClaim(ctx, tx, true); err != nil {
-		return err
-	}
-	// A retry can use a different job for the same recording. Serialize
-	// refunds with reserve_transcription_usage before it reads prior usage.
 	if _, err := tx.ExecContext(ctx, `SELECT 1 FROM account_usage_policies WHERE user_id=$1 FOR UPDATE`, account); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, query, append([]any{account}, args...)...); err != nil {
+	if err := fn(tx); err != nil {
 		return err
 	}
 	return tx.Commit()

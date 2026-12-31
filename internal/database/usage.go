@@ -7,6 +7,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jmoiron/sqlx"
 
@@ -175,24 +176,61 @@ func (db *DB) applyDuration(ctx context.Context, userID, apiKeyID *string, resou
 	if preview {
 		return tx.Rollback()
 	}
-	// A retry may reuse this exact duration under another job ID. Rotate
-	// ownership even when the amount is unchanged, before releasing the
-	// account lock. An older refusal must not erase the retry's charge.
-	var refundToken string
-	if err := tx.GetContext(ctx, &refundToken, `UPDATE account_transcription_usage SET refund_token=gen_random_uuid()
-		WHERE user_id=$1 AND resource_id=$2 AND month=$3 RETURNING refund_token`, account, resourceID, month); err != nil {
-		return err
-	}
+	// Track every overlapping pre-dispatch attempt on this resource+month row.
+	// A charge is released only if this row was created by tracked attempts
+	// (dispatch_settled=false) and every overlapping attempt reports refusal.
+	// Pre-existing/legacy rows default to dispatch_settled=true and are
+	// preserved conservatively.
+	attemptToken := uuid.NewString()
 	if !paid {
-		modelpolicy.OnRefusal(ctx, func(cleanup context.Context) error {
-			return db.refundClaimUsage(cleanup, account, `WITH released AS (
-                DELETE FROM account_transcription_usage WHERE user_id=$1 AND resource_id=$2 AND month=$3 AND seconds=$4 AND NOT provisional AND refund_token=$5::uuid
-                RETURNING user_id,month,seconds)
-                UPDATE account_monthly_usage m SET transcription_seconds=m.transcription_seconds-r.seconds
-                FROM released r WHERE m.user_id=r.user_id AND m.month=r.month`, resourceID, month, amount, refundToken)
-		})
+		if _, err := tx.ExecContext(ctx, `UPDATE account_transcription_usage
+			SET dispatch_settled=FALSE, pending_attempt_tokens=ARRAY[$4::uuid]
+			WHERE user_id=$1 AND resource_id=$2 AND month=$3 AND NOT provisional`, account, resourceID, month, attemptToken); err != nil {
+			return err
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, `UPDATE account_transcription_usage
+			SET pending_attempt_tokens=array_append(pending_attempt_tokens, $4::uuid)
+			WHERE user_id=$1 AND resource_id=$2 AND month=$3 AND NOT provisional`, account, resourceID, month, attemptToken); err != nil {
+			return err
+		}
 	}
+	modelpolicy.OnRefusal(ctx, func(cleanup context.Context) error {
+		return db.refuseTranscriptionAttempt(cleanup, account, resourceID, month, attemptToken)
+	})
 	return commitUsage(ctx, tx)
+}
+
+func (db *DB) refuseTranscriptionAttempt(ctx context.Context, account, resourceID string, month time.Time, attemptToken string) error {
+	return db.withAccountUsageTx(ctx, account, func(tx *sqlx.Tx) error {
+		var settled bool
+		var remaining int
+		err := tx.QueryRowContext(ctx, `UPDATE account_transcription_usage
+			SET pending_attempt_tokens=array_remove(pending_attempt_tokens, $4::uuid)
+			WHERE user_id=$1 AND resource_id=$2 AND month=$3 AND NOT provisional
+			  AND $4::uuid = ANY(pending_attempt_tokens)
+			RETURNING dispatch_settled, cardinality(pending_attempt_tokens)`, account, resourceID, month, attemptToken).Scan(&settled, &remaining)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if settled || remaining > 0 {
+			return nil
+		}
+		_, err = tx.ExecContext(ctx, `WITH released AS (
+			DELETE FROM account_transcription_usage
+			WHERE user_id=$1 AND resource_id=$2 AND month=$3 AND NOT provisional
+			  AND NOT dispatch_settled AND cardinality(pending_attempt_tokens)=0
+			RETURNING user_id, month, seconds
+		)
+		UPDATE account_monthly_usage m
+		SET transcription_seconds=GREATEST(m.transcription_seconds-r.seconds, 0)
+		FROM released r
+		WHERE m.user_id=r.user_id AND m.month=r.month`, account, resourceID, month)
+		return err
+	})
 }
 
 // CreateBatchWithTranscripts makes the whole admission atomic. A quota failure
@@ -269,19 +307,33 @@ func (db *DB) ReserveAutomaticAIRequest(ctx context.Context, userID, apiKeyID *s
 	if exempt {
 		return nil
 	}
+	attemptToken := uuid.NewString()
 	var month time.Time
-	err = tx.QueryRowContext(ctx, `INSERT INTO account_ai_request_reservations(user_id,reservation_key,month)
- VALUES($1,$2,date_trunc('month',NOW() AT TIME ZONE 'UTC')::date)
- ON CONFLICT DO NOTHING RETURNING month`, account, key).Scan(&month)
+	err = tx.QueryRowContext(ctx, `INSERT INTO account_ai_request_reservations(user_id,reservation_key,month,pending_attempt_tokens,dispatch_settled)
+ VALUES($1,$2,date_trunc('month',NOW() AT TIME ZONE 'UTC')::date,ARRAY[$3::uuid],FALSE)
+ ON CONFLICT DO NOTHING RETURNING month`, account, key, attemptToken).Scan(&month)
 	if errors.Is(err, sql.ErrNoRows) {
-		// Reusing a prior charge also authorizes a provider attempt.
-		return lockUsageClaim(ctx, tx, false)
+		// Another attempt already reserved this key in the current UTC month.
+		// Record our attempt token without altering dispatch_settled so a prior
+		// or unknown dispatch is preserved, while overlapping refusals release
+		// the single charge once every attempt refuses.
+		if err := tx.QueryRowContext(ctx, `UPDATE account_ai_request_reservations
+			SET pending_attempt_tokens=array_append(pending_attempt_tokens, $3::uuid)
+			WHERE user_id=$1 AND reservation_key=$2
+			  AND month=date_trunc('month',NOW() AT TIME ZONE 'UTC')::date
+			RETURNING month`, account, key, attemptToken).Scan(&month); err != nil {
+			return err
+		}
+		modelpolicy.OnRefusal(ctx, func(cleanup context.Context) error {
+			return db.refuseAutomaticAIRequestAttempt(cleanup, account, key, month, attemptToken)
+		})
+		return commitUsage(ctx, tx)
 	}
 	if err != nil {
 		return err
 	}
 	var count int64
-	err = tx.QueryRowContext(ctx, `INSERT INTO account_monthly_usage(user_id,month,ai_requests) VALUES($1,date_trunc('month',NOW() AT TIME ZONE 'UTC')::date,1) ON CONFLICT(user_id,month) DO UPDATE SET ai_requests=account_monthly_usage.ai_requests+1 WHERE account_monthly_usage.ai_requests<$2 RETURNING ai_requests`, account, limit).Scan(&count)
+	err = tx.QueryRowContext(ctx, `INSERT INTO account_monthly_usage(user_id,month,ai_requests) VALUES($1,$2,1) ON CONFLICT(user_id,month) DO UPDATE SET ai_requests=account_monthly_usage.ai_requests+1 WHERE account_monthly_usage.ai_requests<$3 RETURNING ai_requests`, account, month, limit).Scan(&count)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrMonthlyUsageCap
 	}
@@ -289,10 +341,39 @@ func (db *DB) ReserveAutomaticAIRequest(ctx context.Context, userID, apiKeyID *s
 		return err
 	}
 	modelpolicy.OnRefusal(ctx, func(cleanup context.Context) error {
-		return db.refundClaimUsage(cleanup, account, `WITH released AS (
-            DELETE FROM account_ai_request_reservations WHERE user_id=$1 AND reservation_key=$2 AND month=$3 RETURNING user_id,month)
-            UPDATE account_monthly_usage m SET ai_requests=ai_requests-1
-            FROM released r WHERE m.user_id=r.user_id AND m.month=r.month`, key, month)
+		return db.refuseAutomaticAIRequestAttempt(cleanup, account, key, month, attemptToken)
 	})
 	return commitUsage(ctx, tx)
+}
+
+func (db *DB) refuseAutomaticAIRequestAttempt(ctx context.Context, account, key string, month time.Time, attemptToken string) error {
+	return db.withAccountUsageTx(ctx, account, func(tx *sqlx.Tx) error {
+		var settled bool
+		var remaining int
+		err := tx.QueryRowContext(ctx, `UPDATE account_ai_request_reservations
+			SET pending_attempt_tokens=array_remove(pending_attempt_tokens, $4::uuid)
+			WHERE user_id=$1 AND reservation_key=$2 AND month=$3
+			  AND $4::uuid = ANY(pending_attempt_tokens)
+			RETURNING dispatch_settled, cardinality(pending_attempt_tokens)`, account, key, month, attemptToken).Scan(&settled, &remaining)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if settled || remaining > 0 {
+			return nil
+		}
+		_, err = tx.ExecContext(ctx, `WITH released AS (
+			DELETE FROM account_ai_request_reservations
+			WHERE user_id=$1 AND reservation_key=$2 AND month=$3
+			  AND NOT dispatch_settled AND cardinality(pending_attempt_tokens)=0
+			RETURNING user_id, month
+		)
+		UPDATE account_monthly_usage m
+		SET ai_requests=GREATEST(m.ai_requests-1, 0)
+		FROM released r
+		WHERE m.user_id=r.user_id AND m.month=r.month`, account, key, month)
+		return err
+	})
 }
