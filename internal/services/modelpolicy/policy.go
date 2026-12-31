@@ -8,7 +8,6 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -119,7 +118,6 @@ type dispatchGuardKey struct{}
 
 type reservation struct {
 	once    sync.Once
-	done    atomic.Bool
 	reserve func(context.Context) error
 	err     error
 	undo    func(context.Context) error
@@ -182,44 +180,50 @@ func ReserveForDispatch(ctx context.Context, check func() error) error {
 		return err
 	}
 	guard, _ := ctx.Value(dispatchGuardKey{}).(func(context.Context) error)
-	if guard != nil {
-		if err := guard(ctx); err != nil {
-			return err
-		}
-	}
-	if slot, ok := ctx.Value(reserveKey{}).(*reservation); ok {
-		alreadyReserved := slot.done.Load()
-		first := false
-		slot.once.Do(func() {
-			first = true
-			defer slot.done.Store(true)
-			slot.err = slot.reserve(context.WithValue(ctx, dispatchCheckKey{}, check))
-			if slot.err != nil {
-				return
-			}
-			slot.err = check()
-			if slot.err != nil && slot.undo != nil {
-				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				defer cancel()
-				slot.err = errors.Join(slot.err, slot.undo(cleanup))
-			}
-		})
-		if slot.err != nil {
-			return slot.err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if !first {
-			if err := check(); err != nil {
-				return err
-			}
-		}
-		if !alreadyReserved && guard != nil {
+	// A live-lease query can itself wait past the model cutoff.
+	verify := func() error {
+		if guard != nil {
 			if err := guard(ctx); err != nil {
 				return err
 			}
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return check()
 	}
-	return nil
+	slot, ok := ctx.Value(reserveKey{}).(*reservation)
+	if !ok {
+		if guard == nil {
+			return nil
+		}
+		return verify()
+	}
+	first := false
+	slot.once.Do(func() {
+		first = true
+		if guard != nil {
+			if slot.err = verify(); slot.err != nil {
+				return
+			}
+		}
+		slot.err = slot.reserve(context.WithValue(ctx, dispatchCheckKey{}, check))
+		if slot.err != nil {
+			return
+		}
+		// No caller can have sent a request yet. Release this attempt's
+		// reservation if the claim or model expired during commit.
+		slot.err = verify()
+		if slot.err != nil && slot.undo != nil {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			slot.err = errors.Join(slot.err, slot.undo(cleanup))
+		}
+	})
+	if first || slot.err != nil {
+		return slot.err
+	}
+	// Waiters, retries and later chunks must still own the job. Never
+	// refund here because the first request may already have been sent.
+	return verify()
 }

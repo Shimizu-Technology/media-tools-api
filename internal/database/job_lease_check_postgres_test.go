@@ -41,6 +41,10 @@ func TestVerifyJobLeaseActiveChecksExactJobOwnerTokenAndExpiry(t *testing.T) {
 		t.Fatalf("wrong Token err = %v, want ErrJobLeaseLost", err)
 	}
 
+	if err := db.VerifyJobLeaseActive(ctx, JobLease{JobID: jobID, Owner: active.Owner}); !errors.Is(err, ErrJobLeaseLost) {
+		t.Fatalf("missing Token err = %v, want ErrJobLeaseLost", err)
+	}
+
 	// Expire lease and verify immediate rejection.
 	if err := db.ExpireBackgroundJobLeaseWithLease(ctx, active); err != nil {
 		t.Fatal(err)

@@ -121,7 +121,7 @@ func TestDispatchGuardParallelWaitRechecksAfterReservation(t *testing.T) {
 
 	<-inReserve
 	// Start second parallel chunk while first is inside reserve().
-	// Its pre-once guard passes, then it blocks on once.Do.
+	// Both chunks must observe the refusal before either can dispatch.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -265,5 +265,47 @@ func TestDispatchGuardComposesOuterToInner(t *testing.T) {
 	}
 	if len(order) != 2 || order[0] != "outer" || order[1] != "inner" {
 		t.Fatalf("guard order = %v, want [outer inner]", order)
+	}
+}
+
+func TestDispatchGuardFirstRefusalReleasesOnlyUndispatchedUsage(t *testing.T) {
+	lost := errors.New("claim ended during commit")
+	committed := false
+	refunds := 0
+	ctx := WithDispatchGuard(context.Background(), func(context.Context) error {
+		if committed {
+			return lost
+		}
+		return nil
+	})
+	ctx = WithReservation(ctx, func(c context.Context) error {
+		OnRefusal(c, func(context.Context) error { refunds++; return nil })
+		committed = true
+		return nil
+	})
+	for range 2 {
+		if err := ReserveForDispatch(ctx, func() error { return nil }); !errors.Is(err, lost) {
+			t.Fatalf("unexpected refusal: %v", err)
+		}
+	}
+	if refunds != 1 {
+		t.Fatalf("refunded %d times before any dispatch, want once", refunds)
+	}
+}
+
+func TestDispatchGuardRechecksCutoffAfterDatabaseWait(t *testing.T) {
+	retired := false
+	ctx := WithDispatchGuard(context.Background(), func(context.Context) error {
+		retired = true
+		return nil
+	})
+	err := ReserveForDispatch(ctx, func() error {
+		if retired {
+			return &Unavailable{Operation: Speech}
+		}
+		return nil
+	})
+	if !Refused(err) {
+		t.Fatalf("cutoff during guard did not block dispatch: %v", err)
 	}
 }

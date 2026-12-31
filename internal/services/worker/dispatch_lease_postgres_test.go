@@ -42,13 +42,17 @@ func TestWhisperRetryBackoffStopsDispatchAfterCancelAudioBeforeHeartbeat(t *test
 	var audioID string
 	if err := db.QueryRowContext(ctx, `
 		INSERT INTO audio_transcriptions (filename, original_name, status, user_id)
-		VALUES ($1, 'Stop during retry.wav', 'processing', $2)
+		VALUES ($1, 'Stop during retry.wav', 'pending', $2)
 		RETURNING id`, uuid.NewString()+".wav", userID).Scan(&audioID); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_, _ = db.ExecContext(context.Background(), `DELETE FROM background_jobs WHERE resource_id = $1`, audioID)
-		_, _ = db.ExecContext(context.Background(), `DELETE FROM audio_transcriptions WHERE id = $1`, audioID)
+		if _, err := db.ExecContext(ctx, `DELETE FROM background_jobs WHERE resource_id = $1`, audioID); err != nil {
+			t.Errorf("clean up job: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `DELETE FROM audio_transcriptions WHERE id = $1`, audioID); err != nil {
+			t.Errorf("clean up recording: %v", err)
+		}
 	})
 
 	var jobID, leaseToken string
@@ -145,13 +149,17 @@ func TestWhisperChunksStopDispatchAfterCancelAudioBeforeHeartbeat(t *testing.T) 
 	var audioID string
 	if err := db.QueryRowContext(ctx, `
 		INSERT INTO audio_transcriptions (filename, original_name, status, user_id)
-		VALUES ($1, 'Stop between chunks.wav', 'processing', $2)
+		VALUES ($1, 'Stop between chunks.wav', 'pending', $2)
 		RETURNING id`, uuid.NewString()+".wav", userID).Scan(&audioID); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_, _ = db.ExecContext(context.Background(), `DELETE FROM background_jobs WHERE resource_id = $1`, audioID)
-		_, _ = db.ExecContext(context.Background(), `DELETE FROM audio_transcriptions WHERE id = $1`, audioID)
+		if _, err := db.ExecContext(ctx, `DELETE FROM background_jobs WHERE resource_id = $1`, audioID); err != nil {
+			t.Errorf("clean up job: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `DELETE FROM audio_transcriptions WHERE id = $1`, audioID); err != nil {
+			t.Errorf("clean up recording: %v", err)
+		}
 	})
 
 	var jobID, leaseToken string
