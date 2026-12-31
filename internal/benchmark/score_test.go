@@ -194,7 +194,53 @@ func TestOverlappingSpeakersRetainBothLabels(t *testing.T) {
 	ref.Excerpts[1].Start = 5
 	h.Segments[1].Start = 5
 	s := ScoreSample(ref, h, Capabilities{Speakers: true}, testScoring)
-	if s.Categories[CatSpeakers] != 100 {
+	if s.Categories[CatSpeakers] != 100 || s.WER != 0 || s.Categories[CatWords] != 100 || s.HiddenOmission != 0 {
+		t.Fatal(s)
+	}
+}
+
+func TestCoverageSeparatesWordErrorsAndOmissions(t *testing.T) {
+	for _, tc := range []struct {
+		name, text        string
+		start, end        float64
+		gaps              []Span
+		hidden, wordError bool
+	}{
+		{"ordinary deletion", "we approve 300 dollar budget", 0, 10, nil, false, true},
+		{"joined word", "we approve the 300 dollar-budget", 0, 10, nil, false, true},
+		{"timing drift", "we approve the 300 dollar budget", 0.1, 9.9, nil, false, false},
+		{"missing tail", "we approve the 300 dollar budget", 0, 6, nil, true, false},
+		{"one word stretched", "we", 0, 10, nil, true, true},
+		{"tiny gap", "we", 0, 10, []Span{{Start: 0, End: 0.01}}, true, true},
+		{"half missing with tiny gap", "we approve the", 0, 10, []Span{{Start: 0, End: 0.01}}, true, true},
+		{"duplicate gaps", "we", 0, 10, []Span{{Start: 0, End: 3}, {Start: 0, End: 3}}, true, true},
+		{"covered by gap", "we", 0, 2, []Span{{Start: 2, End: 10}}, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := perfectHyp()
+			h.Segments[0] = Segment{Start: tc.start, End: tc.end, Text: tc.text}
+			h.Gaps = append(h.Gaps, tc.gaps...)
+			s := ScoreSample(twoSpeakerRef(), h, Capabilities{}, testScoring)
+			if (s.WER > 0) != tc.wordError || (s.HiddenOmission > 0) != tc.hidden || (len(s.Disqualify) > 0) != tc.hidden || tc.hidden && s.Categories[CatReliable] >= 100 {
+				t.Fatalf("%+v", s)
+			}
+		})
+	}
+}
+
+func TestTimingToleranceDoesNotHideInteriorHole(t *testing.T) {
+	h := perfectHyp()
+	h.Segments = append([]Segment{
+		{Start: 0, End: 4.9, Text: "we approve the"},
+		{Start: 5.1, End: 10, Text: "300 dollar budget"},
+	}, h.Segments[1])
+	s := ScoreSample(twoSpeakerRef(), h, Capabilities{}, testScoring)
+	if s.WER != 0 || s.HiddenOmission != 1 {
+		t.Fatal(s)
+	}
+	h.Gaps = append(h.Gaps, Span{Start: 4.9, End: 5.1})
+	s = ScoreSample(twoSpeakerRef(), h, Capabilities{}, testScoring)
+	if s.HiddenOmission != 0 || s.Categories[CatReliable] != 100 {
 		t.Fatal(s)
 	}
 }

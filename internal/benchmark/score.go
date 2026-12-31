@@ -198,22 +198,9 @@ func structuralProblems(h Hypothesis, duration float64) []string {
 	return out
 }
 
-// representedDuration takes the union of timed speech and explicitly marked
-// gaps. A tiny declared gap cannot stand in for the rest of the excerpt.
-func representedDuration(ex Excerpt, segs []Segment, gaps []Span) (float64, bool) {
-	spans := make([]Span, 0, len(segs)+len(gaps))
-	declared := false
-	for _, g := range gaps {
-		if overlaps(g.Start, g.End, ex.Start, ex.End) > 0 {
-			spans = append(spans, g)
-			declared = true
-		}
-	}
-	for _, s := range segs {
-		if len(normalize(s.Text)) > 0 {
-			spans = append(spans, Span{Start: s.Start, End: s.End})
-		}
-	}
+// unionDuration counts each second in the excerpt once. The input slice
+// is scratch space, never the original gap list from the recording.
+func unionDuration(ex Excerpt, spans []Span) float64 {
 	sort.Slice(spans, func(i, j int) bool { return spans[i].Start < spans[j].Start })
 	end := ex.Start
 	var covered float64
@@ -222,7 +209,52 @@ func representedDuration(ex Excerpt, segs []Segment, gaps []Span) (float64, bool
 		covered += max(0, next-max(end, span.Start))
 		end = max(end, next)
 	}
-	return covered, declared
+	return covered
+}
+
+// excerptCoverage distinguishes a missing interval from ordinary recognition
+// errors. Boundary drift affects measured coverage, but a small trim alone
+// does not disqualify a run. Never forgive a missing interior interval.
+func excerptCoverage(ex Excerpt, segs []Segment, gaps []Span, tolerance float64) (covered float64, declared, hidden bool) {
+	spans := make([]Span, 0, len(gaps)+len(segs))
+	spans = append(spans, gaps...)
+	gapSeconds := unionDuration(ex, spans)
+	duration := ex.End - ex.Start
+	words := 0
+	first, last := ex.End, ex.Start
+	for _, seg := range segs {
+		n := len(normalize(seg.Text))
+		if n == 0 || seg.End <= seg.Start {
+			continue
+		}
+		words += n
+		first = min(first, seg.Start)
+		last = max(last, seg.End)
+		spans = append(spans, Span{Start: seg.Start, End: seg.End})
+	}
+	covered = unionDuration(ex, spans)
+	// A full-width segment can contain almost no speech. Estimate the
+	// expected words only for the time not explained by a declared gap.
+	// Round to whole words so a token gap cannot change a borderline verdict.
+	refWords := float64(len(normalize(ex.Text)))
+	expected := int(math.Round(refWords * (duration - gapSeconds) / duration))
+	if expected-words >= 2 && 2*words <= expected {
+		covered = min(covered, gapSeconds+duration*float64(words)/refWords)
+		return covered, gapSeconds > 0, true
+	}
+	if covered+1e-6 >= duration || words == 0 {
+		return covered, gapSeconds > 0, covered+1e-6 < duration
+	}
+	// Allow at most the manifest tolerance and 10% of the excerpt per edge.
+	// Expand only the outer speech boundaries, keeping real gaps in the middle.
+	limit := min(tolerance, duration/10)
+	if first > ex.Start && first-ex.Start <= limit {
+		spans = append(spans, Span{Start: ex.Start, End: first})
+	}
+	if last < ex.End && ex.End-last <= limit {
+		spans = append(spans, Span{Start: last, End: ex.End})
+	}
+	return covered, gapSeconds > 0, unionDuration(ex, spans)+1e-6 < duration
 }
 
 // ScoreSample scores one completed attempt against its reference. Speed and
@@ -233,12 +265,13 @@ func ScoreSample(ref Reference, h Hypothesis, caps Capabilities, sc Scoring) Sam
 	out.Disqualify = append(out.Disqualify, structuralProblems(h, ref.DurationSec)...)
 
 	// Words and coverage over checked excerpts only.
-	var refToks, hypToks []string
+	var refToks []string
+	hypToks := checkedWords(ref, h)
 	var represented, speechSeconds float64
 	for _, ex := range ref.Excerpts {
 		segs := segmentsIn(h, ex.Start, ex.End)
-		covered, gapDeclared := representedDuration(ex, segs, h.Gaps)
-		if gapDeclared {
+		covered, declared, hidden := excerptCoverage(ex, segs, h.Gaps, sc.TimingToleranceSec)
+		if declared {
 			out.DeclaredGaps++
 		}
 		if ex.Inaudible {
@@ -246,18 +279,8 @@ func ScoreSample(ref Reference, h Hypothesis, caps Capabilities, sc Scoring) Sam
 		}
 		speechSeconds += ex.End - ex.Start
 		refToks = append(refToks, normalize(ex.Text)...)
-		var exHyp []string
-		for _, s := range segs {
-			exHyp = append(exHyp, normalize(s.Text)...)
-		}
-		hypToks = append(hypToks, exHyp...)
-		// Even a full-length segment with only one word cannot establish
-		// coverage of a much longer checked utterance. WER scores substitutions.
-		if !gapDeclared && len(exHyp) < len(normalize(ex.Text)) {
-			covered = min(covered, (ex.End-ex.Start)*float64(len(exHyp))/float64(len(normalize(ex.Text))))
-		}
 		represented += covered
-		if covered+1e-6 < ex.End-ex.Start {
+		if hidden {
 			out.HiddenOmission++
 		}
 	}
@@ -294,14 +317,16 @@ func ScoreSample(ref Reference, h Hypothesis, caps Capabilities, sc Scoring) Sam
 		}
 	}
 
-	out.Categories[CatEntities] = entityScore(ref, h, &out)
+	out.Categories[CatEntities] = entityScore(ref, hypToks, &out)
 	scoreSpeakers(ref, h, caps, &out)
 	scoreTiming(ref, h, caps, sc, &out)
 	sort.Strings(out.Critical)
 	return out
 }
 
-func entityScore(ref Reference, h Hypothesis, out *SampleScore) float64 {
+// checkedWords walks output in transcript order. A segment whose midpoint
+// falls in two simultaneous speaker excerpts still contributes only once.
+func checkedWords(ref Reference, h Hypothesis) []string {
 	// Unchecked portions of long recordings have no ground truth. A number
 	// outside the annotated windows is neither a match nor a fabrication.
 	var all []string
@@ -314,6 +339,10 @@ func entityScore(ref Reference, h Hypothesis, out *SampleScore) float64 {
 			}
 		}
 	}
+	return all
+}
+
+func entityScore(ref Reference, all []string, out *SampleScore) float64 {
 	refNums := map[string]bool{}
 	for _, ex := range ref.Excerpts {
 		if ex.Inaudible {

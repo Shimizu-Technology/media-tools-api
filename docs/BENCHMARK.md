@@ -68,6 +68,29 @@ hypothesis words for each excerpt, where each anchor word landed, the recorded
 model, cost and timing. It prints to the terminal and is never written to the
 report.
 
+## Checked speech and omissions
+
+Each output segment contributes words once when its midpoint falls inside
+any audible checked excerpt. Overlapping speakers can share that window.
+Order the reference turns as spoken. Review simultaneous turns by hand
+because word error rate still depends on their order.
+
+The coverage score uses the actual union of speech and declared gaps inside
+each excerpt. A short trim at either outer edge reduces measured coverage.
+It does not by itself disqualify a run if the trim is within both the timing
+tolerance and 10% of the excerpt length. An unmarked interior hole still
+disqualifies the run.
+
+A long timestamp can mask a nearly empty transcript. As a screening rule,
+estimate the expected word count by multiplying the reference count by the
+fraction of time outside declared gaps and rounding to the nearest word.
+Count overlapping gaps once. Flag a hidden omission if at least two words
+and at least half the expected words are missing. Cap represented time at
+the declared duration plus the fraction of reference words returned times
+the excerpt length. A single missing word still affects word error rate.
+Inspect flagged excerpts against the recording before making any live
+decision. Speech rates can vary within a window.
+
 ## Manifest rules (fail closed)
 
 `LoadManifest` refuses the file unless its SHA-256 matches the reviewed

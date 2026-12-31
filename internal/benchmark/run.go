@@ -394,7 +394,7 @@ func Inspect(m *Manifest, candidate, sample string, repeat int, unseal bool) (*I
 			buf.WriteString(seg.Text)
 		}
 		ie.Hypothesis = buf.String()
-		_, ie.GapDeclared = representedDuration(ex, nil, rw.hyp.Gaps)
+		ie.GapDeclared = unionDuration(ex, append([]Span(nil), rw.hyp.Gaps...)) > 0
 		ins.Excerpts = append(ins.Excerpts, ie)
 	}
 	for _, a := range ref.Anchors {
