@@ -6,11 +6,17 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/jmoiron/sqlx"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
 )
+
+// mediaSegmentBatchSize bounds each multi-row INSERT statement so long
+// transcripts finalize in a handful of round trips while staying well under
+// PostgreSQL's 65,535-parameter extended-protocol limit (2 + 500*5 = 2,502).
+const mediaSegmentBatchSize = 500
 
 const mediaSegmentColumns = `
 	id, item_type, item_id, ordinal, start_ms, end_ms, page_number, text, created_at
@@ -86,6 +92,12 @@ func (db *DB) EnsureLegacyMediaSegments(ctx context.Context, itemType, itemID, t
 	return tx.Commit()
 }
 
+// Keep the original position even when a blank passage is omitted.
+type pendingMediaSegment struct {
+	ordinal int
+	text    string
+}
+
 func replaceMediaSegmentsTx(ctx context.Context, tx *sqlx.Tx, itemType, itemID string, segments []models.MediaSegment) error {
 	// Serialise replacements for one polymorphic parent. Legacy backfills can be
 	// triggered by chat and summary requests at the same time; without this
@@ -105,33 +117,105 @@ func replaceMediaSegmentsTx(ctx context.Context, tx *sqlx.Tx, itemType, itemID s
 		return fmt.Errorf("delete existing media segments: %w", err)
 	}
 
-	const insert = `
-		INSERT INTO media_segments (
-			item_type, item_id, ordinal, start_ms, end_ms, page_number, text
-		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
-		RETURNING id, created_at`
+	pending := make([]pendingMediaSegment, 0, len(segments))
 	for index := range segments {
-		segment := &segments[index]
-		text := strings.TrimSpace(segment.Text)
+		text := strings.TrimSpace(segments[index].Text)
 		if text == "" {
 			continue
 		}
-		segment.ItemType = itemType
-		segment.ItemID = itemID
-		segment.Ordinal = index
-		segment.Text = text
-		if err := tx.QueryRowContext(ctx, insert,
-			segment.ItemType,
-			segment.ItemID,
-			segment.Ordinal,
-			segment.StartMS,
-			segment.EndMS,
-			segment.PageNumber,
-			segment.Text,
-		).Scan(&segment.ID, &segment.CreatedAt); err != nil {
-			return fmt.Errorf("insert media segment %d: %w", index, err)
+		pending = append(pending, pendingMediaSegment{
+			ordinal: index,
+			text:    text,
+		})
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+
+	for start := 0; start < len(pending); start += mediaSegmentBatchSize {
+		end := start + mediaSegmentBatchSize
+		if end > len(pending) {
+			end = len(pending)
 		}
+		if err := insertMediaSegmentBatchTx(ctx, tx, itemType, itemID, segments, pending[start:end]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func insertMediaSegmentBatchTx(
+	ctx context.Context,
+	tx *sqlx.Tx,
+	itemType, itemID string,
+	segments []models.MediaSegment,
+	batch []pendingMediaSegment,
+) error {
+	var query strings.Builder
+	query.WriteString(`
+		INSERT INTO media_segments (
+			item_type, item_id, ordinal, start_ms, end_ms, page_number, text
+		)
+		VALUES `)
+
+	args := make([]any, 0, 2+len(batch)*5)
+	args = append(args, itemType, itemID)
+
+	// RETURNING has no ordering guarantee. Match by the original ordinal
+	// so each citation receives the ID of its own passage.
+	expected := make(map[int]string, len(batch))
+	for i, item := range batch {
+		if i > 0 {
+			query.WriteString(", ")
+		}
+		base := 3 + i*5
+		fmt.Fprintf(&query, "($1, $2, $%d, $%d, $%d, $%d, $%d)", base, base+1, base+2, base+3, base+4)
+		seg := &segments[item.ordinal]
+		args = append(args,
+			item.ordinal,
+			seg.StartMS,
+			seg.EndMS,
+			seg.PageNumber,
+			item.text,
+		)
+		expected[item.ordinal] = item.text
+	}
+	query.WriteString("\n\t\tRETURNING ordinal, id, created_at")
+
+	rows, err := tx.QueryContext(ctx, query.String(), args...)
+	if err != nil {
+		return fmt.Errorf("insert media segment batch [%d..%d]: %w", batch[0].ordinal, batch[len(batch)-1].ordinal, err)
+	}
+	// Release the transaction connection even on a scan or validation error.
+	defer rows.Close()
+
+	returned := 0
+	for rows.Next() {
+		var ordinal int
+		var id string
+		var createdAt time.Time
+		if err := rows.Scan(&ordinal, &id, &createdAt); err != nil {
+			return fmt.Errorf("scan inserted media segment: %w", err)
+		}
+		text, ok := expected[ordinal]
+		if !ok {
+			return fmt.Errorf("unexpected or duplicate media segment ordinal %d returned", ordinal)
+		}
+		delete(expected, ordinal)
+		seg := &segments[ordinal]
+		seg.ItemType = itemType
+		seg.ItemID = itemID
+		seg.Ordinal = ordinal
+		seg.Text = text
+		seg.ID = id
+		seg.CreatedAt = createdAt
+		returned++
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate inserted media segments [%d..%d]: %w", batch[0].ordinal, batch[len(batch)-1].ordinal, err)
+	}
+	if returned != len(batch) || len(expected) != 0 {
+		return fmt.Errorf("inserted media segment count mismatch: returned %d, expected %d", returned, len(batch))
 	}
 	return nil
 }
