@@ -797,3 +797,34 @@ func TestGenerateTitleFollowsQualifiedDefaultsAndPrivacy(t *testing.T) {
 		}
 	})
 }
+
+// The replies are what each model sent in the live trial when asked about
+// something its source did not contain. None of them cites anything.
+func TestChatEvidenceAcceptsHonestUnknownsWithoutCitations(t *testing.T) {
+	ask := func(answer string) (*CitedChatResult, error) {
+		service := New("synthetic-provider-key", "fixture/model")
+		service.httpClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return jsonCompletionResponse(fmt.Sprintf(`{"answer":%q,"citations":[]}`, answer), "stop", 40), nil
+		})}
+		return service.ChatEvidence(context.Background(), "recording",
+			[]EvidenceSegment{{ID: "fixture", Text: "Synthetic evidence."}},
+			[]ChatMessage{{Role: "user", Content: "What warranty was agreed?"}}, "")
+	}
+	for _, answer := range []string{
+		"I do not know.",
+		"I don't know. The supplied evidence does not mention a warranty.",
+		"I don’t know. The supplied evidence does not mention a warranty.",
+		"I don’t know; the supplied recording excerpts do not mention a warranty.",
+		"I can’t help with that.",
+		"I won’t help with that.",
+	} {
+		result, err := ask(answer)
+		if err != nil || result.Answer != answer || len(result.Citations) != 0 {
+			t.Errorf("%q: result=%+v err=%v", answer, result, err)
+		}
+	}
+	// A claim with no citation is still refused, whatever apostrophe it has.
+	if _, err := ask("It’s a five-year warranty."); err == nil {
+		t.Error("an uncited claim was accepted")
+	}
+}
