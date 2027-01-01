@@ -362,6 +362,42 @@ final class ChatSourceChangedTests: XCTestCase {
         await sending.value
     }
 
+    /// The same, when the answer arrived and only the refresh after it failed.
+    func testTheSameWordsAfterAnAnswerWhoseRefreshFailedAreNotTheReply() async {
+        let history = SlowHistory()
+        let answering = SlowHistory()
+        let monday = [message("1", "user", "When?"), message("2", "assistant", "Monday")]
+        let ana = [message("3", "user", "Who?"), message("4", "assistant", "Ana")]
+        let chat = ChatViewModel(loadHistory: { try await history.loadOrFail() }, ask: { _ in await answering.load() })
+        let first = Task { await chat.load() }
+        await history.waitForRequests(1)
+        history.answer(0, monday)
+        await first.value
+
+        chat.input = "Who?"
+        let answered = Task { await chat.send() }
+        await answering.waitForRequests(1)
+        answering.answer(0, ana)
+        await history.waitForRequests(2)
+        history.fail(1)
+        await answered.value
+        XCTAssertTrue(chat.refreshFailed)
+        XCTAssertEqual(chat.messages.map(\.content), ["Who?", "Ana"])
+
+        chat.input = "When?"
+        let sending = Task { await chat.send() }
+        await answering.waitForRequests(2)
+        let retry = Task { await chat.load() }
+        await history.waitForRequests(3)
+        history.answer(2, monday)
+        await retry.value
+        XCTAssertEqual(chat.messages.map(\.content), ["When?", "Monday", "When?"])
+        answering.answer(1, [message("5", "user", "When?"), message("6", "assistant", "Friday")])
+        await history.waitForRequests(4)
+        history.fail(3)
+        await sending.value
+    }
+
     // MARK: - One question at a time
 
     func testASecondSendWaitsUntilTheHistoryIsReadAgain() async {

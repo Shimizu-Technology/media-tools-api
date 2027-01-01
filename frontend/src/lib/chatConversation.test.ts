@@ -34,6 +34,16 @@ describe('conversationMessages', () => {
     ].map((entry) => ({ ...entry, source_untracked: true }))));
     expect(merged.map((_, index) => questionFor(merged, index))).toEqual(['text q1', 'text q2', '', '']);
   });
+
+  it('offers nothing under a recorded answer when the message before it is not its own question', () => {
+    const answer = { ...message('a', 'assistant', '2027-01-01T01:00:01Z'), superseded: true };
+    const question = message('q', 'user', '2027-01-01T01:00:00Z');
+    expect(questionFor([{ ...question, superseded: true }, answer], 1)).toBe('text q');
+    expect(questionFor([question, answer], 1)).toBe('');
+    expect(questionFor([{ ...question, superseded: true, source_untracked: true }, answer], 1)).toBe('');
+    expect(questionFor([answer, answer], 1)).toBe('');
+    expect(questionFor([answer], 0)).toBe('');
+  });
 });
 
 it('recognizes a changed source and words the note for what was asked', () => {

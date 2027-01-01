@@ -24,9 +24,11 @@ export function questionFor(messages: ConversationMessage[], index: number): str
   // left Q1, Q2, A1, A2. Nothing says which answer belongs to which question,
   // and only the question itself is safe to send.
   if (message.source_untracked) return message.role === 'user' ? message.content : '';
-  // A recorded turn is saved in one piece, with the question right before its answer.
+  if (message.role !== 'assistant') return '';
+  // A recorded turn is saved in one piece, with the question right before its
+  // answer. A question that is current or has no record belongs to another turn.
   const previous = messages[index - 1];
-  return message.role === 'assistant' && previous?.role === 'user' ? previous.content : '';
+  return previous?.role === 'user' && previous.superseded && !previous.source_untracked ? previous.content : '';
 }
 
 /** The server refused to save an answer because its source was replaced. */

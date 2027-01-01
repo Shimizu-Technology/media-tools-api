@@ -3,12 +3,10 @@ import SwiftUI
 struct ChatView: View {
     let onCitationTap: ((Citation) -> Void)?
     @Environment(\.openURL) private var openURL
-    @Environment(AIProcessingConsentManager.self) private var aiProcessingConsent
 
     private let announce: (String) -> Void
     @State private var model: ChatViewModel
     @State private var reportTarget: AIContentReportTarget?
-    @FocusState private var inputFocused: Bool
 
     init(itemType: String, itemId: String, onCitationTap: ((Citation) -> Void)? = nil) {
         let service = MediaToolsService.shared
@@ -84,47 +82,10 @@ struct ChatView: View {
 
             Hairline()
 
-            // Input bar
-            HStack(alignment: .bottom, spacing: 8) {
-                TextField("Ask about this", text: $model.input, axis: .vertical)
-                    .lineLimit(1...4)
-                    .focused($inputFocused)
-                    // Leave the composer available for restoring a failed question.
-                    .disabled(model.isSending)
-                    .submitLabel(.send)
-                    .onSubmit { Task { await send() } }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .frame(minHeight: 44)
-                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 22, style: .continuous)
-                            .stroke(Theme.fieldBorder, lineWidth: 1)
-                    }
-
-                Button {
-                    Task { await send() }
-                } label: {
-                    Image(systemName: "arrow.up")
-                        .font(.subheadline.weight(.semibold))
-                        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
-                        .foregroundStyle(Theme.onAccent)
-                        .frame(width: 44, height: 44)
-                        .background(Theme.accentFill, in: Circle())
-                        .opacity(model.input.isEmpty || model.isSending ? 0.45 : 1)
-                }
-                .buttonStyle(PressFeedbackButtonStyle())
-                .disabled(model.input.isEmpty || model.isSending)
-                .accessibilityLabel("Send")
-                .accessibilityIdentifier("chat.send")
-            }
-            .pageMargin()
-            .padding(.vertical, 8)
-            .barBackground()
+            ChatComposer(model: model)
         }
         .background(Theme.background)
         .task { await model.load() }
-        .onAppear { inputFocused = true }
         .sheet(item: $reportTarget) { target in
             AIContentReportSheet(target: target)
         }
@@ -136,16 +97,6 @@ struct ChatView: View {
         } message: {
             Text(model.error ?? "Please try again.")
         }
-    }
-
-    private func send() async {
-        let text = model.question
-        guard !text.isEmpty else { return }
-        guard await aiProcessingConsent.requestPermission() else { return }
-        // The composer stays editable while consent is being asked for.
-        guard !model.isSending, model.question == text else { return }
-        Haptics.light()
-        await model.send()
     }
 
     private func openCitation(_ citation: Citation) {
@@ -176,6 +127,66 @@ struct ChatView: View {
               let messageID = message.id
         else { return }
         reportTarget = AIContentReportTarget(targetType: .chatMessage, targetId: messageID)
+    }
+}
+
+// MARK: - Composer
+
+/// A view of its own, so that typing redraws only this bar. The conversation is
+/// laid out whole, and drawing it again for each letter would slow typing down.
+private struct ChatComposer: View {
+    @Bindable var model: ChatViewModel
+    @Environment(AIProcessingConsentManager.self) private var aiProcessingConsent
+    @FocusState private var inputFocused: Bool
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            TextField("Ask about this", text: $model.input, axis: .vertical)
+                .lineLimit(1...4)
+                .focused($inputFocused)
+                // Leave the composer available for restoring a failed question.
+                .disabled(model.isSending)
+                .submitLabel(.send)
+                .onSubmit { Task { await send() } }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .frame(minHeight: 44)
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .stroke(Theme.fieldBorder, lineWidth: 1)
+                }
+
+            Button {
+                Task { await send() }
+            } label: {
+                Image(systemName: "arrow.up")
+                    .font(.subheadline.weight(.semibold))
+                    .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+                    .foregroundStyle(Theme.onAccent)
+                    .frame(width: 44, height: 44)
+                    .background(Theme.accentFill, in: Circle())
+                    .opacity(model.input.isEmpty || model.isSending ? 0.45 : 1)
+            }
+            .buttonStyle(PressFeedbackButtonStyle())
+            .disabled(model.input.isEmpty || model.isSending)
+            .accessibilityLabel("Send")
+            .accessibilityIdentifier("chat.send")
+        }
+        .pageMargin()
+        .padding(.vertical, 8)
+        .barBackground()
+        .onAppear { inputFocused = true }
+    }
+
+    private func send() async {
+        let text = model.question
+        guard !text.isEmpty else { return }
+        guard await aiProcessingConsent.requestPermission() else { return }
+        // The composer stays editable while consent is being asked for.
+        guard !model.isSending, model.question == text else { return }
+        Haptics.light()
+        await model.send()
     }
 }
 

@@ -56,6 +56,8 @@ final class ChatViewModel {
             // replaced recording, so they go.
             guard let kept = keptIfLoadFails else { return }
             messages = kept + [pendingQuestion].compactMap { $0 }
+            // What is left no longer shows which questions were asked before.
+            historyIsShown = false
             refreshFailed = true
             failedRefreshes += 1
             return
