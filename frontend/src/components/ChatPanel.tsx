@@ -35,7 +35,8 @@ type ChatPanelProps = {
   onSourceChanged?: () => void;
 };
 
-type Saved = { key: string; messages: ConversationMessage[]; error: string };
+type Saved = { key: string; sourceVersion: string; messages: ConversationMessage[]; error: string };
+type Sent = { sourceVersion: string; messages: ChatMessage[] };
 type Failure = { message: string; sourceChanged: boolean; question: string; fromDraft: boolean };
 
 export function ChatPanel(props: ChatPanelProps) {
@@ -56,15 +57,22 @@ function Conversation({ itemId, itemType, placeholder, onCitationClick, autoFocu
   // replaced transcript is never on screen without its note.
   const readKey = `${sourceVersion}:${attempt}`;
   const [saved, setSaved] = useState<Saved | null>(null);
-  const [sent, setSent] = useState<{ key: string; messages: ChatMessage[] }>({ key: '', messages: [] });
-  const isLoading = saved?.key !== readKey;
-  const loadError = isLoading ? '' : saved.error;
+  // A saved turn, until the conversation has been read again. Only that read
+  // can tell which earlier answers the new one has overtaken.
+  const [sent, setSent] = useState<Sent | null>(null);
+  const isReading = saved?.key !== readKey;
+  const loadError = isReading ? '' : saved.error;
   const messages = useMemo<ConversationMessage[]>(() => {
-    if (saved?.key !== readKey) return [];
-    // An answer that arrives after a newer read is already in that read,
-    // marked if it needs to be. Only add the ones sent since this read.
-    return sent.key === readKey ? [...saved.messages, ...sent.messages] : saved.messages;
-  }, [readKey, saved, sent]);
+    if (saved?.key === readKey && !saved.error) return saved.messages;
+    // The answer was current when it was saved. If the source has changed
+    // since it was asked, wait for the read to say so.
+    if (sent?.sourceVersion !== sourceVersion) return [];
+    // If the read failed, the earlier answers are unchecked and stay hidden.
+    const earlier = saved && saved.key !== readKey && saved.sourceVersion === sourceVersion ? saved.messages : [];
+    return [...earlier, ...sent.messages.filter((message) => !earlier.some(({ id }) => id === message.id))];
+  }, [readKey, saved, sent, sourceVersion]);
+  const isLoading = isReading && messages.length === 0;
+  const startedEmpty = saved?.messages.length === 0 && !saved.error;
   const [isSending, setIsSending] = useState(false);
   const [askingAgain, setAskingAgain] = useState('');
   const [failure, setFailure] = useState<Failure | null>(null);
@@ -76,10 +84,14 @@ function Conversation({ itemId, itemType, placeholder, onCitationClick, autoFocu
     let current = true;
     loadedRef.current = false;
     getChat(itemType, itemId)
-      .then((response) => { if (current) setSaved({ key: readKey, messages: conversationMessages(response), error: '' }); })
-      .catch((err: unknown) => { if (current) setSaved({ key: readKey, messages: [], error: getErrorMessage(err) }); });
+      .then((response) => {
+        if (!current) return;
+        setSaved({ key: readKey, sourceVersion, messages: conversationMessages(response), error: '' });
+        setSent(null);
+      })
+      .catch((err: unknown) => { if (current) setSaved({ key: readKey, sourceVersion, messages: [], error: getErrorMessage(err) }); });
     return () => { current = false; };
-  }, [itemId, itemType, readKey]);
+  }, [itemId, itemType, readKey, sourceVersion]);
 
   const reload = () => setAttempt((n) => n + 1);
 
@@ -103,7 +115,7 @@ function Conversation({ itemId, itemType, placeholder, onCitationClick, autoFocu
 
   // A late history retry could replace or duplicate an answer. Keep the
   // draft editable until this conversation has loaded successfully.
-  const canAsk = !readOnly && !isLoading && !loadError && !isSending;
+  const canAsk = !readOnly && !isReading && !loadError && !isSending;
   const canSend = canAsk && Boolean(input.trim());
   const ask = async (question: string, fromDraft: boolean) => {
     if (!canAsk || !question) return;
@@ -115,10 +127,10 @@ function Conversation({ itemId, itemType, placeholder, onCitationClick, autoFocu
       const request = () => sendChatMessage(itemType, itemId, question);
       // Asking an earlier question again leaves the draft alone.
       const response = fromDraft ? await draft.send(input, request) : await request();
-      setSent((previous) => ({
-        key: readKey,
-        messages: previous.key === readKey ? [...previous.messages, ...response.messages] : response.messages,
-      }));
+      // A recording can have been replaced since the last read, and the new
+      // answer already uses it. Read again so earlier answers get their note.
+      setSent({ sourceVersion, messages: response.messages });
+      reload();
     } catch (err) {
       const sourceChanged = isSourceChanged(err);
       setFailure({ message: getErrorMessage(err), sourceChanged, question, fromDraft });
@@ -148,13 +160,13 @@ function Conversation({ itemId, itemType, placeholder, onCitationClick, autoFocu
       <div ref={scrollRef} className={`min-h-0 overflow-y-auto overscroll-contain ${fill ? 'flex-1' : 'max-h-[min(60dvh,520px)]'}`} aria-live="polite">
         {isLoading ? (
           <p className="flex min-h-11 items-center gap-2 text-callout text-text-secondary" role="status"><Loader2 className="h-4 w-4 animate-spin" />Loading the conversation…</p>
-        ) : loadError && messages.length === 0 ? (
+        ) : loadError && !sent ? (
           <div className="py-2">
             <Notice tone="error" action={<Button variant="plain" onClick={reload}>Try again</Button>}>
               {loadError}
             </Notice>
           </div>
-        ) : messages.length === 0 && !askingAgain ? (
+        ) : messages.length === 0 && !askingAgain && !sent ? (
           <p className="py-2 text-callout text-text-secondary">{readOnly ? 'No previous questions.' : 'Ask anything about this. Answers cite where they came from.'}</p>
         ) : (
           <ol className="space-y-5 pb-2">
@@ -172,7 +184,7 @@ function Conversation({ itemId, itemType, placeholder, onCitationClick, autoFocu
                   <div className="mt-2" data-superseded-answer>
                     {/* The button sits under the text: beside it, the side panel leaves one word per line. */}
                     <Notice tone="warning">
-                      {supersededNote(itemType)}
+                      {supersededNote(itemType, message)}
                       {!readOnly && questionFor(messages, index) && (
                         <div className="-mb-2 -ml-4"><Button variant="plain" disabled={!canAsk} icon={<RotateCcw className="h-4 w-4" aria-hidden="true" />} onClick={() => void ask(questionFor(messages, index), false)}>Ask again</Button></div>
                       )}
@@ -187,10 +199,19 @@ function Conversation({ itemId, itemType, placeholder, onCitationClick, autoFocu
                 <p className="max-w-[85%] whitespace-pre-wrap rounded-lg bg-fill px-3.5 py-2.5 text-callout">{askingAgain}</p>
               </li>
             )}
+            {isReading && !isSending && !startedEmpty && <li className="flex items-center gap-2 text-callout text-text-secondary" role="status"><Loader2 className="h-4 w-4 animate-spin" />Checking earlier answers…</li>}
             {isSending && <li className="flex items-center gap-2 text-callout text-text-secondary" role="status"><Loader2 className="h-4 w-4 animate-spin" />Thinking…</li>}
           </ol>
         )}
       </div>
+      {loadError && sent && (
+        <div className="mt-3" data-history-unchecked>
+          <Notice tone="warning">
+            Your question and its answer are saved, but the rest of the conversation could not be loaded.
+            <div className="-mb-2 -ml-4"><Button variant="plain" icon={<RotateCcw className="h-4 w-4" aria-hidden="true" />} onClick={reload}>Refresh</Button></div>
+          </Notice>
+        </div>
+      )}
       {failure && !isSending && (
         <div className="mt-3">
           <Notice tone="error">

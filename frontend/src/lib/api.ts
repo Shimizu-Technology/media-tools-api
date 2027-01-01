@@ -73,6 +73,8 @@ export interface ChatMessage {
   model_used?: string;
   citations?: Citation[];
   created_at: string;
+  /** Out of date because nobody knows which transcripts it used, not because one changed. */
+  source_untracked?: boolean;
 }
 
 export interface Citation {
@@ -108,7 +110,7 @@ export interface MediaSegment {
 export interface ChatResponse {
   session: ChatSession;
   messages: ChatMessage[];
-  /** Questions and answers from a transcript that has since been replaced. */
+  /** Questions and answers that cannot be relied on as current any more. */
   superseded_messages?: ChatMessage[];
 }
 

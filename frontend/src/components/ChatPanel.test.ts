@@ -45,7 +45,9 @@ describe('ChatPanel when the transcript changes (#151)', () => {
 
   it('keeps the old answer, says the transcript changed and asks again in one tap', async () => {
     sessionStorage.setItem(DRAFT_KEY, 'an unfinished thought');
-    apiMocks.getChat.mockResolvedValueOnce({ messages: [], superseded_messages: oldTurn });
+    apiMocks.getChat
+      .mockResolvedValueOnce({ messages: [], superseded_messages: oldTurn })
+      .mockResolvedValueOnce({ messages: newTurn, superseded_messages: oldTurn });
     apiMocks.sendChatMessage.mockResolvedValueOnce({ messages: newTurn });
     await render();
     expect(dom.container.textContent).toContain('Monday.');
@@ -72,7 +74,8 @@ describe('ChatPanel when the transcript changes (#151)', () => {
     const onSourceChanged = vi.fn();
     apiMocks.getChat
       .mockResolvedValueOnce({ messages: turn('old', 'When do we ship?', 'Monday.', '2027-01-01T01:00:00') })
-      .mockResolvedValueOnce({ messages: [], superseded_messages: oldTurn });
+      .mockResolvedValueOnce({ messages: [], superseded_messages: oldTurn })
+      .mockResolvedValueOnce({ messages: turn('fresh', 'Who owns the launch?', 'Ana.', '2027-01-01T03:00:00'), superseded_messages: oldTurn });
     apiMocks.sendChatMessage
       .mockRejectedValueOnce({ error: 'source_changed', message: 'This recording’s transcript changed while your question was being answered.', code: 409 })
       .mockResolvedValueOnce({ messages: turn('fresh', 'Who owns the launch?', 'Ana.', '2027-01-01T03:00:00') });
@@ -97,7 +100,7 @@ describe('ChatPanel when the transcript changes (#151)', () => {
     sessionStorage.setItem(DRAFT_KEY, 'When do we ship?');
     let answer!: (value: unknown) => void;
     let reread!: (value: unknown) => void;
-    apiMocks.getChat.mockResolvedValueOnce({ messages: [] }).mockReturnValueOnce(new Promise((resolve) => { reread = resolve; }));
+    apiMocks.getChat.mockResolvedValueOnce({ messages: [] }).mockReturnValue(new Promise((resolve) => { reread = resolve; }));
     apiMocks.sendChatMessage.mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
     await render({ sourceVersion: 'audio:rec:1' });
     await act(async () => { dom.container.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.click(); });
@@ -111,6 +114,26 @@ describe('ChatPanel when the transcript changes (#151)', () => {
     expect(count(NOTE)).toBe(1);
   });
 
+  it('does not blame a change for a collection answer without a record', async () => {
+    sessionStorage.setItem('media-tools:chat-draft:user-1:collection:col', 'an unfinished thought');
+    const untracked = oldTurn.map((message) => ({ ...message, source_untracked: true }));
+    const replaced = turn('replaced', 'Who owns the launch?', 'Ben.', '2027-01-01T01:30:00');
+    apiMocks.getChat
+      .mockResolvedValueOnce({ messages: [], superseded_messages: [...untracked, ...replaced] })
+      .mockResolvedValueOnce({ messages: newTurn, superseded_messages: [...untracked, ...replaced] });
+    apiMocks.sendChatMessage.mockResolvedValueOnce({ messages: newTurn });
+    await render({ itemId: 'col', itemType: 'collection' });
+    const notes = Array.from(dom.container.querySelectorAll('[data-superseded-answer]')).map((note) => note.textContent);
+    expect(notes).toHaveLength(2);
+    expect(notes[0]).toContain('This answer was saved before Media Tools tracked transcript changes.');
+    expect(notes[1]).toContain('A recording in this collection was changed or deleted since this answer.');
+
+    await act(async () => { button('Ask again')!.click(); });
+    expect(apiMocks.sendChatMessage).toHaveBeenCalledExactlyOnceWith('collection', 'col', 'When do we ship?');
+    expect(dom.container.querySelectorAll('[data-superseded-answer]')).toHaveLength(2);
+    expect(dom.container.querySelector('textarea')!.value).toBe('an unfinished thought');
+  });
+
   it('keeps the note but waits to ask again while a retry is running', async () => {
     apiMocks.getChat.mockResolvedValueOnce({ messages: [], superseded_messages: oldTurn });
     await render({ readOnly: true });
@@ -119,12 +142,98 @@ describe('ChatPanel when the transcript changes (#151)', () => {
   });
 
   it('offers a retry when asking again fails', async () => {
-    apiMocks.getChat.mockResolvedValueOnce({ messages: [], superseded_messages: oldTurn });
+    apiMocks.getChat
+      .mockResolvedValueOnce({ messages: [], superseded_messages: oldTurn })
+      .mockResolvedValueOnce({ messages: newTurn, superseded_messages: oldTurn });
     apiMocks.sendChatMessage.mockRejectedValueOnce(new Error('The AI service took too long.')).mockResolvedValueOnce({ messages: newTurn });
     await render();
     await act(async () => { button('Ask again')!.click(); });
     expect(dom.container.textContent).toContain('took too long');
     await act(async () => { button('Try again')!.click(); });
     expect(dom.container.textContent).toContain('Friday.');
+  });
+
+  const deferred = () => {
+    let resolve!: (value: unknown) => void;
+    let reject!: (reason: unknown) => void;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  };
+  const send = () => act(async () => { dom.container.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.click(); });
+  const currentTurn = turn('old', 'When do we ship?', 'Monday.', '2027-01-01T01:00:00');
+
+  it('marks an earlier answer when a recording changed while the collection was open', async () => {
+    const read = deferred();
+    sessionStorage.setItem('media-tools:chat-draft:user-1:collection:col', 'When do we ship?');
+    apiMocks.getChat.mockResolvedValueOnce({ messages: currentTurn }).mockReturnValueOnce(read.promise);
+    // The server already answers from the new transcript, so nothing is refused.
+    apiMocks.sendChatMessage.mockResolvedValueOnce({ messages: newTurn });
+    await render({ itemId: 'col', itemType: 'collection' });
+    await send();
+    expect(dom.container.textContent).toContain('Friday.');
+    expect(dom.container.textContent).toContain('Checking earlier answers');
+
+    await act(async () => { read.resolve({ messages: newTurn, superseded_messages: oldTurn }); });
+    expect(dom.container.textContent).not.toContain('Checking earlier answers');
+    expect(count('Monday.')).toBe(1);
+    expect(count('Friday.')).toBe(1);
+    expect(count('A recording in this collection was changed or deleted since this answer.')).toBe(1);
+    expect(button('Ask again')).toBeDefined();
+  });
+
+  it('shows a saved answer once when the page learns of the new transcript first', async () => {
+    const answer = deferred();
+    const read = deferred();
+    sessionStorage.setItem(DRAFT_KEY, 'When do we ship?');
+    apiMocks.getChat
+      .mockResolvedValueOnce({ messages: [] })
+      // This read ran before the answer was saved.
+      .mockResolvedValueOnce({ messages: [] })
+      .mockReturnValueOnce(read.promise);
+    apiMocks.sendChatMessage.mockReturnValueOnce(answer.promise);
+    await render({ sourceVersion: 'audio:rec:1' });
+    await send();
+    await render({ sourceVersion: 'audio:rec:2' });
+    await act(async () => { answer.resolve({ messages: newTurn }); });
+    await act(async () => { read.resolve({ messages: newTurn }); });
+    expect(apiMocks.getChat).toHaveBeenCalledTimes(3);
+    expect(count('Friday.')).toBe(1);
+    expect(count(NOTE)).toBe(0);
+  });
+
+  it('does not repeat a turn that an earlier read already has', async () => {
+    const answer = deferred();
+    sessionStorage.setItem(DRAFT_KEY, 'When do we ship?');
+    apiMocks.getChat.mockResolvedValueOnce({ messages: newTurn }).mockReturnValueOnce(new Promise(() => {}));
+    apiMocks.sendChatMessage.mockReturnValueOnce(answer.promise);
+    await render();
+    await send();
+    await act(async () => { answer.resolve({ messages: newTurn }); });
+    expect(count('Friday.')).toBe(1);
+  });
+
+  it('says the answer is saved when the conversation cannot be read again', async () => {
+    sessionStorage.setItem(DRAFT_KEY, 'When do we ship?');
+    apiMocks.getChat
+      .mockResolvedValueOnce({ messages: currentTurn })
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ messages: newTurn, superseded_messages: oldTurn });
+    apiMocks.sendChatMessage.mockResolvedValueOnce({ messages: newTurn });
+    await render();
+    await send();
+    // The new answer stays. The earlier one is unchecked, so it is not shown.
+    expect(dom.container.textContent).toContain('Friday.');
+    expect(dom.container.textContent).not.toContain('Monday.');
+    expect(dom.container.textContent).toContain('Your question and its answer are saved');
+    expect(button('Try again')).toBeUndefined();
+    expect(button('Ask again')).toBeUndefined();
+    expect(dom.container.querySelector('textarea')!.value).toBe('');
+
+    await act(async () => { button('Refresh')!.click(); });
+    expect(apiMocks.sendChatMessage).toHaveBeenCalledTimes(1);
+    expect(dom.container.textContent).not.toContain('Your question and its answer are saved');
+    expect(count('Monday.')).toBe(1);
+    expect(count('Friday.')).toBe(1);
+    expect(count(NOTE)).toBe(1);
   });
 });

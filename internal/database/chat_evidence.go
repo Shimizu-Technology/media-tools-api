@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -82,31 +81,28 @@ func encodeChatSources(sources ChatSources, answerID string) (json.RawMessage, e
 	}
 	if len(records) == 0 {
 		// "Used no recording" is a fact too. Without it the answer would look
-		// like one from before this change and be judged by guesswork.
+		// like one from before this change and be set aside.
 		records = append(records, chatSourceRecord{AnswerID: answerID})
 	}
 	return json.Marshal(records)
 }
 
-// chatSourceState is one recording as it relates to a conversation.
+// chatSourceState is one existing recording as it relates to a conversation.
 type chatSourceState struct {
-	ID string `db:"id"`
-	// Deleted means the recording is gone. What its last transcript was can
-	// no longer be known.
-	Deleted  bool  `db:"deleted"`
-	Revision int64 `db:"source_revision"`
-	HasText  bool  `db:"has_text"`
+	ID       string `db:"id"`
+	Revision int64  `db:"source_revision"`
+	HasText  bool   `db:"has_text"`
 	// PublishedAt is when the current passages were written.
 	PublishedAt *time.Time `db:"published_at"`
-	// AddedAt is set while the recording belongs to the collection. Deleting
-	// a recording leaves its collection entry behind.
-	AddedAt *time.Time `db:"added_at"`
+	// Member means the recording belongs to the collection now.
+	Member bool `db:"member"`
 }
 
 // LoadChatConversation reads a conversation and sorts out which answers still
 // match the published transcripts. A turn saved by SaveChatTurn carries the
-// revisions it was based on, so that is an exact comparison. Answers from a
-// server that recorded nothing go through unrecordedAnswerIsStale.
+// revisions it was based on, so that is an exact comparison. Without that
+// record a collection answer is always set aside, and an item answer goes
+// through unrecordedItemAnswerIsStale.
 //
 // read holds the revisions of anything the caller already took from a
 // recording, such as its title. If one has moved, the caller's copy is out of
@@ -129,10 +125,8 @@ func (db *DB) LoadChatConversation(ctx context.Context, session *models.Transcri
 		}
 	}
 
-	// A question or answer can rest on a recording that has since left the
-	// collection, so those are looked up by ID as well.
-	cited := make([]map[string][]string, len(messages)) // recording ID to passage IDs
-	passages := []string{}
+	// An answer can rest on a recording that has since left the collection, so
+	// recorded sources are looked up by ID as well.
 	recorded := map[string]ChatSources{} // by message ID
 	ids := []string{}
 	if session.ItemType == "audio" {
@@ -142,37 +136,28 @@ func (db *DB) LoadChatConversation(ctx context.Context, session *models.Transcri
 		ids = append(ids, id)
 	}
 	for i := range messages {
-		cited[i] = map[string][]string{}
-		if len(messages[i].Citations) == 0 {
+		// Only questions carry records. They are bookkeeping, not something
+		// to show.
+		if messages[i].Role != "user" || len(messages[i].Citations) == 0 {
 			continue
 		}
 		var records []chatSourceRecord
 		if err := json.Unmarshal(messages[i].Citations, &records); err != nil {
-			return nil, fmt.Errorf("read chat citations: %w", err)
+			return nil, fmt.Errorf("read chat sources: %w", err)
 		}
+		messages[i].Citations = json.RawMessage(`[]`)
 		for _, record := range records {
-			if record.ItemType == "audio" {
-				ids = append(ids, record.ItemID)
-			}
 			if record.AnswerID == "" {
-				if record.ItemType == "audio" {
-					cited[i][record.ItemID] = append(cited[i][record.ItemID], record.SegmentID)
-					passages = append(passages, record.SegmentID)
-				}
 				continue
 			}
-			for _, messageID := range []string{messages[i].ID, record.AnswerID} {
-				if recorded[messageID] == nil {
-					recorded[messageID] = ChatSources{}
-				}
-				if record.Revision != nil {
-					recorded[messageID][record.ItemID] = *record.Revision
-				}
+			if recorded[record.AnswerID] == nil {
+				sources := ChatSources{}
+				recorded[messages[i].ID], recorded[record.AnswerID] = sources, sources
 			}
-		}
-		if messages[i].Role == "user" {
-			// The records are bookkeeping, not something to show.
-			messages[i].Citations = json.RawMessage(`[]`)
+			if record.Revision != nil {
+				recorded[record.AnswerID][record.ItemID] = *record.Revision
+				ids = append(ids, record.ItemID)
+			}
 		}
 	}
 	var collectionID *string
@@ -180,88 +165,48 @@ func (db *DB) LoadChatConversation(ctx context.Context, session *models.Transcri
 		collectionID = &session.ItemID
 	}
 
-	// Every recording asked for comes back, including one that was deleted.
+	// A recording that was deleted does not come back from this.
 	var states []chatSourceState
 	if collectionID != nil || len(ids) > 0 {
 		if err := db.SelectContext(ctx, &states, `
 			WITH members AS (
-				SELECT item_id, added_at FROM collection_items
+				SELECT item_id FROM collection_items
 				WHERE collection_id = $1::uuid AND item_type = 'audio'
-			), wanted AS (
-				SELECT item_id AS id FROM members UNION SELECT unnest($2::uuid[])
 			)
-			SELECT w.id, a.id IS NULL AS deleted,
-				COALESCE(a.source_revision, 0) AS source_revision,
+			SELECT a.id, a.source_revision,
 				COALESCE(btrim(a.transcript_text, E' \t\n\r') <> '', false) AS has_text,
 				(SELECT MIN(s.created_at) FROM media_segments s
 				 WHERE s.item_type = 'audio' AND s.item_id = a.id) AS published_at,
-				m.added_at
-			FROM wanted w
-			LEFT JOIN audio_transcriptions a ON a.id = w.id
-			LEFT JOIN members m ON m.item_id = w.id`,
+				a.id IN (SELECT item_id FROM members) AS member
+			FROM audio_transcriptions a
+			WHERE a.id IN (SELECT item_id FROM members UNION SELECT unnest($2::uuid[]))`,
 			collectionID, pq.Array(ids)); err != nil {
 			return nil, fmt.Errorf("load chat sources: %w", err)
 		}
 	}
-	// Only publishing a transcript replaces passages, and it gives each one a
-	// new ID. So a cited passage that is gone means its words were replaced.
-	kept := map[string]bool{}
-	if len(passages) > 0 {
-		var found []string
-		if err := db.SelectContext(ctx, &found,
-			`SELECT id FROM media_segments WHERE id = ANY($1::uuid[])`, pq.Array(passages)); err != nil {
-			return nil, fmt.Errorf("load cited passages: %w", err)
-		}
-		for _, id := range found {
-			kept[id] = true
-		}
+	current := make(map[string]chatSourceState, len(states))
+	for _, state := range states {
+		current[state.ID] = state
 	}
-	lostPassage := func(ids []string) bool {
-		return slices.ContainsFunc(ids, func(id string) bool { return !kept[id] })
+	// A deleted recording may have been replaced first, and its revision went
+	// with it. Deleting it must not bring back an answer that the replacement
+	// had set aside, so a missing recording counts as moved.
+	moved := func(sources ChatSources) bool {
+		for id, revision := range sources {
+			if state, exists := current[id]; !exists || state.Revision != revision {
+				return true
+			}
+		}
+		return false
+	}
+	if moved(read) {
+		return nil, ErrChatSourceChanged
 	}
 
 	conversation := &ChatConversation{
 		Current:    []models.TranscriptChatMessage{},
 		Superseded: []models.TranscriptChatMessage{},
 		Sources:    ChatSources{},
-	}
-	revisions := make(ChatSources, len(states))
-	for _, state := range states {
-		if !state.Deleted {
-			revisions[state.ID] = state.Revision
-		}
-	}
-	for id, revision := range read {
-		if current, exists := revisions[id]; !exists || current != revision {
-			return nil, ErrChatSourceChanged
-		}
-	}
-
-	superseded := make([]bool, len(messages))
-	for i, message := range messages {
-		if sources, ok := recorded[message.ID]; ok {
-			for id, revision := range sources {
-				// A deleted recording may have been replaced first, and its
-				// revision went with it. Deleting it must not bring back an
-				// answer that the replacement had set aside.
-				if current, exists := revisions[id]; !exists || current != revision {
-					superseded[i] = true
-				}
-			}
-			continue
-		}
-		for _, state := range states {
-			citedHere := cited[i][state.ID]
-			if state.unrecordedAnswerIsStale(message.CreatedAt, session.ItemType == "audio", len(citedHere) > 0, lostPassage(citedHere)) {
-				superseded[i] = true
-				break
-			}
-		}
-		// A question and its answer stand or fall together. Without this the
-		// model could be shown a question whose answer was withheld.
-		if superseded[i] && message.Role == "assistant" && i > 0 && messages[i-1].Role == "user" && recorded[messages[i-1].ID] == nil {
-			superseded[i-1] = true
-		}
 	}
 	// Sources are what a new answer can rest on: the item itself or the
 	// members of the collection, whatever the caller has read, and the
@@ -272,58 +217,61 @@ func (db *DB) LoadChatConversation(ctx context.Context, session *models.Transcri
 	for id := range read {
 		relied[id] = true
 	}
-	for i, message := range messages {
-		if !superseded[i] {
-			conversation.Current = append(conversation.Current, message)
-			for id := range cited[i] {
-				relied[id] = true
-			}
-			for id := range recorded[message.ID] {
-				relied[id] = true
-			}
+	for _, message := range messages {
+		sources, known := recorded[message.ID]
+		superseded := false
+		switch {
+		case known:
+			superseded = moved(sources)
+		case session.ItemType == "collection":
+			// Nothing left in the database proves which transcripts this used.
+			// Its citations can be incomplete, its timestamp can be later than
+			// a replacement, and recordings come and go. An answer that might
+			// be wrong is set aside, and asking again costs one question.
+			superseded = true
+			message.SourceUntracked = true
+		case session.ItemType == "audio":
+			state, exists := current[session.ItemID]
+			superseded = !exists || state.unrecordedItemAnswerIsStale(message.CreatedAt)
+		}
+		if superseded {
+			// These point at passages that may no longer exist.
+			message.Citations = json.RawMessage(`[]`)
+			conversation.Superseded = append(conversation.Superseded, message)
 			continue
 		}
-		// These point at passages that may no longer exist.
-		message.Citations = json.RawMessage(`[]`)
-		conversation.Superseded = append(conversation.Superseded, message)
+		conversation.Current = append(conversation.Current, message)
+		for id := range sources {
+			relied[id] = true
+		}
 	}
 	for _, state := range states {
 		// A recording still on its first attempt has no words to rely on, so
 		// finishing it cannot make an answer wrong.
-		if state.HasText && (state.AddedAt != nil || relied[state.ID]) {
+		if state.HasText && (state.Member || relied[state.ID]) {
 			conversation.Sources[state.ID] = state.Revision
 		}
 	}
 	return conversation, nil
 }
 
-// unrecordedAnswerIsStale decides for an answer that did not record its
-// revisions: one from before this change, or from an old server still running
-// during a deploy. cites means it points at this recording, and lostPassage
-// that a passage it points at no longer exists.
+// unrecordedItemAnswerIsStale decides for an answer in a recording's own chat
+// that did not record its revision: one from before this change, or from an
+// old server still running during a deploy.
 //
 // Its timestamp cannot be trusted. An old server can read the old words and
-// save the answer after a new server has published new ones. So once a
-// recording has been replaced, no such answer about it counts as current. That
-// can set aside a correct answer, which costs one more question. Showing a
-// wrong one as current would cost more.
-func (s chatSourceState) unrecordedAnswerIsStale(moment time.Time, itemChat, cites, lostPassage bool) bool {
-	switch {
-	case s.Deleted || s.Revision >= 2:
-		// Either replaced, or deleted and nobody can tell any more.
-		return itemChat || cites || (s.AddedAt != nil && !s.AddedAt.After(moment))
-	case !itemChat:
-		// Revision 0 means nothing was replaced since tracking began, and 1 is
-		// a first result unless an older server published it. Both can hide a
-		// replacement, which only the cited passages reveal.
-		return lostPassage
-	default:
-		// An item's conversation used to be deleted when its transcript was
-		// retried or replaced, so at revision 0 what is left is current. Its passages may
-		// have been filled in later. At revision 1 they are newer than the
-		// answer, or missing, only if an older server replaced the transcript.
-		return s.Revision == 1 && (s.PublishedAt == nil || moment.Before(*s.PublishedAt))
-	}
+// save the answer after a new server has published new ones. So once the
+// recording has been replaced, no such answer counts as current. That can set
+// aside a correct answer, which costs one more question. Showing a wrong one
+// as current would cost more.
+//
+// Older servers delete this conversation when its transcript is replaced, so
+// at revision 0 what is left is current, even if the passages were filled in
+// later. At revision 1 the passages are newer than the answer, or missing,
+// only if an older server replaced the transcript.
+func (s chatSourceState) unrecordedItemAnswerIsStale(moment time.Time) bool {
+	return s.Revision >= 2 ||
+		(s.Revision == 1 && (s.PublishedAt == nil || moment.Before(*s.PublishedAt)))
 }
 
 // CheckChatSources reports ErrChatSourceChanged if any transcript changed
@@ -375,10 +323,10 @@ const chatSessionBusyRetries = 11
 // refusal, so a late answer can neither appear nor seed a later one.
 //
 // Lock order: recordings by ID, then the conversation, and it never waits for
-// the conversation. Servers from before this change lock a recording and then
-// its conversation when they publish, while account deletion locks them the
-// other way round. No single order suits both, so this gives up its locks and
-// starts again instead of waiting for the second one.
+// the conversation. Publication locks a recording and then deletes its
+// conversation, while account deletion locks them the other way round. No
+// single order suits both, so this gives up its locks and starts again instead
+// of waiting for the second one.
 func (db *DB) SaveChatTurn(ctx context.Context, sources ChatSources, question, answer *models.TranscriptChatMessage) error {
 	for attempt := 0; ; attempt++ {
 		err := db.trySaveChatTurn(ctx, sources, question, answer)

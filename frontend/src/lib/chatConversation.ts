@@ -1,7 +1,7 @@
 import type { ChatItemType, ChatMessage, ChatResponse } from './api';
 
 export type ConversationMessage = ChatMessage & {
-  /** The transcript behind this message has been replaced since. */
+  /** The server no longer counts this message as current. */
   superseded?: boolean;
 };
 
@@ -27,8 +27,12 @@ export function isSourceChanged(err: unknown): boolean {
   return typeof err === 'object' && err !== null && (err as { error?: unknown }).error === 'source_changed';
 }
 
-export function supersededNote(itemType: ChatItemType): string {
+export function supersededNote(itemType: ChatItemType, message: ConversationMessage): string {
+  // Nobody knows whether anything changed, so the note must not say so.
+  if (message.source_untracked) {
+    return 'This answer was saved before Media Tools tracked transcript changes. Ask again for an answer based on the current collection.';
+  }
   return itemType === 'collection'
-    ? 'A recording in this collection changed since this answer.'
+    ? 'A recording in this collection was changed or deleted since this answer.'
     : 'This recording’s transcript changed since this answer.';
 }

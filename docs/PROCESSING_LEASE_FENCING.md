@@ -80,7 +80,19 @@ Issue: [#151](https://github.com/Shimizu-Technology/media-tools-api/issues/151) 
 - **Generated titles** return to the original file name on replacement. A name a person chose (`title_manually_set`) is never changed.
 - **Item and collection answers** are saved with `SaveChatTurn`, which takes a shared lock on every recording the question covered and refuses if any revision moved. The API answers 409 `source_changed` and saves nothing. A check before each provider call avoids paying for an answer that could not be saved.
 - **The covered revisions** are read in the same query as the title and words the prompt uses. `LoadChatConversation` refuses if one has moved since, and keeps a recording as a source even if it has left the collection in the meantime. The sources of a collection answer are its members, whatever was read for the question, and the recordings behind the answers that are still current. A recording that left stops counting once the answers about it are set aside.
-- **Earlier answers are kept** and returned in `superseded_messages`. They are never sent to the model.
+- **Item conversations are still deleted** when a replacement is published, as before.
+- **Collection conversations are kept**, as before. Answers that are out of date are now returned in `superseded_messages` and never sent to the model.
+
+### Keeping item conversations comes later
+
+Reading already handles an item answer whose transcript was replaced: it is set aside like a collection answer, and the web shows a note and **Ask again**. Publication does not rely on that yet. An instance from before this release reads every saved message as current and sends it to the model, so a conversation must not survive a replacement while one of those can run.
+
+**This release needs no rollout step or maintenance window,** because it does not keep anything an old instance would misread:
+
+- Item chats: the conversation is gone when the replacement commits. An old instance that finishes an answer after that cannot save it.
+- Collection chats: until the last old instance stops, it keeps showing and reusing out-of-date collection answers. It did so before this release, and this release does not make it worse.
+
+**The follow-up** that stops deleting item conversations must merge only after every running instance has this release. It must also extend the cleanup below to answers without a record.
 
 ### How an answer remembers its transcript
 
@@ -96,55 +108,40 @@ A separate column would need a migration. Servers from before this change also r
 
 ### Answers without a record
 
-Older answers have no record, and neither do answers that an old instance saves during a rolling deploy. An old instance can read the old words and save its answer after a new instance has published new ones, so its timestamp proves nothing. The rule therefore errs on the safe side: **once a recording has been replaced (revision 2 or more) or deleted, an answer without a record that covered it is out of date.** No rollout step or maintenance window is needed.
+Answers from before this release have no record, and neither do answers that an old instance saves during a rolling deploy. An old instance can read the old words and save its answer after a new instance has published new ones, so a timestamp proves nothing.
 
-Revision 0 or 1 can hide a replacement: one from before migration 061 left the revision at 0, and an old instance that replaces such a transcript sets it to 1. For collection answers the cited passages settle it. Only publishing a transcript replaces a recording's passages, and it gives each one a new ID, so **an answer that cites a passage that no longer exists is out of date.** This compares no times, so it also catches an answer that was being written during the replacement. Layout, title, summary and a rejected retry leave the passages alone, and filling in missing passages cannot affect an answer that cited none. Item chats are not checked this way: older servers deleted the conversation when a transcript was retried or replaced, so only an answer caught in that moment could be left.
+**Collections: an answer without a record is always out of date.** It is never sent to the model, whatever it cites and whichever recordings are in the collection now. Citations can leave out a recording the answer used, recordings leave and return, and a replacement from before migration 061 left the revision at 0, so nothing in the database can prove such an answer is current. The server marks these messages with `source_untracked`, and the web says the answer was saved before changes were tracked instead of claiming that something changed.
 
-The cost is that a correct answer from before this release is also set aside if its recording had already been replaced. The reader sees it greyed out with **Ask again**.
+The cost is that every collection answer from before this release is greyed out with **Ask again**, including correct ones. Answers that an old instance saves during the deploy join them, so no rollout step or maintenance window is needed.
 
-**What cannot be detected.** These concern only collection answers without a record (saved before this release or by an old instance) that used a recording *without citing it*:
+**Item chats: an answer without a record is out of date once its recording has been replaced** (revision 2 or more). Older servers also delete an item's conversation when its transcript is replaced, so what is left at revision 0 or 1 belongs to the current words. At revision 1 an answer older than the current passages is out of date too, because only a replacement by an old instance leaves that order.
 
-- The recording was replaced while its revision stayed at 0 or became 1, as above.
-- The recording is no longer in the collection. An answer that was set aside because of it becomes current again when the recording is removed from the collection.
-- The answer repeats an earlier answer in the conversation that is now out of date.
-
-They stay visible as current and can be sent to the model as context. An answer saved by this release always has a record, but it can repeat one of these while it is still in the conversation.
+**What cannot be detected.** Collection chats have no such case. Item chats have one, and only for an answer saved by an old instance: it read the recording, another old instance then published a replacement that left the revision at 0 (before migration 061) or took it from 0 to 1, and only then did the first one open the conversation. It opens a new conversation and reads the new passages, but it still has the earlier title. That answer counts as current until the recording is replaced again. It cannot happen once the last old instance has stopped.
 
 ### Lock order
 
-`SaveChatTurn` locks recordings in ID order, then the conversation. It never waits for the conversation: if that is busy it releases everything and starts again. Servers from before this change lock a recording and then delete its conversation when they publish, while account deletion locks conversations first. Waiting in either order could deadlock with one of them.
+`SaveChatTurn` locks recordings in ID order, then the conversation. It never waits for the conversation: if that is busy it releases everything and starts again. Publication locks a recording and then deletes its conversation, while account deletion locks conversations first. Waiting in either order could deadlock with one of them.
 
 ### Rolling back this change
 
-No schema change is involved, but an older server does not know that kept answers can be out of date. It would show them as current and send them to the model. The older server deleted them at publication, so removing them matches its own behavior.
+No schema change is involved, but an older server reads every saved message as current and sends it to the model. So no older server may serve chat until publishing has stopped and the cleanup is done. This follows the same order as the schema rollback above.
 
-With the target database confirmed, run this statement twice:
+1. Close admission, including chat reads and questions, and stop automatic restarts of this release. Drain or stop every instance and worker that can publish a transcript, and confirm that each has exited. A replacement published after the cleanup could leave an answer the cleanup did not see.
+2. Keep the older build out of service. With the target database confirmed, run the statement below once.
+3. Start the older build, confirm readiness, and only then reopen admission.
 
-1. **Just before the rollback**, as written. This closes the window in which the older server would show answers that are already out of date.
-2. **Again after the last instance of this release has exited**, because it can publish until then. Replace `now()` with that time plus ten minutes, which allows for answers the older server had already started. Wait until that moment has passed. Without the limit, the statement would also delete good answers the older server saves later about recordings that were replaced in the past.
-
-It compares recorded revisions, so recordings without passages are covered too.
+The statement removes item answers whose recorded revision is no longer current. This release deletes those conversations itself, so expect `DELETE 0`. Any other count means something kept a conversation across a replacement.
 
 <!-- rollback-cleanup: TestRollbackCleanupRemovesOutOfDateAnswers runs this block -->
 ```sql
-WITH limits AS (
-  SELECT now() AS answered_before
-), item_messages AS (
-  SELECT m.id, m.created_at, m.citations, a.source_revision AS current_revision
-  FROM transcript_chat_messages m
-  JOIN transcript_chat_sessions s ON s.id = m.session_id AND s.item_type = 'audio'
-  JOIN audio_transcriptions a ON a.id = s.item_id
-), recorded AS (
-  SELECT q.id AS question_id, (r->>'answer_id')::uuid AS answer_id, (r->>'source_revision')::bigint AS revision
-  FROM item_messages q CROSS JOIN LATERAL jsonb_array_elements(q.citations) r
-  WHERE jsonb_exists(r, 'source_revision')
-)
 DELETE FROM transcript_chat_messages m
-USING limits, item_messages i LEFT JOIN recorded r ON i.id IN (r.question_id, r.answer_id)
-WHERE m.id = i.id AND CASE
-  WHEN r.revision IS NOT NULL THEN r.revision <> i.current_revision
-  ELSE i.current_revision >= 2 AND i.created_at < limits.answered_before
-END;
+USING transcript_chat_messages q
+  JOIN transcript_chat_sessions s ON s.id = q.session_id AND s.item_type = 'audio'
+  JOIN audio_transcriptions a ON a.id = s.item_id
+  CROSS JOIN LATERAL jsonb_array_elements(q.citations) r
+WHERE m.session_id = q.session_id
+  AND m.id::text IN (q.id::text, r->>'answer_id')
+  AND (r->>'source_revision')::bigint <> a.source_revision;
 ```
 
-Collection conversations are left alone. The older server never separated them, so they return to how they worked before.
+Collection conversations are left alone. The older server never separated them, so they return to how they worked before: it shows out-of-date collection answers as current and sends them to the model.

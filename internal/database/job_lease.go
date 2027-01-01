@@ -357,7 +357,7 @@ func (db *DB) CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome(
 
 	// Count a transcript from before revisions were tracked. Then revision 1
 	// always means a first result and 2 or more always means a replacement,
-	// which is what tells a collection whether an earlier answer is affected.
+	// which is how an item answer without a recorded revision is judged.
 	revisionStep := 1
 	if prior.SourceRevision == 0 && strings.TrimSpace(prior.TranscriptText) != "" {
 		revisionStep = 2
@@ -432,9 +432,13 @@ func (db *DB) CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome(
 			return AudioCompletionOutcome{}, fmt.Errorf("queue transcript formatting: %w", err)
 		}
 	}
-	// Earlier questions and answers stay. They recorded the revision they were
-	// based on, so LoadChatConversation now reports them as superseded: the
-	// reader keeps what they asked, and the model never sees those answers again.
+	// Delete the item's conversation while servers from before #151 can still be
+	// running. They would show an answer from the replaced transcript as current
+	// and send it to the model. LoadChatConversation can already set such answers
+	// aside, so a later release can keep them once every reader does.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM transcript_chat_sessions WHERE item_type='audio' AND item_id=$1`, audio.ID); err != nil {
+		return AudioCompletionOutcome{}, err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM audio_chunk_checkpoints WHERE audio_id=$1`, audio.ID); err != nil {
 		return AudioCompletionOutcome{}, err
 	}

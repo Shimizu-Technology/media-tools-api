@@ -187,7 +187,7 @@ function ItemDetail({ itemType, itemId }: { itemType?: string; itemId?: string }
   const canAsk = type === 'audio' ? canAskAboutAudio(audio) : complete;
   // Segments and the conversation stay as they are while a retry runs or if a
   // replacement is rejected. They reload once an accepted replacement
-  // advances source_revision, and earlier answers are then marked as old.
+  // advances source_revision.
   const contentKey = type === 'audio' ? `${type}:${itemId}:${audio?.source_revision ?? 0}` : `${type}:${itemId}:${complete}`;
 
   useEffect(() => {
@@ -443,7 +443,7 @@ function ItemDetail({ itemType, itemId }: { itemType?: string; itemId?: string }
   // The menu retry runs on a finished recording without the inline notes, so
   // it says what a used retry replaces before starting (#150).
   const confirmRetryAudio = () => {
-    if (!window.confirm('Retry transcription? Your current transcript stays readable while it runs. Media Tools checks the new attempt and keeps your current transcript if it finds speech missing, though the check can miss some gaps. If the new version is used, its summary starts fresh and earlier answers are marked as out of date.')) return;
+    if (!window.confirm('Retry transcription? Your current transcript stays readable while it runs. Media Tools checks the new attempt and keeps your current transcript if it finds speech missing, though the check can miss some gaps. If the new version is used, its summary and conversation start fresh.')) return;
     retryAudio();
   };
 
@@ -636,7 +636,7 @@ function ProgressNote({ label, progress, hasRetainedTranscript = false, onStop, 
       {progress > 0 && <div className="mt-3 h-1 overflow-hidden rounded-full bg-separator"><div className="h-full rounded-full bg-accent-fill transition-[width] duration-500" style={{ width: `${Math.min(progress, 100)}%` }} /></div>}
       <p className="mt-2 text-callout text-text-secondary">
         {hasRetainedTranscript
-          ? 'Retrying in the background. Your earlier transcript, summary and conversation stay readable below until the new version passes its checks. If the new version is used, its summary starts fresh and earlier answers are marked as out of date.'
+          ? 'Retrying in the background. Your earlier transcript, summary and conversation stay readable below until the new version passes its checks. If the new version is used, its summary and conversation start fresh.'
           : 'This keeps going if you leave. The transcript and summary appear here by themselves.'}
       </p>
       {onStop && <Button variant="plain" className="-ml-4 mt-1" onClick={onStop} busy={stopping}>Stop processing</Button>}
@@ -660,7 +660,7 @@ function FailedNote({ type, message, retryReason, hasRetainedTranscript = false,
       : 'This PDF could not be read';
   const copy = type === 'audio'
     ? (retryReason || (hasRetainedTranscript
-      ? 'Your earlier transcript, summary and conversation are still readable below. You can try again without re-uploading. If a new version is used, its summary starts fresh and earlier answers are marked as out of date.'
+      ? 'Your earlier transcript, summary and conversation are still readable below. You can try again without re-uploading. If a new version is used, its summary and conversation start fresh.'
       : 'The recording is saved, so trying again does not need the file.'))
     : type === 'transcript'
       ? 'Trying again starts a new attempt for the same link. This one stays until you delete it.'
@@ -779,7 +779,7 @@ function PartialCoverageBanner({
               Retry transcription
             </Button>
             <p className="text-meta text-text-secondary">
-              Your current transcript stays readable while Media Tools retries. Media Tools checks the new attempt and keeps the earlier version if it finds speech missing, though the check can miss some gaps. If the new version is used, its summary starts fresh and earlier answers are marked as out of date.
+              Your current transcript stays readable while Media Tools retries. Media Tools checks the new attempt and keeps the earlier version if it finds speech missing, though the check can miss some gaps. If the new version is used, its summary and conversation start fresh.
             </p>
           </div>
         )}

@@ -120,6 +120,25 @@ func (f *fenceFixture) replace(id, words string) {
 	f.must(f.publish(id, f.retry(id), words))
 }
 
+// replaceKeepingChat replaces a transcript and leaves the item's conversation
+// in place. Publication still deletes it, and a later release will stop doing
+// that, so everything that reads a conversation must already cope.
+func (f *fenceFixture) replaceKeepingChat(id, words string) {
+	f.t.Helper()
+	var kept struct {
+		Sessions string `db:"sessions"`
+		Messages string `db:"messages"`
+	}
+	f.must(f.db.GetContext(f.ctx, &kept, `SELECT
+		(SELECT COALESCE(jsonb_agg(to_jsonb(s)), '[]')::text FROM transcript_chat_sessions s
+		 WHERE s.item_type='audio' AND s.item_id=$1) AS sessions,
+		(SELECT COALESCE(jsonb_agg(to_jsonb(m)), '[]')::text FROM transcript_chat_messages m
+		 JOIN transcript_chat_sessions s ON s.id=m.session_id WHERE s.item_type='audio' AND s.item_id=$1) AS messages`, id))
+	f.replace(id, words)
+	f.exec(`INSERT INTO transcript_chat_sessions SELECT * FROM jsonb_populate_recordset(NULL::transcript_chat_sessions, $1::jsonb)`, kept.Sessions)
+	f.exec(`INSERT INTO transcript_chat_messages SELECT * FROM jsonb_populate_recordset(NULL::transcript_chat_messages, $1::jsonb)`, kept.Messages)
+}
+
 func (f *fenceFixture) audio(id string) *models.AudioTranscription {
 	f.t.Helper()
 	at, err := f.db.GetAudioTranscription(f.ctx, id)
@@ -501,16 +520,38 @@ func TestReplacementSupersedesEarlierAnswers(t *testing.T) {
 		f.must(err)
 		unchanged("a stopped retry")
 
+		// A server from before this change reads every message as current, so
+		// the item's conversation must be gone and not only set aside.
 		f.replace(id, secondWords)
-		f.expect(item, "", "Q: Monday|Monday")
+		if left, err := f.db.ListChatMessages(f.ctx, item.ID, 100); err != nil || len(left) != 0 {
+			f.t.Fatalf("an older server can still read %d item messages: %v", len(left), err)
+		}
 		f.expect(both, "", "Q: Ana|Ana")
 		f.expect(unrelated, "Q: Ana|Ana", "")
 
-		// Asking again starts a clean conversation beside the old one.
+		item = f.session("audio", id)
 		f.ask(item, "Friday", id)
 		f.ask(both, "Friday", id)
-		f.expect(item, "Q: Friday|Friday", "Q: Monday|Monday")
+		f.expect(item, "Q: Friday|Friday", "")
 		f.expect(both, "Q: Friday|Friday", "Q: Ana|Ana")
+	})
+}
+
+// Reading is ready for a release that keeps an item's conversation.
+func TestKeptItemAnswersAreSetAside(t *testing.T) {
+	forEachFenceProtocol(t, func(f *fenceFixture) {
+		id := f.recording()
+		item := f.session("audio", id)
+		f.ask(item, "Monday", id)
+		f.replaceKeepingChat(id, secondWords)
+		f.expect(item, "", "Q: Monday|Monday")
+		for _, message := range f.conversation(item).Superseded {
+			if message.SourceUntracked {
+				f.t.Errorf("recorded %s message is marked as untracked", message.Role)
+			}
+		}
+		f.ask(item, "Friday", id)
+		f.expect(item, "Q: Friday|Friday", "Q: Monday|Monday")
 	})
 }
 
@@ -588,13 +629,13 @@ func TestAnswerWithoutRecordedSourcesFailsSafe(t *testing.T) {
 			f := *f
 			f.t = t
 			id, other := f.recording(), f.recording()
-			item, cites, shares, unrelated := f.session("audio", id), f.collection(id, other), f.collection(id, other), f.collection(other)
+			item, cites, shares := f.session("audio", id), f.collection(id, other), f.collection(id, other)
 			late := func(session *models.TranscriptChatSession, cite string) func() {
 				question, answer := f.answer(session, "Monday", cite)
 				return func() { f.saveUnrecorded(question, answer) }
 			}
-			saves := []func(){late(item, id), late(cites, id), late(shares, other), late(unrelated, other)}
-			f.replace(id, secondWords)
+			saves := []func(){late(item, id), late(cites, id), late(shares, other)}
+			f.replaceKeepingChat(id, secondWords)
 			for _, save := range saves {
 				save()
 			}
@@ -603,7 +644,6 @@ func TestAnswerWithoutRecordedSourcesFailsSafe(t *testing.T) {
 				f.ask(session, "Friday", id)
 				f.expect(session, "Q: Friday|Friday", "Q: Monday|Monday")
 			}
-			f.expect(unrelated, "Q: Monday|Monday", "")
 		})
 		t.Run("recording that was never replaced", func(t *testing.T) {
 			f := *f
@@ -611,14 +651,13 @@ func TestAnswerWithoutRecordedSourcesFailsSafe(t *testing.T) {
 			tracked, untracked := f.recording(), f.recording()
 			f.exec(`UPDATE audio_transcriptions SET source_revision=0 WHERE id=$1`, untracked)
 			for _, id := range []string{tracked, untracked} {
-				for _, session := range []*models.TranscriptChatSession{f.session("audio", id), f.collection(id)} {
-					f.saveUnrecorded(f.answer(session, "Monday", id))
-					f.expect(session, "Q: Monday|Monday", "")
-				}
+				session := f.session("audio", id)
+				f.saveUnrecorded(f.answer(session, "Monday", id))
+				f.expect(session, "Q: Monday|Monday", "")
 			}
 			// The first tracked publication replaces the untracked words.
 			session := f.session("audio", untracked)
-			f.replace(untracked, secondWords)
+			f.replaceKeepingChat(untracked, secondWords)
 			f.expect(session, "", "Q: Monday|Monday")
 		})
 		t.Run("replaced by an old instance before this release", func(t *testing.T) {
@@ -626,11 +665,26 @@ func TestAnswerWithoutRecordedSourcesFailsSafe(t *testing.T) {
 			f := *f
 			f.t = t
 			id := f.recording()
-			for _, session := range []*models.TranscriptChatSession{f.session("audio", id), f.collection(id)} {
-				f.saveUnrecorded(f.answer(session, "Monday", id))
-				f.replacePassages(id, secondWords)
-				f.expect(session, "", "Q: Monday|Monday")
-			}
+			session := f.session("audio", id)
+			f.saveUnrecorded(f.answer(session, "Monday", id))
+			f.replacePassages(id, secondWords)
+			f.expect(session, "", "Q: Monday|Monday")
+		})
+		t.Run("passages filled in later", func(t *testing.T) {
+			// They are newer than the answer, and nothing was replaced.
+			f := *f
+			f.t = t
+			id := f.recording()
+			f.exec(`UPDATE audio_transcriptions SET source_revision=0 WHERE id=$1`, id)
+			tx, err := f.db.BeginTxx(f.ctx, nil)
+			f.must(err)
+			defer tx.Rollback()
+			f.must(replaceMediaSegmentsTx(f.ctx, tx, "audio", id, nil))
+			f.must(tx.Commit())
+			session := f.session("audio", id)
+			f.saveUnrecorded(f.answer(session, "Monday"))
+			f.must(f.db.EnsureLegacyMediaSegments(f.ctx, "audio", id, firstWords, []models.MediaSegment{{Text: firstWords}}, nil))
+			f.expect(session, "Q: Monday|Monday", "")
 		})
 		t.Run("old answer between a recorded question and its answer", func(t *testing.T) {
 			// The sources of a turn must not vouch for a stranger.
@@ -639,7 +693,7 @@ func TestAnswerWithoutRecordedSourcesFailsSafe(t *testing.T) {
 			id := f.recording()
 			session := f.session("audio", id)
 			_, stray := f.answer(session, "Monday", id)
-			f.replace(id, secondWords)
+			f.replaceKeepingChat(id, secondWords)
 			f.ask(session, "Friday", id)
 			f.exec(`INSERT INTO transcript_chat_messages(session_id,role,content,citations,created_at)
 				SELECT $1,'assistant',$2,$3,created_at + INTERVAL '1 microsecond' FROM transcript_chat_messages
@@ -677,8 +731,7 @@ func TestRecordedSourcesStayInternal(t *testing.T) {
 	})
 }
 
-// Publication by a server from before this change locks the recording and then
-// deletes its conversation. Account deletion goes the other way. A turn being
+// Publication locks the recording and then deletes its conversation. Account deletion goes the other way. A turn being
 // saved must not deadlock with either, because the victim could be the
 // publication, after the transcription was already paid for.
 func TestSavingATurnDoesNotDeadlock(t *testing.T) {
@@ -695,7 +748,7 @@ func TestSavingATurnDoesNotDeadlock(t *testing.T) {
 				return done
 			}
 		}
-		t.Run("publication by an old server", func(t *testing.T) {
+		t.Run("publication", func(t *testing.T) {
 			f := *f
 			f.t = t
 			id, session, save := start(&f)
@@ -749,55 +802,48 @@ func TestRollbackCleanupRemovesOutOfDateAnswers(t *testing.T) {
 	_, rest, _ := strings.Cut(string(document), "<!-- rollback-cleanup:")
 	_, rest, _ = strings.Cut(rest, "```sql\n")
 	cleanup, _, found := strings.Cut(rest, "```")
-	if !found || strings.Count(cleanup, "now()") != 1 {
-		t.Fatalf("rollback cleanup not found in the document: %q", cleanup)
+	if !found {
+		t.Fatal("rollback cleanup not found in the document")
 	}
 	forEachFenceProtocol(t, func(f *fenceFixture) {
+		// It covers every recording in the database, so never commit it.
+		clean := func(check func(tx *sqlx.Tx)) {
+			f.t.Helper()
+			tx, err := f.db.BeginTxx(f.ctx, nil)
+			f.must(err)
+			defer tx.Rollback()
+			_, err = tx.ExecContext(f.ctx, cleanup)
+			f.must(err)
+			check(tx)
+		}
+		expect := func(tx *sqlx.Tx, name string, session *models.TranscriptChatSession, want string) {
+			f.t.Helper()
+			var out []string
+			f.must(tx.SelectContext(f.ctx, &out, `SELECT content FROM transcript_chat_messages WHERE session_id=$1 ORDER BY created_at`, session.ID))
+			if got := strings.Join(out, "|"); got != want {
+				f.t.Errorf("%s keeps %q, want %q", name, got, want)
+			}
+		}
+
 		replaced, steady := f.recording(), f.recording()
 		item, kept, both := f.session("audio", replaced), f.session("audio", steady), f.collection(replaced)
 		f.ask(item, "Monday", replaced)
 		f.ask(kept, "Ana", steady)
+		f.saveUnrecorded(f.answer(kept, "Older server", steady))
 		f.ask(both, "Monday", replaced)
-		oldQuestion, oldAnswer := f.answer(item, "Old instance", replaced)
-		f.replace(replaced, secondWords)
-		f.saveUnrecorded(oldQuestion, oldAnswer)
+		f.replaceKeepingChat(replaced, secondWords)
 		f.ask(item, "Friday", replaced)
+		clean(func(tx *sqlx.Tx) {
+			expect(tx, "replaced recording", item, "Q: Friday|Friday")
+			expect(tx, "unchanged recording", kept, "Q: Ana|Ana|Q: Older server|Older server")
+			expect(tx, "collection", both, "Q: Monday|Monday")
+		})
 
-		contents := func(tx *sqlx.Tx, session *models.TranscriptChatSession) string {
-			var out []string
-			f.must(tx.SelectContext(f.ctx, &out, `SELECT content FROM transcript_chat_messages WHERE session_id=$1 ORDER BY created_at`, session.ID))
-			return strings.Join(out, "|")
-		}
-		for name, run := range map[string]struct {
-			sql, item     string
-			withoutTiming bool
-		}{
-			"before the rollback": {sql: cleanup, item: "Q: Friday|Friday"},
-			"without passages":    {sql: cleanup, item: "Q: Friday|Friday", withoutTiming: true},
-			// Everything here was saved after this limit, so only the record
-			// can tell. The older server's own answers are not touched.
-			"after the rollback": {sql: strings.Replace(cleanup, "now()", "now() - INTERVAL '1 hour'", 1),
-				item: "Q: Old instance|Old instance|Q: Friday|Friday"},
-		} {
-			// It covers every recording in the database, so never commit it.
-			tx, err := f.db.BeginTxx(f.ctx, nil)
-			f.must(err)
-			if run.withoutTiming {
-				f.must(replaceMediaSegmentsTx(f.ctx, tx, "audio", replaced, nil))
-			}
-			_, err = tx.ExecContext(f.ctx, run.sql)
-			f.must(err)
-			if got := contents(tx, item); got != run.item {
-				f.t.Errorf("%s: replaced recording keeps %q, want %q", name, got, run.item)
-			}
-			if got := contents(tx, kept); got != "Q: Ana|Ana" {
-				f.t.Errorf("%s: unchanged recording keeps %q", name, got)
-			}
-			if got := contents(tx, both); got != "Q: Monday|Monday" {
-				f.t.Errorf("%s: collection keeps %q", name, got)
-			}
-			f.must(tx.Rollback())
-		}
+		// What this release leaves behind needs no cleanup.
+		f.replace(replaced, firstWords)
+		item = f.session("audio", replaced)
+		f.ask(item, "Monday", replaced)
+		clean(func(tx *sqlx.Tx) { expect(tx, "conversation after a replacement", item, "Q: Monday|Monday") })
 	})
 }
 
@@ -885,7 +931,7 @@ func TestCollectionAnswerSourceRules(t *testing.T) {
 			item, both := f.session("audio", id), f.collection(id, other)
 			f.ask(item, "Monday", id)
 			f.ask(both, "Ana", other)
-			f.replace(id, secondWords)
+			f.replaceKeepingChat(id, secondWords)
 			tx, err := f.db.BeginTxx(f.ctx, nil)
 			f.must(err)
 			defer tx.Rollback()
@@ -930,21 +976,22 @@ func (f *fenceFixture) leave(session *models.TranscriptChatSession, audioID stri
 	f.exec(`DELETE FROM collection_items WHERE collection_id=$1 AND item_id=$2`, session.ItemID, audioID)
 }
 
+func (f *fenceFixture) join(session *models.TranscriptChatSession, audioID string) {
+	f.t.Helper()
+	f.exec(`INSERT INTO collection_items(collection_id,item_type,item_id,added_at) VALUES($1,'audio',$2,clock_timestamp())`, session.ItemID, audioID)
+}
+
 // A replacement sets an answer aside. Deleting the recording afterwards takes
 // its revision with it, and must not bring the answer back (#151).
 func TestDeletingARecordingDoesNotRestoreItsAnswers(t *testing.T) {
 	forEachFenceProtocol(t, func(f *fenceFixture) {
 		for _, c := range []struct {
-			name               string
-			unrecorded, leaves bool
-			cites              bool
+			name          string
+			leaves, cites bool
 		}{
 			{name: "recorded", cites: true},
 			{name: "recorded without a citation"},
 			{name: "recorded, then left the collection", leaves: true},
-			{name: "unrecorded", unrecorded: true, cites: true},
-			{name: "unrecorded, then left the collection", unrecorded: true, cites: true, leaves: true},
-			{name: "unrecorded without a citation", unrecorded: true},
 		} {
 			f.t.Run(c.name, func(t *testing.T) {
 				f := *f
@@ -955,11 +1002,7 @@ func TestDeletingARecordingDoesNotRestoreItsAnswers(t *testing.T) {
 				if c.cites {
 					cite = doomed
 				}
-				if c.unrecorded {
-					f.saveUnrecorded(f.answer(session, "Monday", cite))
-				} else {
-					f.ask(session, "Monday", cite)
-				}
+				f.ask(session, "Monday", cite)
 				f.expect(session, "Q: Monday|Monday", "")
 				f.replace(doomed, secondWords)
 				f.expect(session, "", "Q: Monday|Monday")
@@ -978,84 +1021,122 @@ func TestDeletingARecordingDoesNotRestoreItsAnswers(t *testing.T) {
 			f := *f
 			f.t = t
 			first, doomed := f.recording(), f.recording()
-			recorded, unrecorded := f.collection(first), f.collection(first)
-			f.ask(recorded, "Ana", first)
-			f.saveUnrecorded(f.answer(unrecorded, "Ana", first))
-			for _, session := range []*models.TranscriptChatSession{recorded, unrecorded} {
-				f.exec(`INSERT INTO collection_items(collection_id,item_type,item_id,added_at) VALUES($1,'audio',$2,clock_timestamp())`, session.ItemID, doomed)
-			}
+			session := f.collection(first)
+			f.ask(session, "Ana", first)
+			f.join(session, doomed)
 			f.must(f.db.DeleteAudioTranscriptionForActor(f.ctx, doomed, &f.user, nil))
-			f.expect(recorded, "Q: Ana|Ana", "")
-			f.expect(unrecorded, "Q: Ana|Ana", "")
+			f.expect(session, "Q: Ana|Ana", "")
 		})
 	})
 }
 
-// Citations are older than revisions. A recording replaced before migration
-// 061 still has revision 0, so only the cited passages can tell.
-func TestCitedPassagesRevealUntrackedReplacement(t *testing.T) {
+// Nothing proves which transcripts a collection answer without a record used.
+// Every attempt to work it out from citations, membership or times has missed
+// a case, so it is out of date whatever happened or did not happen (#151).
+func TestUnrecordedCollectionAnswerIsAlwaysOutOfDate(t *testing.T) {
 	forEachFenceProtocol(t, func(f *fenceFixture) {
-		untracked := func(f *fenceFixture) string {
-			id := f.recording()
-			f.exec(`UPDATE audio_transcriptions SET source_revision=0 WHERE id=$1`, id)
-			return id
-		}
-		for _, timing := range []string{"before", "after"} {
-			f.t.Run("answer saved "+timing+" the replacement", func(t *testing.T) {
+		for _, c := range []struct {
+			name string
+			// The answer used both recordings. It cites these.
+			cites func(used, other string) []string
+			then  func(f *fenceFixture, session *models.TranscriptChatSession, used string)
+		}{
+			{name: "no change at all"},
+			{name: "no change, without a citation", cites: func(_, _ string) []string { return nil }},
+			{name: "a recording it does not cite was replaced, then left",
+				cites: func(_, other string) []string { return []string{other} },
+				then: func(f *fenceFixture, session *models.TranscriptChatSession, used string) {
+					f.replace(used, secondWords)
+					f.expect(session, "", "Q: Monday|Monday")
+					f.leave(session, used)
+				}},
+			{name: "a recording left and came back",
+				cites: func(_, other string) []string { return []string{other} },
+				then: func(f *fenceFixture, session *models.TranscriptChatSession, used string) {
+					f.leave(session, used)
+					f.expect(session, "", "Q: Monday|Monday")
+					f.join(session, used)
+				}},
+			{name: "replaced while away, then came back",
+				cites: func(_, other string) []string { return []string{other} },
+				then: func(f *fenceFixture, session *models.TranscriptChatSession, used string) {
+					f.leave(session, used)
+					f.replace(used, secondWords)
+					f.join(session, used)
+				}},
+			{name: "replaced before revisions were tracked",
+				cites: func(_, other string) []string { return []string{other} },
+				then: func(f *fenceFixture, _ *models.TranscriptChatSession, used string) {
+					f.exec(`UPDATE audio_transcriptions SET source_revision=0 WHERE id=$1`, used)
+					f.replacePassages(used, secondWords)
+				}},
+			{name: "every recording left",
+				then: func(f *fenceFixture, session *models.TranscriptChatSession, _ string) {
+					f.exec(`DELETE FROM collection_items WHERE collection_id=$1`, session.ItemID)
+				}},
+		} {
+			f.t.Run(c.name, func(t *testing.T) {
 				f := *f
 				f.t = t
-				id, other := untracked(&f), untracked(&f)
-				session, unrelated := f.collection(id, other), f.collection(id, other)
-				question, answer := f.answer(session, "Monday", other, id)
-				f.saveUnrecorded(f.answer(unrelated, "Ana", other))
-				if timing == "before" {
-					f.saveUnrecorded(question, answer)
-					f.expect(session, "Q: Monday|Monday", "")
+				used, other := f.recording(), f.recording()
+				session := f.collection(used, other)
+				cite := []string{used, other}
+				if c.cites != nil {
+					cite = c.cites(used, other)
 				}
-				f.replacePassages(id, secondWords)
-				if timing == "after" {
-					// It read the old words and is newer than the new passages,
-					// so comparing times would call it current.
-					f.saveUnrecorded(question, answer)
+				f.saveUnrecorded(f.answer(session, "Monday", cite...))
+				if c.then != nil {
+					c.then(&f, session, used)
 				}
 				f.expect(session, "", "Q: Monday|Monday")
-				f.expect(unrelated, "Q: Ana|Ana", "")
+				for _, message := range f.conversation(session).Superseded {
+					if !message.SourceUntracked {
+						t.Errorf("%s message does not say that its sources are unknown", message.Role)
+					}
+				}
 
-				f.ask(session, "Friday", id)
-				f.expect(session, "Q: Friday|Friday", "Q: Monday|Monday")
+				// Asking again gives an answer that can be tracked.
+				f.join(session, f.recording())
+				f.ask(session, "Ana", other)
+				f.expect(session, "Q: Ana|Ana", "Q: Monday|Monday")
 			})
 		}
-		f.t.Run("passages filled in later", func(t *testing.T) {
+		f.t.Run("saved by an old instance beside recorded answers", func(t *testing.T) {
+			// A rolling deploy: both versions write to one conversation, and
+			// no transcript changes. Only the answer with a record is trusted,
+			// and the old one neither borrows that record nor harms it.
 			f := *f
 			f.t = t
-			id := untracked(&f)
-			tx, err := f.db.BeginTxx(f.ctx, nil)
-			f.must(err)
-			defer tx.Rollback()
-			f.must(replaceMediaSegmentsTx(f.ctx, tx, "audio", id, nil))
-			f.must(tx.Commit())
-			item, both := f.session("audio", id), f.collection(id)
-			f.saveUnrecorded(f.answer(item, "Monday"))
-			f.saveUnrecorded(f.answer(both, "Monday"))
-			f.must(f.db.EnsureLegacyMediaSegments(f.ctx, "audio", id, firstWords, []models.MediaSegment{{Text: firstWords}}, nil))
-			f.expect(item, "Q: Monday|Monday", "")
-			f.expect(both, "Q: Monday|Monday", "")
+			left, kept := f.recording(), f.recording()
+			session := f.collection(left, kept)
+			f.ask(session, "Ana", kept)
+			f.saveUnrecorded(f.answer(session, "Old instance", left))
+			f.ask(session, "Friday", kept)
+			f.expect(session, "Q: Ana|Ana|Q: Friday|Friday", "Q: Old instance|Old instance")
+			for _, message := range f.conversation(session).Current {
+				if message.SourceUntracked {
+					t.Errorf("recorded %s message is marked as untracked", message.Role)
+				}
+			}
+
+			f.replace(left, secondWords)
+			f.expect(session, "", "Q: Ana|Ana|Q: Old instance|Old instance|Q: Friday|Friday")
+			for _, message := range f.conversation(session).Superseded {
+				if old := strings.HasSuffix(message.Content, "Old instance"); message.SourceUntracked != old {
+					t.Errorf("%q: untracked = %t, want %t", message.Content, message.SourceUntracked, old)
+				}
+			}
 		})
-		f.t.Run("other changes to the recording", func(t *testing.T) {
+		f.t.Run("does not hold on to a recording that left", func(t *testing.T) {
 			f := *f
 			f.t = t
-			id := untracked(&f)
-			session := f.collection(id)
-			f.saveUnrecorded(f.answer(session, "Monday", id))
-			layout := f.claim("audio_transcript_formatting", id, `{}`)
-			f.must(f.db.CompleteAudioTranscriptFormattingWithLease(f.ctx, layout, id, 0, firstWords, "local", "v1"))
-			_, err := f.db.RenameAudioTranscriptionForActor(f.ctx, id, &f.user, nil, "Board review")
-			f.must(err)
-			f.must(f.db.EnsureLegacyMediaSegments(f.ctx, "audio", id, firstWords, []models.MediaSegment{{Text: firstWords}}, nil))
-			lease := f.retry(id)
-			_, err = f.db.RejectAudioReplacementWithLease(f.ctx, lease, id, "Some speech was missing.")
-			f.must(err)
-			f.expect(session, "Q: Monday|Monday", "")
+			left, kept := f.recording(), f.recording()
+			session := f.collection(left, kept)
+			f.saveUnrecorded(f.answer(session, "Monday", left))
+			f.leave(session, left)
+			if sources := f.conversation(session).Sources; len(sources) != 1 || sources[kept] != 1 {
+				t.Fatalf("sources = %v, want only the recording still in the collection", sources)
+			}
 		})
 	})
 }
@@ -1064,16 +1145,13 @@ func TestCitedPassagesRevealUntrackedReplacement(t *testing.T) {
 // is still part of the conversation.
 func TestRecordingThatLeftStopsCountingOnceItsAnswersAreSetAside(t *testing.T) {
 	forEachFenceProtocol(t, func(f *fenceFixture) {
-		for _, first := range []string{"recorded", "recorded without a citation", "unrecorded"} {
+		for _, first := range []string{"cited", "not cited"} {
 			removed, kept := f.recording(), f.recording()
 			session := f.collection(removed, kept)
-			switch first {
-			case "recorded":
+			if first == "cited" {
 				f.ask(session, "Monday", removed)
-			case "recorded without a citation":
+			} else {
 				f.ask(session, "Monday", kept)
-			default:
-				f.saveUnrecorded(f.answer(session, "Monday", removed))
 			}
 			f.leave(session, removed)
 
@@ -1125,7 +1203,7 @@ func TestAnswerWithoutRecordingsIsNotBlamedOnOne(t *testing.T) {
 }
 
 // The record sits with the question. When the limit falls between the two,
-// the answer alone cannot be judged, in either direction.
+// the answer alone cannot be judged, so it is left out.
 func TestHistoryLimitDoesNotSplitATurn(t *testing.T) {
 	forEachFenceProtocol(t, func(f *fenceFixture) {
 		kept, removed := f.recording(), f.recording()
@@ -1141,7 +1219,7 @@ func TestHistoryLimitDoesNotSplitATurn(t *testing.T) {
 		session := f.collection(kept, removed)
 		f.ask(session, "Monday", kept)
 		f.leave(session, removed)
-		// Without its record nothing links the first answer to this one.
+		// Without its record the first answer would look like an untracked one.
 		f.replace(removed, secondWords)
 		f.ask(session, "Ana", kept)
 		for limit, want := range map[int]string{

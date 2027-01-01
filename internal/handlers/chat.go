@@ -162,8 +162,8 @@ func (h *Handler) getChatResponse(c *gin.Context, target *chatTarget) {
 		return
 	}
 
-	// Older clients read only messages, so an answer from a replaced
-	// transcript never looks current to them.
+	// Older clients read only messages, so an answer that is out of date
+	// never looks current to them.
 	c.JSON(http.StatusOK, models.ChatResponse{
 		Session:            *session,
 		Messages:           conversation.Current,
@@ -189,7 +189,7 @@ func writeChatSourceChanged(c *gin.Context, itemType string, err error) bool {
 	}
 	message := "This recording's transcript changed while your question was being answered. Ask again to use the new transcript."
 	if itemType == "collection" {
-		message = "A recording in this collection changed while your question was being answered. Ask again to use its new transcript."
+		message = "A recording in this collection was changed or deleted while your question was being answered. Ask again to use the current recordings."
 	}
 	c.JSON(http.StatusConflict, models.ErrorResponse{
 		Error:   "source_changed",

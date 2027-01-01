@@ -57,6 +57,58 @@ final class ChatSourceChangedTests: XCTestCase {
         XCTAssertEqual(chat.error, refusal)
     }
 
+    /// Holds each history request until the test answers it.
+    @MainActor
+    private final class SlowHistory {
+        private var waiting: [CheckedContinuation<ChatResponse, Never>] = []
+        func load() async -> ChatResponse {
+            await withCheckedContinuation { waiting.append($0) }
+        }
+        func answer(_ index: Int, _ messages: [ChatMessage]) {
+            guard waiting.indices.contains(index) else { return XCTFail("history was not read \(index + 1) times") }
+            waiting[index].resume(returning: ChatResponse(messages: messages))
+        }
+        func waitForRequests(_ wanted: Int) async {
+            for _ in 0..<1_000 where waiting.count < wanted { await Task.yield() }
+        }
+    }
+
+    func testAnEarlierLoadCannotRestoreReplacedAnswers() async {
+        let history = SlowHistory()
+        let chat = ChatViewModel(loadHistory: { await history.load() }, ask: { _ in throw self.sourceChanged() })
+        let first = Task { await chat.load() }
+        await history.waitForRequests(1)
+        chat.input = "When?"
+        let sending = Task { await chat.send() }
+        await history.waitForRequests(2)
+        history.answer(1, [message("4", "assistant", "Ana")])
+        await sending.value
+        XCTAssertEqual(chat.messages.map(\.content), ["Ana"])
+
+        // The load from before the question finally returns.
+        history.answer(0, [message("2", "assistant", "Monday")])
+        await first.value
+        XCTAssertEqual(chat.messages.map(\.content), ["Ana"])
+        XCTAssertEqual(chat.input, "When?")
+    }
+
+    func testAnEarlierLoadCannotRemoveANewAnswer() async {
+        let history = SlowHistory()
+        let answer = [message("3", "user", "When?"), message("4", "assistant", "Friday")]
+        let chat = ChatViewModel(loadHistory: { await history.load() }, ask: { _ in ChatResponse(messages: answer) })
+        let first = Task { await chat.load() }
+        await history.waitForRequests(1)
+        chat.input = "When?"
+        let sending = Task { await chat.send() }
+        await history.waitForRequests(2)
+        history.answer(1, answer)
+        await sending.value
+        history.answer(0, [message("2", "assistant", "Monday")])
+        await first.value
+        XCTAssertEqual(chat.messages.map(\.content), ["When?", "Friday"])
+        XCTAssertFalse(chat.isSending)
+    }
+
     func testAnyOtherFailureKeepsTheConversation() async {
         let chat = ChatViewModel(
             loadHistory: { ChatResponse(messages: [self.message("2", "assistant", "Monday")]) },

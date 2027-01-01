@@ -185,11 +185,18 @@ func TestChatRefusesAnswerWhenTranscriptIsReplacedMidAnswer(t *testing.T) {
 
 			duringAnswer = func() error { return replace(audioID, "We ship on Friday. Ana owns the launch.") }
 			code, _, failure, body := call(http.MethodPost, path, "When do we ship, take two?")
-			if code != http.StatusConflict || failure.Error != "source_changed" || !strings.Contains(failure.Message, "Ask again") {
+			if code != http.StatusConflict || failure.Error != "source_changed" || !strings.Contains(failure.Message, "Ask again") ||
+				strings.Contains(failure.Message, "changed or deleted") != (kind == "collection") {
 				t.Fatalf("late answer: %d %s", code, body)
 			}
 			_, saved, _, body := call(http.MethodGet, path, "")
-			if len(saved.Messages) != 0 || len(saved.SupersededMessages) != 2 || strings.Contains(body, "take two") {
+			// The item's conversation is deleted with the old transcript, and
+			// the collection's is kept and set aside.
+			setAside := 0
+			if kind == "collection" {
+				setAside = 2
+			}
+			if len(saved.Messages) != 0 || len(saved.SupersededMessages) != setAside || strings.Contains(body, "take two") {
 				t.Fatalf("conversation after replacement: %s", body)
 			}
 
@@ -202,7 +209,7 @@ func TestChatRefusesAnswerWhenTranscriptIsReplacedMidAnswer(t *testing.T) {
 				t.Fatalf("new question was sent with replaced context: %s", last)
 			}
 			_, saved, _, body = call(http.MethodGet, path, "")
-			if len(saved.Messages) != 2 || len(saved.SupersededMessages) != 2 {
+			if len(saved.Messages) != 2 || len(saved.SupersededMessages) != setAside {
 				t.Fatalf("conversation after asking again: %s", body)
 			}
 
@@ -281,7 +288,11 @@ func TestChatRefusesAnswerWhenTranscriptIsReplacedMidAnswer(t *testing.T) {
 			}
 			prompts = nil
 			code, failure, body := askAcross(t, path, "When do we ship?", func() {
-				must(replace(audioID, "We ship on Friday. Ana owns the launch."))
+				// What a replacement commits to the recording. A full one also
+				// deletes the item's conversation, and the lock holds that.
+				_, err := db.ExecContext(ctx, `UPDATE audio_transcriptions SET transcript_text='We ship on Friday. Ana owns the launch.',
+					original_name='Friday launch', source_revision=source_revision+1 WHERE id=$1`, audioID)
+				must(err)
 			})
 			refused(t, path, code, failure, body)
 			if len(prompts) != 0 {
@@ -324,6 +335,33 @@ func TestChatRefusesAnswerWhenTranscriptIsReplacedMidAnswer(t *testing.T) {
 		last := prompts[len(prompts)-1]
 		if code != http.StatusOK || strings.Contains(last, "take one") || strings.Contains(last, first) {
 			t.Fatalf("replaced answer was sent to the model again: %d %s\n%s", code, body, last)
+		}
+	})
+
+	// An instance from before this release keeps answering during a deploy. Its
+	// answers have no record, and the next question must not build on them.
+	t.Run("collection answer saved by an old instance", func(t *testing.T) {
+		kept, other := recording(t), recording(t)
+		collectionID := collect(t, kept, other)
+		path := "/collections/" + collectionID + "/chat"
+		if code, _, _, body := call(http.MethodPost, path, "Who owns the launch?"); code != http.StatusOK {
+			t.Fatalf("first answer: %d %s", code, body)
+		}
+		recorded := fmt.Sprintf("Answer %d", len(prompts))
+		for role, content := range map[string]string{"user": "Old instance question", "assistant": "Old instance answer"} {
+			_, err := db.ExecContext(ctx, `INSERT INTO transcript_chat_messages(session_id,role,content,citations)
+				SELECT id,$2,$3,'[]' FROM transcript_chat_sessions WHERE item_type='collection' AND item_id=$1`, collectionID, role, content)
+			must(err)
+		}
+		_, saved, _, body := call(http.MethodGet, path, "")
+		if len(saved.Messages) != 2 || len(saved.SupersededMessages) != 2 ||
+			strings.Count(body, `"source_untracked":true`) != 2 || strings.Contains(body, "answer_id") || strings.Contains(body, "source_revision") {
+			t.Fatalf("conversation with an old instance's answer: %s", body)
+		}
+		code, _, _, body := call(http.MethodPost, path, "When do we ship?")
+		last := prompts[len(prompts)-1]
+		if code != http.StatusOK || strings.Contains(last, "Old instance") || !strings.Contains(last, recorded) {
+			t.Fatalf("history sent to the model: %d %s\n%s", code, body, last)
 		}
 	})
 

@@ -10,6 +10,8 @@ final class ChatViewModel {
     var input = ""
     var error: String?
 
+    /// Counts history loads, so a slow one cannot undo a newer one.
+    private var loadGeneration = 0
     private let loadHistory: () async throws -> ChatResponse
     private let ask: (String) async throws -> ChatResponse
 
@@ -25,10 +27,11 @@ final class ChatViewModel {
     var question: String { input.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     func load() async {
+        loadGeneration += 1
+        let generation = loadGeneration
         // A failure looks like an empty conversation, and asking still works.
-        if let response = try? await loadHistory() {
-            messages = response.messages
-        }
+        guard let response = try? await loadHistory(), generation == loadGeneration else { return }
+        messages = response.messages
     }
 
     func send() async {
@@ -46,6 +49,10 @@ final class ChatViewModel {
             // Remove the optimistic user message, then append the real pair
             messages.removeAll { $0.id == tempId }
             messages.append(contentsOf: response.messages)
+            isSending = false
+            // A load that began before this answer does not know about it, and
+            // a recording may have been replaced since the last one.
+            await load()
         } catch {
             // Hand the message back so a failed send never loses what was typed.
             messages.removeAll { $0.id == tempId }
