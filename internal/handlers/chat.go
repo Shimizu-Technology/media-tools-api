@@ -27,6 +27,8 @@ type chatTarget struct {
 	Title        string
 	UserID       *string
 	APIKeyID     *string
+	// Sources is the transcript revision that Text and Title were read from.
+	Sources database.ChatSources
 }
 
 func (h *Handler) loadTranscriptChatTarget(c *gin.Context) (*chatTarget, *models.ErrorResponse, int) {
@@ -85,6 +87,7 @@ func (h *Handler) loadAudioChatTarget(c *gin.Context) (*chatTarget, *models.Erro
 		Title:        at.OriginalName,
 		UserID:       actor.UserID,
 		APIKeyID:     actor.APIKeyID,
+		Sources:      database.ChatSources{at.ID: at.SourceRevision},
 	}, nil, 0
 }
 
@@ -148,7 +151,7 @@ func (h *Handler) getChatResponse(c *gin.Context, target *chatTarget) {
 		return
 	}
 
-	conversation, err := h.DB.LoadChatConversation(c.Request.Context(), session, 100)
+	conversation, err := h.DB.LoadChatConversation(c.Request.Context(), session, 100, nil)
 	if err != nil {
 		log.Printf("Chat messages load failed (session %s): %v", session.ID, err)
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
@@ -256,9 +259,13 @@ func (h *Handler) postChatResponse(c *gin.Context, target *chatTarget, req model
 		return
 	}
 
-	// Load this before the evidence below. It records which transcript each
-	// recording has now, and the answer is saved only if that still holds.
-	conversation, err := h.DB.LoadChatConversation(c.Request.Context(), session, 40)
+	// Load this before the evidence below. It refuses if the transcript was
+	// replaced since the target was read, because the title may describe the
+	// old words. The answer is saved only if the revisions still hold.
+	conversation, err := h.DB.LoadChatConversation(c.Request.Context(), session, 40, target.Sources)
+	if writeChatSourceChanged(c, target.ItemType, err) {
+		return
+	}
 	if err != nil {
 		log.Printf("Chat history load failed (session %s): %v", session.ID, err)
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse{

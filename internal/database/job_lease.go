@@ -432,9 +432,9 @@ func (db *DB) CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome(
 			return AudioCompletionOutcome{}, fmt.Errorf("queue transcript formatting: %w", err)
 		}
 	}
-	// Earlier questions and answers stay. Their timestamps now precede the new
-	// passages, so LoadChatConversation reports them as superseded: the reader
-	// keeps what they asked, and the model never sees those answers again.
+	// Earlier questions and answers stay. They recorded the revision they were
+	// based on, so LoadChatConversation now reports them as superseded: the
+	// reader keeps what they asked, and the model never sees those answers again.
 	if _, err := tx.ExecContext(ctx, `DELETE FROM audio_chunk_checkpoints WHERE audio_id=$1`, audio.ID); err != nil {
 		return AudioCompletionOutcome{}, err
 	}

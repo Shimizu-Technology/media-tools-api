@@ -310,10 +310,14 @@ func (h *Handler) PostCollectionChat(c *gin.Context) {
 		return
 	}
 
-	// Load this before the evidence below. It records which transcript each
-	// recording in the collection has now, and the answer is saved only if all
-	// of them still hold.
-	conversation, err := h.DB.LoadChatConversation(c.Request.Context(), session, 40)
+	// Load this before the evidence below. The contents above came first, so it
+	// checks that none of them has been replaced, and it keeps them as sources
+	// even if one has left the collection since. The answer is saved only if
+	// every revision still holds.
+	conversation, err := h.DB.LoadChatConversation(c.Request.Context(), session, 40, database.CollectionChatSources(contents))
+	if writeChatSourceChanged(c, "collection", err) {
+		return
+	}
 	if err != nil {
 		log.Printf("Collection chat history load failed (session %s): %v", session.ID, err)
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse{

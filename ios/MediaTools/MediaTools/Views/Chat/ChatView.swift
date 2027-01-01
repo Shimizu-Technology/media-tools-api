@@ -1,25 +1,21 @@
 import SwiftUI
 
 struct ChatView: View {
-    let itemType: String
-    let itemId: String
     let onCitationTap: ((Citation) -> Void)?
     @Environment(\.openURL) private var openURL
     @Environment(AIProcessingConsentManager.self) private var aiProcessingConsent
 
-    @State private var messages: [ChatMessage] = []
-    @State private var input = ""
-    @State private var isSending = false
-    @State private var error: String?
+    @State private var model: ChatViewModel
     @State private var reportTarget: AIContentReportTarget?
     @FocusState private var inputFocused: Bool
 
-    private let service = MediaToolsService.shared
-
     init(itemType: String, itemId: String, onCitationTap: ((Citation) -> Void)? = nil) {
-        self.itemType = itemType
-        self.itemId = itemId
         self.onCitationTap = onCitationTap
+        let service = MediaToolsService.shared
+        _model = State(initialValue: ChatViewModel(
+            loadHistory: { try await service.getChatHistory(itemType: itemType, itemId: itemId) },
+            ask: { try await service.chat(itemType: itemType, itemId: itemId, message: $0) }
+        ))
     }
 
     var body: some View {
@@ -28,7 +24,7 @@ struct ChatView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 16) {
-                        ForEach(messages, id: \.stableId) { message in
+                        ForEach(model.messages, id: \.stableId) { message in
                             ChatBubble(
                                 message: message,
                                 onCitationTap: openCitation,
@@ -37,7 +33,7 @@ struct ChatView: View {
                                 .id(message.stableId)
                         }
 
-                        if isSending {
+                        if model.isSending {
                             ProgressNote(text: "Thinking…")
                                 .id("loading")
                         }
@@ -46,9 +42,9 @@ struct ChatView: View {
                     .pageMargin()
                     .padding(.vertical)
                 }
-                .onChange(of: messages.count) {
+                .onChange(of: model.messages.count) {
                     withMotion(Theme.quick) {
-                        proxy.scrollTo(messages.last?.stableId, anchor: .bottom)
+                        proxy.scrollTo(model.messages.last?.stableId, anchor: .bottom)
                     }
                 }
             }
@@ -57,11 +53,11 @@ struct ChatView: View {
 
             // Input bar
             HStack(alignment: .bottom, spacing: 8) {
-                TextField("Ask about this", text: $input, axis: .vertical)
+                TextField("Ask about this", text: $model.input, axis: .vertical)
                     .lineLimit(1...4)
                     .focused($inputFocused)
                     // Leave the composer available for restoring a failed question.
-                    .disabled(isSending)
+                    .disabled(model.isSending)
                     .submitLabel(.send)
                     .onSubmit { Task { await send() } }
                     .padding(.horizontal, 16)
@@ -82,10 +78,10 @@ struct ChatView: View {
                         .foregroundStyle(Theme.onAccent)
                         .frame(width: 44, height: 44)
                         .background(Theme.accentFill, in: Circle())
-                        .opacity(input.isEmpty || isSending ? 0.45 : 1)
+                        .opacity(model.input.isEmpty || model.isSending ? 0.45 : 1)
                 }
                 .buttonStyle(PressFeedbackButtonStyle())
-                .disabled(input.isEmpty || isSending)
+                .disabled(model.input.isEmpty || model.isSending)
                 .accessibilityLabel("Send")
                 .accessibilityIdentifier("chat.send")
             }
@@ -94,57 +90,29 @@ struct ChatView: View {
             .barBackground()
         }
         .background(Theme.background)
-        .task { await loadHistory() }
+        .task { await model.load() }
         .onAppear { inputFocused = true }
         .sheet(item: $reportTarget) { target in
             AIContentReportSheet(target: target)
         }
         .alert("Couldn't send message", isPresented: Binding(
-            get: { error != nil },
-            set: { if !$0 { error = nil } }
+            get: { model.error != nil },
+            set: { if !$0 { model.error = nil } }
         )) {
-            Button("OK", role: .cancel) { error = nil }
+            Button("OK", role: .cancel) { model.error = nil }
         } message: {
-            Text(error ?? "Please try again.")
-        }
-    }
-
-    private func loadHistory() async {
-        do {
-            let response = try await service.getChatHistory(itemType: itemType, itemId: itemId)
-            messages = response.messages
-        } catch {
-            // No history yet, that's fine
+            Text(model.error ?? "Please try again.")
         }
     }
 
     private func send() async {
-        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = model.question
         guard !text.isEmpty else { return }
         guard await aiProcessingConsent.requestPermission() else { return }
-        guard !isSending, input.trimmingCharacters(in: .whitespacesAndNewlines) == text else { return }
-
-        let tempId = UUID().uuidString
-        messages.append(ChatMessage(id: tempId, role: "user", content: text, citations: nil))
-        input = ""
-        isSending = true
+        // The composer stays editable while consent is being asked for.
+        guard !model.isSending, model.question == text else { return }
         Haptics.light()
-
-        do {
-            let response = try await service.chat(itemType: itemType, itemId: itemId, message: text)
-            // Remove the optimistic user message, then append the real pair
-            messages.removeAll { $0.id == tempId }
-            messages.append(contentsOf: response.messages)
-        } catch {
-            // Hand the message back so a failed send never loses what was typed.
-            messages.removeAll { $0.id == tempId }
-            if input.isEmpty {
-                input = text
-            }
-            self.error = error.localizedDescription
-        }
-
-        isSending = false
+        await model.send()
     }
 
     private func openCitation(_ citation: Citation) {

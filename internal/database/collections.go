@@ -226,6 +226,21 @@ type CollectionItemContent struct {
 	ItemType string
 	Title    string
 	Text     string
+	// SourceRevision is the transcript the title and text belong to. It comes
+	// from the same row read, and only recordings have one.
+	SourceRevision int64
+}
+
+// CollectionChatSources lists the recordings whose title or words these
+// contents hold, at the revision they were read.
+func CollectionChatSources(contents []CollectionItemContent) ChatSources {
+	sources := ChatSources{}
+	for _, content := range contents {
+		if content.ItemType == "audio" {
+			sources[content.ItemID] = content.SourceRevision
+		}
+	}
+	return sources
 }
 
 // GetCollectionItemContents fetches the text content of all completed items in a collection.
@@ -309,6 +324,8 @@ type collectionItemContentRow struct {
 	ID    string `db:"id"`
 	Title string `db:"title"`
 	Text  string `db:"text"`
+	// Only the audio query selects this.
+	SourceRevision int64 `db:"source_revision"`
 }
 
 func (db *DB) getCollectionBaseItems(ctx context.Context, collectionID string) ([]models.CollectionItem, error) {
@@ -449,7 +466,7 @@ func (db *DB) getOwnedCollectionItemContentsBatch(ctx context.Context, items []m
 	if len(groupedIDs["audio"]) > 0 {
 		var rows []collectionItemContentRow
 		if err := db.SelectContext(ctx, &rows, `
-			SELECT id, COALESCE(original_name, '') AS title, COALESCE(transcript_text, '') AS text
+			SELECT id, COALESCE(original_name, '') AS title, COALESCE(transcript_text, '') AS text, source_revision
 			FROM audio_transcriptions
 			WHERE id = ANY($1)
 			  -- A failed or rejected retry keeps its earlier transcript usable (#150).
@@ -464,7 +481,7 @@ func (db *DB) getOwnedCollectionItemContentsBatch(ctx context.Context, items []m
 			if row.Text == "" {
 				continue
 			}
-			results["audio"][row.ID] = CollectionItemContent{ItemID: row.ID, ItemType: "audio", Title: row.Title, Text: row.Text}
+			results["audio"][row.ID] = CollectionItemContent{ItemID: row.ID, ItemType: "audio", Title: row.Title, Text: row.Text, SourceRevision: row.SourceRevision}
 		}
 	}
 

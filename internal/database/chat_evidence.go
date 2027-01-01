@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jmoiron/sqlx"
 	"github.com/lib/pq"
 
@@ -55,56 +57,101 @@ type ChatConversation struct {
 	Sources    ChatSources
 }
 
+// chatSourceRecord is how a saved turn remembers one of its sources. The
+// records live in the citations of the question, which has none of its own.
+// A new column would need a migration and would break servers from before this
+// change, which read the table with SELECT *. They and their clients ignore a
+// question's citations. SegmentID stays empty so the record still decodes as
+// a citation there.
+type chatSourceRecord struct {
+	SegmentID string `json:"segment_id"`
+	ItemType  string `json:"item_type"`
+	ItemID    string `json:"item_id"`
+	// Revision is a pointer to tell a record from an ordinary citation.
+	Revision *int64 `json:"source_revision"`
+	// AnswerID names the answer these sources vouch for. Position is not
+	// enough: an older server can save its own answer in between.
+	AnswerID string `json:"answer_id"`
+}
+
+func encodeChatSources(sources ChatSources, answerID string) (json.RawMessage, error) {
+	records := make([]chatSourceRecord, 0, len(sources))
+	for id, revision := range sources {
+		records = append(records, chatSourceRecord{ItemType: "audio", ItemID: id, Revision: &revision, AnswerID: answerID})
+	}
+	return json.Marshal(records)
+}
+
 // chatSourceState is one recording as it relates to a conversation.
 type chatSourceState struct {
 	ID       string `db:"id"`
 	Revision int64  `db:"source_revision"`
 	HasText  bool   `db:"has_text"`
-	// PublishedAt is when the current passages were written. Publication
-	// replaces them all in one transaction, so the oldest marks the cutover.
+	// PublishedAt is when the current passages were written.
 	PublishedAt *time.Time `db:"published_at"`
 	// AddedAt is set while the recording belongs to the collection.
 	AddedAt *time.Time `db:"added_at"`
 }
 
 // LoadChatConversation reads a conversation and sorts out which answers still
-// match the published transcripts.
+// match the published transcripts. A turn saved by SaveChatTurn carries the
+// revisions it was based on, so that is an exact comparison. Answers from a
+// server that recorded nothing go through unrecordedAnswerIsStale.
 //
-// No column stores what an answer was based on. It follows from two facts that
-// SaveChatTurn and publication guarantee: an answer is saved only while its
-// source is still current, and both stamp their rows with the database clock
-// after taking the recording's row lock. An answer older than the passages
-// that are current now must therefore have come from earlier ones.
+// read holds the revisions of anything the caller already took from a
+// recording, such as its title. If one has moved, the caller's copy is out of
+// date and the result is ErrChatSourceChanged. Pass nil when only reading.
 //
 // The order of the reads matters. Messages come first, so a replacement that
 // lands in between marks them superseded instead of slipping past. Callers
 // must read evidence after this returns, so that Sources is never newer than
 // the evidence it vouches for.
-func (db *DB) LoadChatConversation(ctx context.Context, session *models.TranscriptChatSession, limit int) (*ChatConversation, error) {
+func (db *DB) LoadChatConversation(ctx context.Context, session *models.TranscriptChatSession, limit int, read ChatSources) (*ChatConversation, error) {
 	messages, err := db.ListChatMessages(ctx, session.ID, limit)
 	if err != nil {
 		return nil, err
 	}
 
-	// An answer can cite a recording that has since left the collection.
+	// A question or answer can rest on a recording that has since left the
+	// collection, so those are looked up by ID as well. That also makes them
+	// part of Sources.
 	cited := make([]map[string]bool, len(messages))
+	recorded := map[string]ChatSources{} // by message ID
 	ids := []string{}
 	if session.ItemType == "audio" {
 		ids = append(ids, session.ItemID)
 	}
+	for id := range read {
+		ids = append(ids, id)
+	}
 	for i := range messages {
-		var citations []models.Citation
-		if len(messages[i].Citations) > 0 {
-			if err := json.Unmarshal(messages[i].Citations, &citations); err != nil {
-				return nil, fmt.Errorf("read chat citations: %w", err)
+		cited[i] = map[string]bool{}
+		if len(messages[i].Citations) == 0 {
+			continue
+		}
+		var records []chatSourceRecord
+		if err := json.Unmarshal(messages[i].Citations, &records); err != nil {
+			return nil, fmt.Errorf("read chat citations: %w", err)
+		}
+		for _, record := range records {
+			if record.ItemType != "audio" {
+				continue
+			}
+			ids = append(ids, record.ItemID)
+			if record.Revision == nil {
+				cited[i][record.ItemID] = true
+				continue
+			}
+			for _, messageID := range []string{messages[i].ID, record.AnswerID} {
+				if recorded[messageID] == nil {
+					recorded[messageID] = ChatSources{}
+				}
+				recorded[messageID][record.ItemID] = *record.Revision
 			}
 		}
-		cited[i] = map[string]bool{}
-		for _, citation := range citations {
-			if citation.ItemType == "audio" {
-				cited[i][citation.ItemID] = true
-				ids = append(ids, citation.ItemID)
-			}
+		if messages[i].Role == "user" {
+			// The records are bookkeeping, not something to show.
+			messages[i].Citations = json.RawMessage(`[]`)
 		}
 	}
 	var collectionID *string
@@ -134,25 +181,42 @@ func (db *DB) LoadChatConversation(ctx context.Context, session *models.Transcri
 		Superseded: []models.TranscriptChatMessage{},
 		Sources:    ChatSources{},
 	}
+	revisions := make(ChatSources, len(states))
 	for _, state := range states {
+		revisions[state.ID] = state.Revision
 		// A recording still on its first attempt has no words to rely on, so
 		// finishing it cannot make an answer wrong.
 		if state.HasText {
 			conversation.Sources[state.ID] = state.Revision
 		}
 	}
+	for id, revision := range read {
+		if current, exists := revisions[id]; !exists || current != revision {
+			return nil, ErrChatSourceChanged
+		}
+	}
 
 	superseded := make([]bool, len(messages))
 	for i, message := range messages {
+		if sources, ok := recorded[message.ID]; ok {
+			for id, revision := range sources {
+				// A deleted recording was not replaced. Its answers stay as
+				// the history of what was asked.
+				if current, exists := revisions[id]; exists && current != revision {
+					superseded[i] = true
+				}
+			}
+			continue
+		}
 		for _, state := range states {
-			if state.replacedSince(message.CreatedAt, session.ItemType == "audio" || cited[i][state.ID]) {
+			if state.unrecordedAnswerIsStale(message.CreatedAt, session.ItemType == "audio" || cited[i][state.ID]) {
 				superseded[i] = true
 				break
 			}
 		}
 		// A question and its answer stand or fall together. Without this the
 		// model could be shown a question whose answer was withheld.
-		if superseded[i] && message.Role == "assistant" && i > 0 && messages[i-1].Role == "user" {
+		if superseded[i] && message.Role == "assistant" && i > 0 && messages[i-1].Role == "user" && recorded[messages[i-1].ID] == nil {
 			superseded[i-1] = true
 		}
 	}
@@ -168,25 +232,29 @@ func (db *DB) LoadChatConversation(ctx context.Context, session *models.Transcri
 	return conversation, nil
 }
 
-// replacedSince reports whether the recording's transcript was replaced after
-// the given moment. reliedOn means the message certainly used this recording,
+// unrecordedAnswerIsStale decides for an answer that did not record its
+// revisions: one from before this change, or from an old server still running
+// during a deploy. reliedOn means the answer certainly used this recording,
 // rather than merely sharing a collection with it.
-func (s chatSourceState) replacedSince(moment time.Time, reliedOn bool) bool {
-	// Revision 0 predates tracking: nothing has been replaced since then, and
-	// its passages may have been filled in long after the first answers.
-	if s.Revision == 0 {
+//
+// Its timestamp cannot be trusted. An old server can read the old words and
+// save the answer after a new server has published new ones. So once a
+// recording has been replaced, no such answer about it counts as current. That
+// can set aside a correct answer, which costs one more question. Showing a
+// wrong one as current would cost more.
+func (s chatSourceState) unrecordedAnswerIsStale(moment time.Time, reliedOn bool) bool {
+	switch {
+	case s.Revision == 0:
+		// Nothing has been replaced since tracking began.
 		return false
+	case s.Revision >= 2:
+		return reliedOn || (s.AddedAt != nil && !s.AddedAt.After(moment))
+	default:
+		// Revision 1 is a first result, except when an older server replaced
+		// a transcript from before tracking. Its passages are then newer than
+		// the answer, or missing, which a first result with answers never has.
+		return reliedOn && (s.PublishedAt == nil || moment.Before(*s.PublishedAt))
 	}
-	if !reliedOn {
-		// Publication counts an untracked earlier transcript as a revision, so
-		// 1 always means a first result, which replaced nothing.
-		if s.Revision < 2 || s.AddedAt == nil || s.AddedAt.After(moment) {
-			return false
-		}
-	}
-	// Every answer is saved after its passages exist. If there are none now,
-	// they have not been filled in since the last replacement.
-	return s.PublishedAt == nil || moment.Before(*s.PublishedAt)
 }
 
 // CheckChatSources reports ErrChatSourceChanged if any transcript changed
@@ -227,48 +295,89 @@ func compareChatSources(ctx context.Context, q sqlx.QueryerContext, sources Chat
 	return nil
 }
 
+// chatSessionBusyRetries allows about two seconds for whoever holds the
+// conversation to finish, like revokeSourceJobs.
+const chatSessionBusyRetries = 11
+
 // SaveChatTurn stores a question and its answer together, but only while
 // every transcript behind the answer is still the published one. The shared
 // row locks make a concurrent publication wait until the turn is committed,
 // or make this wait and then see the new revision. Nothing is saved on
 // refusal, so a late answer can neither appear nor seed a later one.
+//
+// Lock order: recordings by ID, then the conversation, and it never waits for
+// the conversation. Servers from before this change lock a recording and then
+// its conversation when they publish, while account deletion locks them the
+// other way round. No single order suits both, so this gives up its locks and
+// starts again instead of waiting for the second one.
 func (db *DB) SaveChatTurn(ctx context.Context, sources ChatSources, question, answer *models.TranscriptChatMessage) error {
+	for attempt := 0; ; attempt++ {
+		err := db.trySaveChatTurn(ctx, sources, question, answer)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "55P03" || attempt >= chatSessionBusyRetries {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After((5 * time.Millisecond) << min(attempt, 6)):
+		}
+	}
+}
+
+func (db *DB) trySaveChatTurn(ctx context.Context, sources ChatSources, question, answer *models.TranscriptChatMessage) error {
 	tx, err := db.BeginTxx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin chat turn: %w", err)
 	}
 	defer tx.Rollback()
-	// Conversation before recordings, the order account deletion uses.
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE transcript_chat_sessions SET updated_at = NOW() WHERE id = $1`, question.SessionID); err != nil {
-		return fmt.Errorf("touch chat session: %w", err)
-	}
 	if err := compareChatSources(ctx, tx, sources, "FOR SHARE"); err != nil {
 		return err
 	}
-	for _, message := range []*models.TranscriptChatMessage{question, answer} {
-		if err := insertChatMessage(ctx, tx, message); err != nil {
-			return err
-		}
+	var sessionID string
+	if err := tx.GetContext(ctx, &sessionID,
+		`SELECT id FROM transcript_chat_sessions WHERE id = $1 FOR NO KEY UPDATE NOWAIT`, question.SessionID); err != nil {
+		return fmt.Errorf("lock chat session: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE transcript_chat_sessions SET updated_at = NOW() WHERE id = $1`, sessionID); err != nil {
+		return fmt.Errorf("touch chat session: %w", err)
+	}
+
+	answer.ID = uuid.NewString()
+	stored := *question
+	if stored.Citations, err = encodeChatSources(sources, answer.ID); err != nil {
+		return fmt.Errorf("record chat sources: %w", err)
+	}
+	if err := insertChatMessage(ctx, tx, &stored); err != nil {
+		return err
+	}
+	if err := insertChatMessage(ctx, tx, answer); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit chat turn: %w", err)
 	}
+	question.ID, question.CreatedAt, question.Citations = stored.ID, stored.CreatedAt, json.RawMessage(`[]`)
 	return nil
 }
 
 // insertChatMessage uses clock_timestamp(), not the column default. NOW() is
-// when the transaction began, which can be before the locks it waited for.
+// when the transaction began, so a question and its answer would share one
+// timestamp and could be read back in either order.
 func insertChatMessage(ctx context.Context, q sqlx.QueryerContext, msg *models.TranscriptChatMessage) error {
 	if len(msg.Citations) == 0 {
 		msg.Citations = []byte(`[]`)
 	}
+	if msg.ID == "" {
+		msg.ID = uuid.NewString()
+	}
 	if err := q.QueryRowxContext(ctx, `
-		INSERT INTO transcript_chat_messages (session_id, role, content, model_used, citations, created_at)
-		VALUES ($1, $2, $3, $4, $5, clock_timestamp())
-		RETURNING id, created_at`,
-		msg.SessionID, msg.Role, msg.Content, msg.ModelUsed, msg.Citations,
-	).Scan(&msg.ID, &msg.CreatedAt); err != nil {
+		INSERT INTO transcript_chat_messages (id, session_id, role, content, model_used, citations, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp())
+		RETURNING created_at`,
+		msg.ID, msg.SessionID, msg.Role, msg.Content, msg.ModelUsed, msg.Citations,
+	).Scan(&msg.CreatedAt); err != nil {
 		return fmt.Errorf("failed to create chat message: %w", err)
 	}
 	return nil

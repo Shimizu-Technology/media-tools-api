@@ -4,12 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jmoiron/sqlx"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
 )
@@ -146,7 +150,7 @@ func (f *fenceFixture) session(itemType, itemID string) *models.TranscriptChatSe
 
 func (f *fenceFixture) conversation(session *models.TranscriptChatSession) *ChatConversation {
 	f.t.Helper()
-	conversation, err := f.db.LoadChatConversation(f.ctx, session, 100)
+	conversation, err := f.db.LoadChatConversation(f.ctx, session, 100, nil)
 	f.must(err)
 	return conversation
 }
@@ -526,29 +530,277 @@ func TestAnswerInFlightSurvivesRetryThatIsNotPublished(t *testing.T) {
 	})
 }
 
-// An answer can commit after publication began but before it got the row. The
-// transaction start time would then date the new passages before the answer
-// and present it as current.
-func TestAnswerSavedWhilePublicationWaitsIsSuperseded(t *testing.T) {
+// Answers come back in the order they were written, and a question and its
+// answer are saved in one transaction. Both would get the same timestamp from
+// NOW(), which leaves their order to chance.
+func TestChatTurnKeepsQuestionBeforeAnswer(t *testing.T) {
 	forEachFenceProtocol(t, func(f *fenceFixture) {
 		id := f.recording()
 		session := f.session("audio", id)
-		sources := f.conversation(session).Sources
 		question, answer := f.answer(session, "Monday", id)
-		lease := f.retry(id)
+		f.must(f.db.SaveChatTurn(f.ctx, f.conversation(session).Sources, question, answer))
+		if !question.CreatedAt.Before(answer.CreatedAt) {
+			f.t.Fatalf("question saved at %s, answer at %s", question.CreatedAt, answer.CreatedAt)
+		}
+		f.expect(session, "Q: Monday|Monday", "")
+	})
+}
 
+// The revision check and the write are one step only while the row stays
+// locked. A revoked lease normally hides a missing lock, so this asks for the
+// lock directly.
+func TestRevisionCheckHoldsTheRecording(t *testing.T) {
+	forEachFenceProtocol(t, func(f *fenceFixture) {
+		id := f.recording()
 		tx, err := f.db.BeginTxx(f.ctx, nil)
 		f.must(err)
 		defer tx.Rollback()
-		f.must(compareChatSources(f.ctx, tx, sources, "FOR SHARE"))
-		published := make(chan error, 1)
-		go func() { published <- f.publish(id, lease, secondWords) }()
-		f.waitForWaiters(1)
-		f.must(insertChatMessage(f.ctx, tx, question))
-		f.must(insertChatMessage(f.ctx, tx, answer))
-		f.must(tx.Commit())
-		f.must(<-published)
-		f.expect(session, "", "Q: Monday|Monday")
+		f.must(requireAudioRevisionTx(f.ctx, tx, id, 1))
+		_, err = f.db.ExecContext(f.ctx, `SELECT id FROM audio_transcriptions WHERE id=$1 FOR NO KEY UPDATE NOWAIT`, id)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
+			f.t.Fatalf("a publication could get the row after the check: %v", err)
+		}
+	})
+}
+
+// saveUnrecorded stores a turn the way servers from before this change do:
+// two separate inserts, and nothing about the transcript they used.
+func (f *fenceFixture) saveUnrecorded(question, answer *models.TranscriptChatMessage) {
+	f.t.Helper()
+	for _, message := range []*models.TranscriptChatMessage{question, answer} {
+		citations := message.Citations
+		if len(citations) == 0 {
+			citations = json.RawMessage(`[]`)
+		}
+		f.exec(`INSERT INTO transcript_chat_messages(session_id,role,content,model_used,citations) VALUES($1,$2,$3,'',$4)`,
+			message.SessionID, message.Role, message.Content, citations)
+	}
+}
+
+// During a rolling deploy an old instance reads the old words, a new one
+// publishes the replacement, and then the old one saves its answer. Nothing in
+// the row says so, and its timestamp is the newest of all (#151).
+func TestAnswerWithoutRecordedSourcesFailsSafe(t *testing.T) {
+	forEachFenceProtocol(t, func(f *fenceFixture) {
+		t := f.t
+		t.Run("saved by an old instance after the replacement", func(t *testing.T) {
+			f := *f
+			f.t = t
+			id, other := f.recording(), f.recording()
+			item, cites, shares, unrelated := f.session("audio", id), f.collection(id, other), f.collection(id, other), f.collection(other)
+			late := func(session *models.TranscriptChatSession, cite string) func() {
+				question, answer := f.answer(session, "Monday", cite)
+				return func() { f.saveUnrecorded(question, answer) }
+			}
+			saves := []func(){late(item, id), late(cites, id), late(shares, other), late(unrelated, other)}
+			f.replace(id, secondWords)
+			for _, save := range saves {
+				save()
+			}
+			for _, session := range []*models.TranscriptChatSession{item, cites, shares} {
+				f.expect(session, "", "Q: Monday|Monday")
+				f.ask(session, "Friday", id)
+				f.expect(session, "Q: Friday|Friday", "Q: Monday|Monday")
+			}
+			f.expect(unrelated, "Q: Monday|Monday", "")
+		})
+		t.Run("recording that was never replaced", func(t *testing.T) {
+			f := *f
+			f.t = t
+			tracked, untracked := f.recording(), f.recording()
+			f.exec(`UPDATE audio_transcriptions SET source_revision=0 WHERE id=$1`, untracked)
+			for _, id := range []string{tracked, untracked} {
+				for _, session := range []*models.TranscriptChatSession{f.session("audio", id), f.collection(id)} {
+					f.saveUnrecorded(f.answer(session, "Monday", id))
+					f.expect(session, "Q: Monday|Monday", "")
+				}
+			}
+			// The first tracked publication replaces the untracked words.
+			session := f.session("audio", untracked)
+			f.replace(untracked, secondWords)
+			f.expect(session, "", "Q: Monday|Monday")
+		})
+		t.Run("replaced by an old instance before this release", func(t *testing.T) {
+			// That step took an untracked transcript to revision 1.
+			f := *f
+			f.t = t
+			id := f.recording()
+			session := f.collection(id)
+			f.saveUnrecorded(f.answer(session, "Monday", id))
+			tx, err := f.db.BeginTxx(f.ctx, nil)
+			f.must(err)
+			defer tx.Rollback()
+			f.must(replaceMediaSegmentsTx(f.ctx, tx, "audio", id, []models.MediaSegment{{Text: secondWords}}))
+			f.must(tx.Commit())
+			f.expect(session, "", "Q: Monday|Monday")
+		})
+		t.Run("old answer between a recorded question and its answer", func(t *testing.T) {
+			// The sources of a turn must not vouch for a stranger.
+			f := *f
+			f.t = t
+			id := f.recording()
+			session := f.session("audio", id)
+			_, stray := f.answer(session, "Monday", id)
+			f.replace(id, secondWords)
+			f.ask(session, "Friday", id)
+			f.exec(`INSERT INTO transcript_chat_messages(session_id,role,content,citations,created_at)
+				SELECT $1,'assistant',$2,$3,created_at + INTERVAL '1 microsecond' FROM transcript_chat_messages
+				WHERE session_id=$1 AND role='user'`, session.ID, stray.Content, stray.Citations)
+			f.exec(`UPDATE transcript_chat_messages SET created_at=created_at + INTERVAL '1 second' WHERE session_id=$1 AND content='Friday'`, session.ID)
+			f.expect(session, "Q: Friday|Friday", "Monday")
+		})
+	})
+}
+
+// The recorded sources share a column with citations. They must survive in the
+// database and never reach a client.
+func TestRecordedSourcesStayInternal(t *testing.T) {
+	forEachFenceProtocol(t, func(f *fenceFixture) {
+		id := f.recording()
+		session := f.session("audio", id)
+		question, answer := f.answer(session, "Monday", id)
+		f.must(f.db.SaveChatTurn(f.ctx, f.conversation(session).Sources, question, answer))
+		saved := f.conversation(session).Current
+		for name, got := range map[string]json.RawMessage{"saved": question.Citations, "read": saved[0].Citations} {
+			if string(got) != "[]" {
+				f.t.Errorf("%s question exposes %s", name, got)
+			}
+		}
+		if !strings.Contains(string(saved[1].Citations), id) || strings.Contains(string(saved[1].Citations), "source_revision") {
+			f.t.Errorf("answer citations = %s", saved[1].Citations)
+		}
+		var records []chatSourceRecord
+		var stored json.RawMessage
+		f.must(f.db.GetContext(f.ctx, &stored, `SELECT citations FROM transcript_chat_messages WHERE id=$1`, question.ID))
+		f.must(json.Unmarshal(stored, &records))
+		if len(records) != 1 || records[0].ItemID != id || *records[0].Revision != 1 || records[0].AnswerID != answer.ID {
+			f.t.Errorf("stored sources = %s", stored)
+		}
+	})
+}
+
+// Publication by a server from before this change locks the recording and then
+// deletes its conversation. Account deletion goes the other way. A turn being
+// saved must not deadlock with either, because the victim could be the
+// publication, after the transcription was already paid for.
+func TestSavingATurnDoesNotDeadlock(t *testing.T) {
+	forEachFenceProtocol(t, func(f *fenceFixture) {
+		t := f.t
+		start := func(f *fenceFixture) (id string, session *models.TranscriptChatSession, save func() <-chan error) {
+			id = f.recording()
+			session = f.session("audio", id)
+			sources := f.conversation(session).Sources
+			question, answer := f.answer(session, "Monday", id)
+			return id, session, func() <-chan error {
+				done := make(chan error, 1)
+				go func() { done <- f.db.SaveChatTurn(f.ctx, sources, question, answer) }()
+				return done
+			}
+		}
+		t.Run("publication by an old server", func(t *testing.T) {
+			f := *f
+			f.t = t
+			id, session, save := start(&f)
+			tx, err := f.db.BeginTxx(f.ctx, nil)
+			f.must(err)
+			defer tx.Rollback()
+			_, err = tx.ExecContext(f.ctx, `UPDATE audio_transcriptions SET source_revision=source_revision+1 WHERE id=$1`, id)
+			f.must(err)
+			saved := save()
+			f.waitForWaiters(1)
+			if _, err := tx.ExecContext(f.ctx, `DELETE FROM transcript_chat_sessions WHERE id=$1`, session.ID); err != nil {
+				t.Fatalf("publication was stopped: %v", err)
+			}
+			f.must(tx.Commit())
+			if err := <-saved; !errors.Is(err, ErrChatSourceChanged) {
+				t.Fatalf("late answer returned %v", err)
+			}
+		})
+		t.Run("account deletion", func(t *testing.T) {
+			f := *f
+			f.t = t
+			id, session, save := start(&f)
+			tx, err := f.db.BeginTxx(f.ctx, nil)
+			f.must(err)
+			defer tx.Rollback()
+			_, err = tx.ExecContext(f.ctx, `DELETE FROM transcript_chat_sessions WHERE id=$1`, session.ID)
+			f.must(err)
+			saved := save()
+			// Long enough to reach the conversation. A version that waits
+			// there is holding the recording by now.
+			time.Sleep(150 * time.Millisecond)
+			if _, err := tx.ExecContext(f.ctx, `SELECT id FROM audio_transcriptions WHERE id=$1 FOR UPDATE`, id); err != nil {
+				t.Fatalf("account deletion was stopped: %v", err)
+			}
+			f.must(tx.Rollback())
+			// The conversation is free again, so the same turn goes through.
+			if err := <-saved; err != nil {
+				t.Fatalf("turn was not saved after the wait: %v", err)
+			}
+			f.expect(session, "Q: Monday|Monday", "")
+		})
+	})
+}
+
+// The operator runs this SQL from the document, so the test does too.
+func TestRollbackCleanupRemovesOutOfDateAnswers(t *testing.T) {
+	document, err := os.ReadFile(filepath.Join("..", "..", "docs", "PROCESSING_LEASE_FENCING.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rest, _ := strings.Cut(string(document), "<!-- rollback-cleanup:")
+	_, rest, _ = strings.Cut(rest, "```sql\n")
+	cleanup, _, found := strings.Cut(rest, "```")
+	if !found || strings.Count(cleanup, "now()") != 1 {
+		t.Fatalf("rollback cleanup not found in the document: %q", cleanup)
+	}
+	forEachFenceProtocol(t, func(f *fenceFixture) {
+		replaced, steady := f.recording(), f.recording()
+		item, kept, both := f.session("audio", replaced), f.session("audio", steady), f.collection(replaced)
+		f.ask(item, "Monday", replaced)
+		f.ask(kept, "Ana", steady)
+		f.ask(both, "Monday", replaced)
+		oldQuestion, oldAnswer := f.answer(item, "Old instance", replaced)
+		f.replace(replaced, secondWords)
+		f.saveUnrecorded(oldQuestion, oldAnswer)
+		f.ask(item, "Friday", replaced)
+
+		contents := func(tx *sqlx.Tx, session *models.TranscriptChatSession) string {
+			var out []string
+			f.must(tx.SelectContext(f.ctx, &out, `SELECT content FROM transcript_chat_messages WHERE session_id=$1 ORDER BY created_at`, session.ID))
+			return strings.Join(out, "|")
+		}
+		for name, run := range map[string]struct {
+			sql, item     string
+			withoutTiming bool
+		}{
+			"before the rollback": {sql: cleanup, item: "Q: Friday|Friday"},
+			"without passages":    {sql: cleanup, item: "Q: Friday|Friday", withoutTiming: true},
+			// Everything here was saved after this limit, so only the record
+			// can tell. The older server's own answers are not touched.
+			"after the rollback": {sql: strings.Replace(cleanup, "now()", "now() - INTERVAL '1 hour'", 1),
+				item: "Q: Old instance|Old instance|Q: Friday|Friday"},
+		} {
+			// It covers every recording in the database, so never commit it.
+			tx, err := f.db.BeginTxx(f.ctx, nil)
+			f.must(err)
+			if run.withoutTiming {
+				f.must(replaceMediaSegmentsTx(f.ctx, tx, "audio", replaced, nil))
+			}
+			_, err = tx.ExecContext(f.ctx, run.sql)
+			f.must(err)
+			if got := contents(tx, item); got != run.item {
+				f.t.Errorf("%s: replaced recording keeps %q, want %q", name, got, run.item)
+			}
+			if got := contents(tx, kept); got != "Q: Ana|Ana" {
+				f.t.Errorf("%s: unchanged recording keeps %q", name, got)
+			}
+			if got := contents(tx, both); got != "Q: Monday|Monday" {
+				f.t.Errorf("%s: collection keeps %q", name, got)
+			}
+			f.must(tx.Rollback())
+		}
 	})
 }
 
@@ -629,18 +881,38 @@ func TestCollectionAnswerSourceRules(t *testing.T) {
 				t.Fatalf("answer about a deleted recording returned %v", err)
 			}
 		})
-		t.Run("a replacement without timed passages", func(t *testing.T) {
+		t.Run("a replacement without passages", func(t *testing.T) {
 			f := *f
 			f.t = t
-			id := f.recording()
-			session := f.session("audio", id)
-			f.ask(session, "Monday", id)
+			id, other := f.recording(), f.recording()
+			item, both := f.session("audio", id), f.collection(id, other)
+			f.ask(item, "Monday", id)
+			f.ask(both, "Ana", other)
 			f.replace(id, secondWords)
 			tx, err := f.db.BeginTxx(f.ctx, nil)
 			f.must(err)
+			defer tx.Rollback()
 			f.must(replaceMediaSegmentsTx(f.ctx, tx, "audio", id, nil))
 			f.must(tx.Commit())
-			f.expect(session, "", "Q: Monday|Monday")
+			f.expect(item, "", "Q: Monday|Monday")
+			f.expect(both, "", "Q: Ana|Ana")
+
+			// A new answer about another recording is current, and stays so
+			// when the passages are filled in later.
+			f.ask(both, "Ana again", other)
+			f.expect(both, "Q: Ana again|Ana again", "Q: Ana|Ana")
+			f.must(f.db.EnsureLegacyMediaSegments(f.ctx, "audio", id, secondWords, []models.MediaSegment{{Text: secondWords}}, nil))
+			f.expect(both, "Q: Ana again|Ana again", "Q: Ana|Ana")
+		})
+		t.Run("an uncited recording counts after it leaves the collection", func(t *testing.T) {
+			f := *f
+			f.t = t
+			kept, removed := f.recording(), f.recording()
+			session := f.collection(kept, removed)
+			f.ask(session, "Ana", kept)
+			f.exec(`DELETE FROM collection_items WHERE collection_id=$1 AND item_id=$2`, session.ItemID, removed)
+			f.replace(removed, secondWords)
+			f.expect(session, "", "Q: Ana|Ana")
 		})
 	})
 }

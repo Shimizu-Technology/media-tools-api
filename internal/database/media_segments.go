@@ -15,7 +15,7 @@ import (
 
 // mediaSegmentBatchSize bounds each multi-row INSERT statement so long
 // transcripts finalize in a handful of round trips while staying well under
-// PostgreSQL's 65,535-parameter extended-protocol limit (3 + 500*5 = 2,503).
+// PostgreSQL's 65,535-parameter extended-protocol limit (2 + 500*5 = 2,502).
 const mediaSegmentBatchSize = 500
 
 const mediaSegmentColumns = `
@@ -102,19 +102,12 @@ func replaceMediaSegmentsTx(ctx context.Context, tx *sqlx.Tx, itemType, itemID s
 	// Serialise replacements for one polymorphic parent. Legacy backfills can be
 	// triggered by chat and summary requests at the same time; without this
 	// transaction-scoped lock both could delete, then collide on ordinal 0.
-	//
-	// The same round trip reads the clock. NOW() is when the transaction began,
-	// and an answer from the previous passages can still be saved between then
-	// and the parent lock. Stamping after the lock puts every such answer
-	// before the new passages, which is how LoadChatConversation tells it is
-	// out of date.
-	var publishedAt time.Time
-	if err := tx.QueryRowContext(ctx,
+	if _, err := tx.ExecContext(ctx,
 		// All callers have locked or created the parent in this transaction.
 		// Mark only that item so the trigger can reject older writers.
-		`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))::text, set_config('app.segment_parent', $1, true), clock_timestamp()`,
+		`SELECT pg_advisory_xact_lock(hashtextextended($1, 0)), set_config('app.segment_parent', $1, true)`,
 		itemType+":"+strings.ToLower(itemID),
-	).Scan(new(any), new(any), &publishedAt); err != nil {
+	); err != nil {
 		return fmt.Errorf("lock media segment replacement: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx,
@@ -144,7 +137,7 @@ func replaceMediaSegmentsTx(ctx context.Context, tx *sqlx.Tx, itemType, itemID s
 		if end > len(pending) {
 			end = len(pending)
 		}
-		if err := insertMediaSegmentBatchTx(ctx, tx, itemType, itemID, publishedAt, segments, pending[start:end]); err != nil {
+		if err := insertMediaSegmentBatchTx(ctx, tx, itemType, itemID, segments, pending[start:end]); err != nil {
 			return err
 		}
 	}
@@ -155,19 +148,18 @@ func insertMediaSegmentBatchTx(
 	ctx context.Context,
 	tx *sqlx.Tx,
 	itemType, itemID string,
-	publishedAt time.Time,
 	segments []models.MediaSegment,
 	batch []pendingMediaSegment,
 ) error {
 	var query strings.Builder
 	query.WriteString(`
 		INSERT INTO media_segments (
-			item_type, item_id, created_at, ordinal, start_ms, end_ms, page_number, text
+			item_type, item_id, ordinal, start_ms, end_ms, page_number, text
 		)
 		VALUES `)
 
-	args := make([]any, 0, 3+len(batch)*5)
-	args = append(args, itemType, itemID, publishedAt)
+	args := make([]any, 0, 2+len(batch)*5)
+	args = append(args, itemType, itemID)
 
 	// RETURNING has no ordering guarantee. Match by the original ordinal
 	// so each citation receives the ID of its own passage.
@@ -176,8 +168,8 @@ func insertMediaSegmentBatchTx(
 		if i > 0 {
 			query.WriteString(", ")
 		}
-		base := 4 + i*5
-		fmt.Fprintf(&query, "($1, $2, $3, $%d, $%d, $%d, $%d, $%d)", base, base+1, base+2, base+3, base+4)
+		base := 3 + i*5
+		fmt.Fprintf(&query, "($1, $2, $%d, $%d, $%d, $%d, $%d)", base, base+1, base+2, base+3, base+4)
 		seg := &segments[item.ordinal]
 		args = append(args,
 			item.ordinal,

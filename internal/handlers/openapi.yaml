@@ -353,7 +353,7 @@ components:
             $ref: "#/components/schemas/ChatMessage"
         superseded_messages:
           type: array
-          description: Optional. Earlier questions and answers based on a transcript that a verified retry has since replaced. Returned only when reading a conversation and omitted when there are none. Do not present these answers as current. Their citations are empty because the cited passages no longer exist, and they are never sent to the model as context. Ask the question again to use the current transcript.
+          description: Optional. Earlier questions and answers based on a transcript that a verified retry has since replaced. An answer saved before the server recorded which transcript it used is included once its recording has been replaced, because it can no longer be matched. Returned only when reading a conversation and omitted when there are none. Do not present these answers as current. Their citations are empty because the cited passages no longer exist, and they are never sent to the model as context. Ask the question again to use the current transcript.
           items:
             $ref: "#/components/schemas/ChatMessage"
 

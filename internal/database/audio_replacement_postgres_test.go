@@ -303,7 +303,7 @@ func runAudioReplacementCoverageSuite(t *testing.T, db *DB) {
 			t.Fatalf("accepted replacement did not replace segments cleanly: %+v", newSegs)
 		}
 		// The question stays readable but is no longer part of the conversation.
-		afterAccept, err := db.LoadChatConversation(ctx, &models.TranscriptChatSession{ID: sessionID, ItemType: "audio", ItemID: audioID}, 20)
+		afterAccept, err := db.LoadChatConversation(ctx, &models.TranscriptChatSession{ID: sessionID, ItemType: "audio", ItemID: audioID}, 20, nil)
 		must(err)
 		if len(afterAccept.Current) != 0 || len(afterAccept.Superseded) != 1 {
 			t.Fatalf("accepted replacement left old chat current: %+v", afterAccept)

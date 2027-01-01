@@ -83,23 +83,32 @@ func TestChatRefusesAnswerWhenTranscriptIsReplacedMidAnswer(t *testing.T) {
 		return publish(audioID, words)
 	}
 
-	var duringAnswer func() error
-	var prompts []string
+	var duringAnswer, duringFallback func() error
+	var prompts, hosts []string
+	openRouterDown := false
 	segmentID := regexp.MustCompile(`[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}`)
 	original := http.DefaultTransport
 	http.DefaultTransport = pipelineTransport(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Hostname() != "openrouter.ai" {
-			return nil, fmt.Errorf("unexpected outbound host %s", r.URL.Hostname())
+		host := r.URL.Hostname()
+		if host != "openrouter.ai" && host != "api.openai.com" {
+			return nil, fmt.Errorf("unexpected outbound host %s", host)
 		}
+		hosts = append(hosts, host)
 		body, _ := io.ReadAll(r.Body)
 		prompts = append(prompts, string(body))
 		answer, _ := json.Marshal(fmt.Sprintf(`{"answer":"Answer %d","citations":[%q]}`, len(prompts), segmentID.FindString(string(body))))
+		if host == "api.openai.com" && duringFallback != nil {
+			duringAnswer, duringFallback = duringFallback, nil
+		}
 		if duringAnswer != nil {
 			hook := duringAnswer
 			duringAnswer = nil
 			if err := hook(); err != nil {
 				t.Errorf("replace during answer: %v", err)
 			}
+		}
+		if openRouterDown && host == "openrouter.ai" {
+			return &http.Response{StatusCode: 503, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"message":"overloaded"}}`))}, nil
 		}
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(
 			fmt.Sprintf(`{"model":"fake/model","choices":[{"message":{"content":%s},"finish_reason":"stop"}]}`, answer)))}, nil
@@ -126,31 +135,43 @@ func TestChatRefusesAnswerWhenTranscriptIsReplacedMidAnswer(t *testing.T) {
 		return recorder.Code, ok, failure, recorder.Body.String()
 	}
 
+	recording := func(t *testing.T) string {
+		t.Helper()
+		var audioID string
+		must(db.QueryRowContext(ctx, `INSERT INTO audio_transcriptions(filename,original_name,status,api_key_id)
+			VALUES($1,'Launch call.m4a','pending',$2) RETURNING id`, uuid.NewString(), keyID).Scan(&audioID))
+		t.Cleanup(func() {
+			cleanup, done := context.WithTimeout(context.Background(), 5*time.Second)
+			defer done()
+			for _, query := range []string{
+				`DELETE FROM background_jobs WHERE resource_id=$1`,
+				`DELETE FROM audio_transcriptions WHERE id=$1`,
+			} {
+				if _, err := db.ExecContext(cleanup, query, audioID); err != nil {
+					t.Errorf("clean up chat fixture: %v", err)
+				}
+			}
+		})
+		must(publish(audioID, "We ship on Monday. Ana owns the launch."))
+		return audioID
+	}
+	collect := func(t *testing.T, audioIDs ...string) string {
+		t.Helper()
+		var collectionID string
+		must(db.QueryRowContext(ctx, `INSERT INTO collections(name,api_key_id) VALUES('Launch',$1) RETURNING id`, keyID).Scan(&collectionID))
+		for _, audioID := range audioIDs {
+			_, err := db.ExecContext(ctx, `INSERT INTO collection_items(collection_id,item_type,item_id) VALUES($1,'audio',$2)`, collectionID, audioID)
+			must(err)
+		}
+		return collectionID
+	}
+
 	for _, kind := range []string{"item", "collection"} {
 		t.Run(kind, func(t *testing.T) {
-			var audioID string
-			must(db.QueryRowContext(ctx, `INSERT INTO audio_transcriptions(filename,original_name,status,api_key_id)
-				VALUES($1,'Launch call.m4a','pending',$2) RETURNING id`, uuid.NewString(), keyID).Scan(&audioID))
-			t.Cleanup(func() {
-				cleanup, done := context.WithTimeout(context.Background(), 5*time.Second)
-				defer done()
-				for _, query := range []string{
-					`DELETE FROM background_jobs WHERE resource_id=$1`,
-					`DELETE FROM audio_transcriptions WHERE id=$1`,
-				} {
-					if _, err := db.ExecContext(cleanup, query, audioID); err != nil {
-						t.Errorf("clean up chat fixture: %v", err)
-					}
-				}
-			})
-			must(publish(audioID, "We ship on Monday. Ana owns the launch."))
+			audioID := recording(t)
 			path := "/audio/transcriptions/" + audioID + "/chat"
 			if kind == "collection" {
-				var collectionID string
-				must(db.QueryRowContext(ctx, `INSERT INTO collections(name,api_key_id) VALUES('Launch',$1) RETURNING id`, keyID).Scan(&collectionID))
-				_, err := db.ExecContext(ctx, `INSERT INTO collection_items(collection_id,item_type,item_id) VALUES($1,'audio',$2)`, collectionID, audioID)
-				must(err)
-				path = "/collections/" + collectionID + "/chat"
+				path = "/collections/" + collect(t, audioID) + "/chat"
 			}
 
 			prompts = nil
@@ -199,6 +220,129 @@ func TestChatRefusesAnswerWhenTranscriptIsReplacedMidAnswer(t *testing.T) {
 			}
 		})
 	}
+	// askAcross locks the chat table, so a question stops after it has read
+	// the recording's title or the collection's contents and before it loads
+	// the conversation. That gap is where a replacement used to go unnoticed.
+	askAcross := func(t *testing.T, path, message string, inTheGap func()) (int, models.ErrorResponse, string) {
+		t.Helper()
+		gate, err := db.BeginTxx(ctx, nil)
+		must(err)
+		defer gate.Rollback()
+		var pid int
+		must(gate.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&pid))
+		_, err = gate.ExecContext(ctx, `LOCK TABLE transcript_chat_sessions IN ACCESS EXCLUSIVE MODE`)
+		must(err)
+		type reply struct {
+			code    int
+			failure models.ErrorResponse
+			body    string
+		}
+		done := make(chan reply, 1)
+		go func() {
+			request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(fmt.Sprintf(`{"message":%q}`, message)))
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, request)
+			got := reply{code: recorder.Code, body: recorder.Body.String()}
+			_ = json.Unmarshal(recorder.Body.Bytes(), &got.failure)
+			done <- got
+		}()
+		for waiting := false; !waiting; {
+			must(db.GetContext(ctx, &waiting, `SELECT EXISTS(SELECT FROM pg_stat_activity
+				WHERE datname=current_database() AND $1::integer=ANY(pg_blocking_pids(pid)))`, pid))
+			select {
+			case got := <-done:
+				t.Fatalf("question finished before the gap: %d %s", got.code, got.body)
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+		inTheGap()
+		must(gate.Rollback())
+		got := <-done
+		return got.code, got.failure, got.body
+	}
+	refused := func(t *testing.T, path string, code int, failure models.ErrorResponse, body string) {
+		t.Helper()
+		if code != http.StatusConflict || failure.Error != "source_changed" {
+			t.Errorf("answer built on replaced words: %d %s", code, body)
+		}
+		if _, saved, _, body := call(http.MethodGet, path, ""); len(saved.Messages)+len(saved.SupersededMessages) != 0 {
+			t.Errorf("refused answer was saved: %s", body)
+		}
+	}
+
+	t.Run("replaced between reading the title and the conversation", func(t *testing.T) {
+		for _, kind := range []string{"item", "collection"} {
+			audioID := recording(t)
+			_, err := db.ExecContext(ctx, `UPDATE audio_transcriptions SET original_name='Monday launch' WHERE id=$1`, audioID)
+			must(err)
+			path := "/audio/transcriptions/" + audioID + "/chat"
+			if kind == "collection" {
+				path = "/collections/" + collect(t, audioID) + "/chat"
+			}
+			prompts = nil
+			code, failure, body := askAcross(t, path, "When do we ship?", func() {
+				must(replace(audioID, "We ship on Friday. Ana owns the launch."))
+			})
+			refused(t, path, code, failure, body)
+			if len(prompts) != 0 {
+				t.Errorf("%s: provider was asked with the replaced title: %s", kind, prompts[0])
+			}
+		}
+	})
+
+	t.Run("left the collection in the gap and was replaced mid-answer", func(t *testing.T) {
+		leaving, staying := recording(t), recording(t)
+		_, err := db.ExecContext(ctx, `UPDATE audio_transcriptions SET original_name='Board call.m4a' WHERE id=$1`, leaving)
+		must(err)
+		collectionID := collect(t, leaving, staying)
+		path := "/collections/" + collectionID + "/chat"
+		prompts = nil
+		duringAnswer = func() error { return replace(leaving, "We ship on Friday. Ana owns the launch.") }
+		code, failure, body := askAcross(t, path, "When do we ship?", func() {
+			_, err := db.ExecContext(ctx, `DELETE FROM collection_items WHERE collection_id=$1 AND item_id=$2`, collectionID, leaving)
+			must(err)
+		})
+		if len(prompts) != 1 || !strings.Contains(prompts[0], "Board call.m4a") {
+			t.Fatalf("the question did not use the recording that left: %v", prompts)
+		}
+		refused(t, path, code, failure, body)
+	})
+
+	// With OpenRouter down, the same question goes to OpenAI directly.
+	t.Run("direct OpenAI fallback", func(t *testing.T) {
+		h.Summarizer = summary.New("fake-key", "fake/model").WithOpenAIFallback("fake-key", "fake-fallback")
+		openRouterDown = true
+		t.Cleanup(func() { openRouterDown = false })
+		ask := func(audioID string) (string, int, models.ErrorResponse, string) {
+			path := "/audio/transcriptions/" + audioID + "/chat"
+			hosts = nil
+			code, _, failure, body := call(http.MethodPost, path, "When do we ship?")
+			return path, code, failure, body
+		}
+
+		if _, code, _, body := ask(recording(t)); code != http.StatusOK || strings.Join(hosts, ",") != "openrouter.ai,api.openai.com" {
+			t.Fatalf("fallback did not answer: %d %s via %v", code, body, hosts)
+		}
+
+		// Replaced while OpenRouter was failing: OpenAI is never asked.
+		first := recording(t)
+		duringAnswer = func() error { return replace(first, "We ship on Friday. Ana owns the launch.") }
+		path, code, failure, body := ask(first)
+		refused(t, path, code, failure, body)
+		if strings.Join(hosts, ",") != "openrouter.ai" {
+			t.Errorf("replaced words were sent to the fallback: %v", hosts)
+		}
+
+		// Replaced while OpenAI was answering: the answer is not saved.
+		second := recording(t)
+		duringFallback = func() error { return replace(second, "We ship on Friday. Ana owns the launch.") }
+		path, code, failure, body = ask(second)
+		refused(t, path, code, failure, body)
+		if strings.Join(hosts, ",") != "openrouter.ai,api.openai.com" {
+			t.Errorf("fallback was not reached: %v", hosts)
+		}
+	})
+
 	// Chat sessions and collections belong to the key.
 	t.Cleanup(func() {
 		cleanup, done := context.WithTimeout(context.Background(), 5*time.Second)
