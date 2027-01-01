@@ -879,7 +879,7 @@ export function uploadAudioToPresignedUrl(
       if (stallTimer) clearTimeout(stallTimer);
       stallTimer = setTimeout(() => {
         xhr.abort();
-        finish(new Error('Storage upload stalled. Retrying through the API.'));
+        finish(new Error('Nothing was sent for a minute, so the upload stopped. Check your connection.'));
       }, stallTimeoutMs);
     };
 
@@ -901,11 +901,11 @@ export function uploadAudioToPresignedUrl(
         options.onProgress?.(100);
         finish();
       } else {
-        finish(new Error(`Storage upload failed: ${xhr.status}`));
+        finish(new Error(`Storage did not accept the file (error ${xhr.status}).`));
       }
     };
-    xhr.onerror = () => finish(new Error('Storage upload failed. Retrying through the API.'));
-    xhr.onabort = () => finish(new Error('Storage upload was interrupted. Retrying through the API.'));
+    xhr.onerror = () => finish(new Error('The connection was lost. Check your internet connection.'));
+    xhr.onabort = () => finish(new Error('The upload was interrupted.'));
 
     xhr.open('PUT', url);
     xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');

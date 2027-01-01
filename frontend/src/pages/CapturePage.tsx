@@ -6,9 +6,10 @@ import { downloadBlob } from '../lib/download';
 import { hasUnsavedRecording, holdRecording, releaseRecording, type HeldRecording } from '../lib/heldRecordings';
 import { itemDetailPath } from '../lib/library';
 import { formatClock, formatItemDate } from '../lib/format';
-import { addPDF, addVideoLink, classifyFile, isAbortError, looksLikeURL, recordingFileName, uploadAudio } from '../lib/mediaUpload';
+import { addPDF, addVideoLink, classifyFile, isAbortError, looksLikeURL, recordingFileName, uploadAudio, uploadFailureMessage } from '../lib/mediaUpload';
 import { createOperationSlot } from '../lib/operation';
-import { deleteRecordingDraft, listRecordingDrafts, recoverInterruptedRecordings, type PendingRecording } from '../lib/recordingStore';
+import { listRecordingDrafts, recoverInterruptedRecordings, type PendingRecording } from '../lib/recordingStore';
+import { discardRecording, uploadRecording } from '../lib/recordingUpload';
 import { recorderSupported, useRecorder } from '../hooks/useRecorder';
 import { useAIProcessingConsent } from '../contexts/useAIProcessingConsent';
 import { RecorderScreen } from '../components/capture/RecorderScreen';
@@ -21,6 +22,8 @@ import { Input, Notice } from '../components/ui/Field';
 const LEGACY_ACTIVE_AUDIO_KEY = 'mta_active_audio_transcription_id';
 
 type Upload = { label: string; progress: number | null };
+/** What the error notice's Try again sends. */
+type FailedUpload = { file: File } | { held: HeldRecording };
 
 /**
  * One place to add anything: record, paste a link, or choose a file. Every
@@ -34,6 +37,7 @@ export function CapturePage() {
   const [drafts, setDrafts] = useState<PendingRecording[]>([]);
   const [upload, setUpload] = useState<Upload | null>(null);
   const [error, setError] = useState('');
+  const [failedUpload, setFailedUpload] = useState<FailedUpload | null>(null);
   const [notice, setNotice] = useState('');
   const [held, setHeld] = useState<HeldRecording[]>([]);
   const [link, setLink] = useState('');
@@ -123,6 +127,7 @@ export function CapturePage() {
 
   const uploadDraft = async (draft: PendingRecording, context: { savedOnDevice: boolean; warning?: string } = { savedOnDevice: true }) => {
     setError('');
+    setFailedUpload(null);
     setNotice('');
     // In memory first: nothing below may be the only place the audio lives.
     hold({ recording: draft, warning: context.warning ?? '', savedOnDevice: context.savedOnDevice });
@@ -138,10 +143,7 @@ export function CapturePage() {
     busyRef.current = true;
     setUpload({ label: 'Uploading your recording', progress: 0 });
     try {
-      const file = new File([draft.blob], recordingFileName(draft.mimeType, draft.createdAt), { type: draft.blob.type || draft.mimeType });
-      const transcription = await uploadAudio(file, (percent) => { if (operation.live()) setUpload((current) => current && { ...current, progress: percent < 0 ? null : percent }); }, operation.signal);
-      // The server has it: the copy on this device is no longer needed, even if the person already left.
-      await deleteRecordingDraft(draft.id).catch(() => undefined);
+      const transcription = await uploadRecording(draft, (percent) => { if (operation.live()) setUpload((current) => current && { ...current, progress: percent < 0 ? null : percent }); }, operation.signal);
       if (!operation.live()) return;
       release(draft.id);
       finishedOn(itemDetailPath('audio', transcription.id));
@@ -150,7 +152,8 @@ export function CapturePage() {
       if (!operation.live() || isAbortError(err)) return;
       busyRef.current = false;
       setUpload(null);
-      setError(`The upload did not finish: ${getErrorMessage(err)} ${context.savedOnDevice
+      setFailedUpload({ held: { recording: draft, warning: context.warning ?? '', savedOnDevice: context.savedOnDevice } });
+      setError(`${uploadFailureMessage(err)} ${context.savedOnDevice
         ? 'The recording is still saved on this device.'
         : 'The recording is kept on this page. Play it, download a copy, or try again.'}`);
       await refreshDrafts();
@@ -158,6 +161,8 @@ export function CapturePage() {
   };
 
   const uploadHeld = (entry: HeldRecording) => void uploadDraft(entry.recording, { savedOnDevice: entry.savedOnDevice, warning: entry.warning });
+
+  const retryUpload = (failed: FailedUpload) => ('file' in failed ? void addFile(failed.file) : uploadHeld(failed.held));
 
   const stopRecording = async () => {
     const result = await recorder.stop();
@@ -179,13 +184,18 @@ export function CapturePage() {
     if (!window.confirm(savedOnDevice
       ? 'Delete this recording from this device? It has not been uploaded.'
       : 'Delete this recording? It has not been uploaded and is not saved anywhere else.')) return;
-    await deleteRecordingDraft(draft.id).catch(() => undefined);
+    await discardRecording(draft.id);
     release(draft.id);
+    if (failedUpload && 'held' in failedUpload && failedUpload.held.recording.id === draft.id) {
+      setFailedUpload(null);
+      setError('');
+    }
     await refreshDrafts();
   };
 
   const addFile = async (file: File) => {
     setError('');
+    setFailedUpload(null);
     setNotice('');
     const kind = classifyFile(file);
     if ('error' in kind) return setError(kind.error);
@@ -210,13 +220,16 @@ export function CapturePage() {
       if (!operation.live() || isAbortError(err)) return;
       busyRef.current = false;
       setUpload(null);
-      setError(getErrorMessage(err));
+      if (kind.kind === 'pdf') return setError(getErrorMessage(err));
+      setFailedUpload({ file });
+      setError(`${uploadFailureMessage(err)} You do not need to choose ${file.name} again while this page is open.`);
     }
   };
 
   const submitLink = async (event: FormEvent) => {
     event.preventDefault();
     setError('');
+    setFailedUpload(null);
     if (!looksLikeURL(link)) return setError('Paste the full link, starting with https://');
     const operation = beginOperation();
     busyRef.current = true;
@@ -308,7 +321,7 @@ export function CapturePage() {
         </div>
       )}
 
-      {error && <div className="mt-4"><Notice tone="error">{error}</Notice></div>}
+      {error && <div className="mt-4"><Notice tone="error" action={failedUpload && <Button variant="plain" onClick={() => retryUpload(failedUpload)}>Try again</Button>}>{error}</Notice></div>}
       {(notice || recorder.error) && <div className="mt-4"><Notice>{recorder.error || notice}</Notice></div>}
 
       {held.length > 0 && (

@@ -55,8 +55,9 @@ a real phone.
 - Whether Netlify passes multiple `Set-Cookie` headers through a signed
   status-200 proxy, and whether it applies `[[headers]]` to proxied responses.
 - Request and response body size limits and the proxy timeout for large
-  multipart uploads. The 3 MB test is small; the app prefers a direct presigned
-  S3 upload and falls back to the API only when that fails.
+  multipart uploads. The 3 MB test is small; the app uses a direct presigned
+  S3 upload and sends the file through the API only when the server has no
+  storage configured.
 - That real `X-Nf-Sign` / `X-Nf-Client-Connection-Ip` values validate against
   `NETLIFY_PROXY_SIGNATURE_SECRET`. The stand-in signs with the same HS256 shape,
   and the server accepted every call, but client-IP effects were not observed.
