@@ -122,6 +122,11 @@ type whisperResponse struct {
 	} `json:"languages"`
 }
 
+// ErrOtherModel means an answer names a model we did not ask for. The setting or
+// the account is wrong, so asking again does not help. The name it gave is left
+// out, because it is the provider's text.
+var ErrOtherModel = errors.New("the speech provider answered with another model than the one we asked for")
+
 // ErrNoTranscription means the provider answered 200 without a transcription,
 // for example {} or a job status.
 var ErrNoTranscription = errors.New("the speech provider's answer held no transcription")
@@ -380,6 +385,11 @@ func (t *Transcriber) send(ctx context.Context, audioData io.Reader, filename st
 	language := whisperResp.Language
 	if language == "" && len(whisperResp.Languages) > 0 {
 		language = whisperResp.Languages[0].Code
+	}
+
+	// whisper-1 stays as it was: such an answer is used, but not saved for a retry.
+	if name := strings.TrimSpace(whisperResp.Model); t.model == GPTTranscribe && name != "" && name != t.model && !slices.Contains(t.acceptedModels, name) {
+		return nil, ErrOtherModel
 	}
 
 	// Recordings and captionless videos both come through here, so they get

@@ -46,9 +46,11 @@ would not notice.
 Every name on a list must be the same model. List `""` only when the requested
 model is itself a pinned version. Changing a list redoes the saved chunks of
 recordings in progress. An answer from a model that is not accepted is used for
-that attempt but not saved. The setting is in code only, so changing
-`OPENAI_TRANSCRIPTION_MODEL` alone gives a route that does not resume. The
-server logs a warning at startup when that is the case.
+that attempt but not saved. With `gpt-transcribe`, an answer that names another
+model fails the recording or video instead. It is not retried by itself, and the
+user reads that an admin has to fix the setup. The setting is in code only, so
+changing `OPENAI_TRANSCRIPTION_MODEL` alone gives a route that does not resume.
+The server logs a warning at startup when that is the case.
 
 ## Storage and mixed versions
 
@@ -125,6 +127,10 @@ so a citation can start up to 15 seconds before its words.
   | Blank | silence | sent once more, then reported as a gap, however short |
   | Words | left out and reported as a gap | kept |
 
+  An answer that leaves a gap is not saved as finished, so a retry asks about that
+  piece again. A blank answer does not start a retry by itself. If another error
+  does, each of the job's attempts (at most five) asks up to twice.
+
   Music or noise without words is therefore reported as a gap too. The checks
   for repeated text still apply to recordings.
 - Silence is reported only when a whole minute of the recording had no words, as
@@ -140,7 +146,8 @@ so a citation can start up to 15 seconds before its words.
 
 - Videos have no field for gaps, so the transcript shows `[unclear audio]` there,
   also when no words came back at all. A video that is silent from start to end
-  gets an empty transcript, as with `whisper-1`.
+  gets an empty transcript, as with `whisper-1`, unless words came back for it.
+  Those are left out and leave the same note.
 - Passages are joined into citations of up to 15 seconds for this model and 30
   for `whisper-1`. Repeated words stay, because speech does not repeat itself as
   rolling captions do.

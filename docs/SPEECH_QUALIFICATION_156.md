@@ -236,10 +236,20 @@ go run ./cmd/speechtrial report --pack "$OUT" --pin "<pin>"
 - **Cap:** before each request, the cost of the audio in exactly that request is
   reserved, in started minutes. Then its real length is charged at list prices,
   because OpenAI's answers give no price. A request without an answer keeps its
-  full reservation. The spending record belongs to the approval reference and is
-  always in `.media-tools-speech-trial` in the user's home directory, whatever the
-  environment says. New plans under the same approval share its $2. Another
-  approval reference starts another record, so always type the real one.
+  full reservation. Step 1 has one spending record, always in
+  `.media-tools-speech-trial` in the user's home directory, whatever the
+  environment says. All plans share its $2, and the first `run` fixes the cap. The
+  approval text is kept there as a note and changes nothing. The code cannot
+  notice if someone restores an older copy of the record or moves the folder by
+  hand, so don't.
+- **Token usage:** OpenAI's [example answer][transcription-api] for
+  `gpt-transcribe` reports usage in tokens, but its [price list][pricing] has only
+  a price per minute for this model ($0.0045, both read on January 2, 2027). So
+  token usage in an answer is normal, and the trial charges by the minute. Confirm
+  the total in the OpenAI dashboard.
+- **Another model:** if an answer names a model that we did not ask for, the run
+  stops, and that request keeps its full reservation. The name is never printed or
+  saved.
 - **Key:** to use the app's own key from `OPENAI_API_KEY`, add `--use-app-key` to
   `run`. The dashboard total then includes the app's other usage and cannot
   confirm what the trial cost.
@@ -249,15 +259,20 @@ go run ./cmd/speechtrial report --pack "$OUT" --pin "<pin>"
 - **Running again** sends only what has no completed answer for the same plan and
   recording. Everything sent before still counts against the cap.
 - **Report:** it prints `NOT A PASS` and exits with an error when an answer is
-  missing, a reference was not checked by a person, the plan does not match, a
-  model has no scored results, or an answer names another model than we asked for.
-  Otherwise compare its numbers with the agreed pass marks. It also shows the
-  cost of retries. An answer without any model name is mentioned, but that alone
-  is not a failure.
+  missing, a reference was not checked by a person, the plan does not match, or a
+  model has no scored results. It also does when the scorer finds missing or
+  invented speech, or a wrong critical name or number, in an answer of
+  `gpt-transcribe`. For `whisper-1`, the baseline, it only prints them. The scores
+  are printed either way. Otherwise compare its numbers with the agreed pass
+  marks. It also shows the cost of retries. An answer without any model name is
+  mentioned, but that alone is not a failure.
 - **Errors** never repeat what OpenAI sent, apart from the status and error names
   on a fixed list. Redirects are refused.
 - With piece-level times, perfect text scores about 86 of 100 for timing on the
   generated pack. Read the timing score against that.
+
+[transcription-api]: https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create
+[pricing]: https://developers.openai.com/api/docs/pricing
 
 Any live trial requires separate authorization and a new manifest.
 Limit initial trials to **generated fixtures only**. Before dispatch,

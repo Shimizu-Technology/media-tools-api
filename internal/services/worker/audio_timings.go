@@ -56,7 +56,7 @@ func classifyAudioTimingError(err error, stage string) (diagnostics.Outcome, dia
 	if errors.Is(err, database.ErrJobLeaseLost) || errors.Is(err, database.ErrUsageClaimLost) || errors.Is(err, database.ErrSummaryLeaseLost) {
 		return diagnostics.OutcomeFailed, diagnostics.ErrorLeaseLost
 	}
-	if modelpolicy.Refused(err) {
+	if modelpolicy.Refused(err) || errors.Is(err, audio.ErrOtherModel) {
 		return diagnostics.OutcomeUnavailable, diagnostics.ErrorModelUnavailable
 	}
 	if isOutOfCredits(err) {

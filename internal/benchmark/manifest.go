@@ -71,6 +71,9 @@ type Manifest struct {
 	Samples     []Sample    `json:"samples"`
 	Candidates  []Candidate `json:"candidates"`
 
+	// ApprovalNote is what the operator typed. It is recorded and never checked.
+	ApprovalNote string `json:"approval_note,omitempty"`
+
 	// Set by LoadManifest, never read from JSON.
 	Digest string `json:"-"`
 	Dir    string `json:"-"`

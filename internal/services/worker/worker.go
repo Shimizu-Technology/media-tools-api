@@ -2543,8 +2543,10 @@ func (p *Pool) transcribePieces(
 					})
 					// An incomplete fingerprint has no key, and an unexpected model
 					// has no proof. Either way, saving the chunk would leave a row
-					// that could never be reused.
-					if key := fingerprint.CheckpointKey(hash); err == nil && p.db != nil && key != "" && fingerprint.AcceptsModel(result.Model) {
+					// that could never be reused. An answer with a problem is not
+					// finished work: if it were saved, no later retry could send
+					// that piece again.
+					if key := fingerprint.CheckpointKey(hash); err == nil && p.db != nil && key != "" && fingerprint.AcceptsModel(result.Model) && pieces[index].Problem(result) == "" {
 						writeStart := time.Now()
 						encoded, encodeErr := audio.EncodeCheckpoint(fingerprint, hash, result)
 						if encodeErr != nil {
@@ -2663,7 +2665,7 @@ func chunkFailure(results []chunkTranscription) error {
 		}
 	}
 	for _, result := range results {
-		if modelpolicy.Refused(result.Err) {
+		if modelpolicy.Refused(result.Err) || errors.Is(result.Err, audio.ErrOtherModel) {
 			return result.Err
 		}
 	}
@@ -3474,6 +3476,9 @@ const genericAudioFailureMessage = "We couldn't finish this transcription. Your 
 // Trying again cannot work until someone adds credits, so this must not suggest it will.
 const outOfCreditsMessage = "Your recording is saved. Transcription is paused because Media Tools has run out of credits. Once an admin adds credits or raises the limit, retry to finish it."
 
+// Trying again cannot work until someone fixes the setting.
+const otherModelMessage = "Your recording is saved. Transcription is not set up correctly on the server. Once an admin fixes it, retry to finish it."
+
 func isOutOfCredits(err error) bool {
 	if providerguard.IsPaused(err) {
 		return true
@@ -3490,6 +3495,9 @@ func publicAudioFailureMessage(err error) string {
 	if isOutOfCredits(err) {
 		return outOfCreditsMessage
 	}
+	if errors.Is(err, audio.ErrOtherModel) {
+		return otherModelMessage
+	}
 	var public *publicAudioError
 	if errors.As(err, &public) {
 		return public.message
@@ -3499,6 +3507,7 @@ func publicAudioFailureMessage(err error) string {
 
 const genericVideoFailureMessage = "We couldn't get a transcript for this video. Try again. If it keeps failing, check that the link works and the video is public."
 const videoOutOfCreditsMessage = "We couldn't read captions for this video, and Media Tools has run out of credits to transcribe its audio. Once an admin adds credits or raises the limit, try the video again."
+const videoOtherModelMessage = "We couldn't read captions for this video, and transcribing its audio is not set up correctly on the server. Once an admin fixes it, try the video again."
 const videoUsageCapMessage = "This video would go over your monthly transcription limit, or its length couldn't be checked."
 const videoTemporaryFailureMessage = "We couldn't get a transcript for this video right now. Please try again in a few minutes."
 const videoSpeechFailureMessage = "We couldn't read captions for this video, and transcribing its audio didn't work."
@@ -3514,6 +3523,8 @@ func publicVideoFailureMessage(err error) string {
 		return unavailable.Error()
 	case isOutOfCredits(err):
 		return videoOutOfCreditsMessage
+	case errors.Is(err, audio.ErrOtherModel):
+		return videoOtherModelMessage
 	case database.IsUsageCap(err):
 		return videoUsageCapMessage
 	case isRetryableError(err):
