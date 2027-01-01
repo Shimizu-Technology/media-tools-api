@@ -1336,6 +1336,12 @@ paths:
           description: Transcript not found, or deleted together with its conversation while the question was being answered (not_found). Nothing is saved
         "409":
           description: Transcript not ready
+        "503":
+          description: No AI provider could answer because Media Tools has run out of provider credits (provider_out_of_credits). Nothing is saved, so keep the question and send it again after credits are added. Retrying automatically does not help.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /audio/transcriptions/{id}/chat:
     get:
@@ -1388,6 +1394,12 @@ paths:
           description: Audio transcription not found, or deleted together with its conversation while the request ran (not_found)
         "409":
           description: Audio transcription not ready (transcription_not_ready), or the transcript was replaced by a verified retry, or the recording deleted, while the question was being answered (source_changed). Nothing is saved for source_changed, so send the same question again. If the recording was deleted, that returns 404.
+        "503":
+          description: No AI provider could answer because Media Tools has run out of provider credits (provider_out_of_credits). Nothing is saved, so keep the question and send it again after credits are added. Retrying automatically does not help.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /pdf/extractions/{id}/chat:
     get:
@@ -1440,6 +1452,12 @@ paths:
           description: PDF extraction not found, or deleted together with its conversation while the request ran (not_found). Nothing is saved
         "409":
           description: PDF extraction not ready
+        "503":
+          description: No AI provider could answer because Media Tools has run out of provider credits (provider_out_of_credits). Nothing is saved, so keep the question and send it again after credits are added. Retrying automatically does not help.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /transcripts/batch:
     post:
@@ -2401,6 +2419,12 @@ paths:
           description: User + assistant messages
           content: {application/json: {schema: {$ref: "#/components/schemas/ChatResponse"}}}
         "409": {description: "The collection has nothing to answer from (no_content or no_evidence), or a recording was replaced or deleted while the question was being answered (source_changed). Nothing is saved for source_changed, so send the same question again."}
+        "503":
+          description: No AI provider could answer because Media Tools has run out of provider credits (provider_out_of_credits). Nothing is saved, so keep the question and send it again after credits are added. Retrying automatically does not help.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /library/items:
     get:
       tags: [Library]

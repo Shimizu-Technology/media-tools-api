@@ -144,6 +144,20 @@ func TestDeletingARecordingWithoutAnActorRemovesItsConversations(t *testing.T) {
 	})
 }
 
+// A replacement keeps the conversation (#194). Deleting the recording does not.
+func TestDeletingAReplacedRecordingRemovesItsConversation(t *testing.T) {
+	forEachFenceProtocol(t, func(f *fenceFixture) {
+		id := f.item("audio", &f.user, nil)
+		session := f.chat("audio", id, &f.user, nil)
+		f.replace(id, secondWords)
+		f.expect(session, "", "Q: Monday|Monday")
+		f.ask(session, "Friday", id)
+		f.expectRows("audio", id, [3]int{1, 1, 4}, session)
+		f.must(f.delete(f.ctx, "audio", id, &f.user, nil))
+		f.expectRows("audio", id, [3]int{0, 0, 0}, session)
+	})
+}
+
 // gate blocks other sessions with one statement until it is released.
 func (f *fenceFixture) gate(query string, args ...any) (release func()) {
 	f.t.Helper()

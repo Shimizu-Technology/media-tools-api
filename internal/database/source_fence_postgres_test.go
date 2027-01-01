@@ -849,7 +849,7 @@ func TestRollbackCleanupRemovesOutOfDateAnswers(t *testing.T) {
 		f.exec(`UPDATE transcript_chat_messages SET citations=jsonb_set(citations, '{0,source_revision}', '0')
 			WHERE session_id=$1 AND role='assistant' AND content='Ana'`, kept.ID)
 		// A PDF never changes, so its chat only loses the record.
-		pdf := f.session("pdf", uuid.NewString())
+		pdf := f.session("pdf", f.item("pdf", &f.user, nil))
 		f.ask(pdf, "From the PDF", steady)
 		sessions := []*models.TranscriptChatSession{item, kept, both, pdf}
 		before, err := f.db.BeginTxx(f.ctx, nil)
