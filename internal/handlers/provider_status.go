@@ -7,6 +7,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/Shimizu-Technology/media-tools-api/internal/middleware"
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/providerguard"
 )
@@ -42,7 +43,9 @@ func (h *Handler) ResumeProvider(c *gin.Context) {
 }
 
 func (h *Handler) requireProviderOwner(c *gin.Context) bool {
-	if h.isOwnerRequest(c) {
+	// Exact key ID only. Key prefixes are not unique, so a matching one must not
+	// reveal or change account-wide state.
+	if middleware.IsOwnerAPIKey(middleware.GetAPIKey(c), h.OwnerAPIKeyID, "") {
 		return true
 	}
 	c.JSON(http.StatusForbidden, models.ErrorResponse{

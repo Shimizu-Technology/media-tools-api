@@ -45,7 +45,8 @@ func TestProviderStatusAndResumeAreForTheOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	permit.Done(t.Context(), providerguard.OutOfCredits)
-	engine := Setup(RouterConfig{DB: db, OwnerKeyID: ownerID, ProviderGuard: guard, DefaultRateLimit: 100})
+	// Both keys share this prefix, which must not make the other one an owner.
+	engine := Setup(RouterConfig{DB: db, OwnerKeyID: ownerID, OwnerKeyPrefix: "test", ProviderGuard: guard, DefaultRateLimit: 100})
 	call := func(method, path, key string, into any) int {
 		t.Helper()
 		request := httptest.NewRequest(method, path, nil)
