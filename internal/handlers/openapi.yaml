@@ -1333,7 +1333,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ChatResponse"
         "404":
-          description: Transcript not found
+          description: Transcript not found, or deleted together with its conversation while the question was being answered (not_found). Nothing is saved
         "409":
           description: Transcript not ready
 
@@ -1356,7 +1356,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ChatResponse"
         "404":
-          description: Audio transcription not found
+          description: Audio transcription not found, or deleted together with its conversation while the request ran (not_found)
         "409":
           description: Audio transcription not ready
 
@@ -1385,9 +1385,9 @@ paths:
               schema:
                 $ref: "#/components/schemas/ChatResponse"
         "404":
-          description: Audio transcription not found
+          description: Audio transcription not found, or deleted together with its conversation while the request ran (not_found)
         "409":
-          description: Audio transcription not ready (transcription_not_ready), or a verified retry replaced the transcript while the question was being answered (source_changed). Nothing is saved for source_changed, so send the same question again.
+          description: Audio transcription not ready (transcription_not_ready), or the transcript was replaced by a verified retry, or the recording deleted, while the question was being answered (source_changed). Nothing is saved for source_changed, so send the same question again. If the recording was deleted, that returns 404.
 
   /pdf/extractions/{id}/chat:
     get:
@@ -1408,7 +1408,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ChatResponse"
         "404":
-          description: PDF extraction not found
+          description: PDF extraction not found, or deleted together with its conversation while the request ran (not_found)
         "409":
           description: PDF extraction not ready
 
@@ -1437,7 +1437,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ChatResponse"
         "404":
-          description: PDF extraction not found
+          description: PDF extraction not found, or deleted together with its conversation while the request ran (not_found). Nothing is saved
         "409":
           description: PDF extraction not ready
 

@@ -41,7 +41,8 @@ func TestChatRefusesAnswerWhenTranscriptIsReplacedMidAnswer(t *testing.T) {
 	if err := db.RunMigrations(filepath.Join("..", "..", "migrations")); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// Every subtest shares this deadline, so leave room for a busy machine.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	t.Cleanup(cancel)
 	must := func(err error) {
 		t.Helper()
@@ -136,6 +137,7 @@ func TestChatRefusesAnswerWhenTranscriptIsReplacedMidAnswer(t *testing.T) {
 	router.GET("/audio/transcriptions/:id/chat", h.GetAudioChat)
 	router.POST("/audio/transcriptions/:id/chat", h.PostAudioChat)
 	router.DELETE("/audio/transcriptions/:id", h.DeleteAudioTranscription)
+	router.POST("/transcripts/:id/chat", h.PostTranscriptChat)
 	router.GET("/pdf/extractions/:id/chat", h.GetPDFChat)
 	router.POST("/pdf/extractions/:id/chat", h.PostPDFChat)
 	router.DELETE("/pdf/extractions/:id", h.DeletePDFExtraction)
@@ -559,6 +561,90 @@ func TestChatRefusesAnswerWhenTranscriptIsReplacedMidAnswer(t *testing.T) {
 					must(db.GetContext(ctx, &charged, `SELECT COALESCE(SUM(ai_requests),0) FROM account_monthly_usage WHERE user_id=$1`, owner))
 					if charged != tc.charged {
 						t.Errorf("ai_requests = %d, want %d", charged, tc.charged)
+					}
+				})
+			}
+		}
+	})
+
+	// A PDF or video has no transcript revision to compare, so its own guard
+	// has to notice that it is gone (#191). The charge follows the same rule.
+	t.Run("account usage of a question about a deleted item", func(t *testing.T) {
+		atCheck := func(n int) func(func() error) {
+			return func(remove func() error) {
+				checks := 0
+				beforeDispatch = func(context.Context) error {
+					if checks++; checks == n {
+						return remove()
+					}
+					return nil
+				}
+			}
+		}
+		for _, tc := range []struct {
+			name    string
+			arrange func(remove func() error)
+			hosts   string
+			charged int
+		}{
+			{"before the charge", atCheck(1), "", 0},
+			{"after the charge and before the request", atCheck(2), "", 0},
+			{"while OpenRouter was failing", func(remove func() error) {
+				openRouterDown, duringAnswer = true, remove
+			}, "openrouter.ai", 1},
+			{"mid-answer", func(remove func() error) { duringAnswer = remove }, "openrouter.ai", 1},
+		} {
+			for _, kind := range []string{"pdf", "transcript"} {
+				t.Run(tc.name+", "+kind, func(t *testing.T) {
+					owner := uuid.NewString()
+					_, err := db.ExecContext(ctx, `INSERT INTO users(id,email,password_hash) VALUES($1,$2,'unused')`, owner, owner+"@example.invalid")
+					must(err)
+					var id, path string
+					remove := func() error { return db.DeletePDFExtractionForActor(ctx, id, &owner, nil) }
+					if kind == "pdf" {
+						page := 1
+						pdf := &models.PDFExtraction{Filename: uuid.NewString(), OriginalName: "Plan.pdf", PageCount: 1,
+							TextContent: "Ana owns the launch.", WordCount: 4, Status: "completed", UserID: &owner}
+						must(db.CreatePDFExtractionWithSegments(ctx, pdf, []models.MediaSegment{{PageNumber: &page, Text: pdf.TextContent}}))
+						id, path = pdf.ID, "/pdf/extractions/"
+					} else {
+						// The handler fills in the passages from this text.
+						must(db.QueryRowContext(ctx, `INSERT INTO transcripts(youtube_url,youtube_id,title,transcript_text,status,user_id)
+							VALUES('https://example.invalid',$1,'Plan','Ana owns the launch.','completed',$2) RETURNING id`, uuid.NewString()[:11], owner).Scan(&id))
+						path = "/transcripts/"
+						remove = func() error { return db.DeleteTranscriptForActor(ctx, id, &owner, nil) }
+					}
+					t.Cleanup(func() {
+						signedIn, beforeDispatch, duringAnswer, openRouterDown = "", nil, nil, false
+						cleanup, done := context.WithTimeout(context.Background(), 5*time.Second)
+						defer done()
+						for _, query := range []string{
+							`DELETE FROM pdf_extractions WHERE user_id=$1`, `DELETE FROM transcripts WHERE user_id=$1`,
+							`DELETE FROM transcript_chat_sessions WHERE user_id=$1`, `DELETE FROM users WHERE id=$1`,
+						} {
+							if _, err := db.ExecContext(cleanup, query, owner); err != nil {
+								t.Errorf("clean up chat account: %v", err)
+							}
+						}
+					})
+					must(db.EnsureUsagePolicy(ctx, owner, 300, 10, "", ""))
+					signedIn = owner
+					h.Summarizer = summary.New("fake-key", "fake/model").WithOpenAIFallback("fake-key", "fake-fallback")
+					hosts = nil
+					tc.arrange(remove)
+
+					code, _, failure, body := call(http.MethodPost, path+id+"/chat", "Who owns the launch?")
+					if code != http.StatusNotFound || failure.Error != "not_found" || !strings.Contains(failure.Message, "was deleted") {
+						t.Errorf("question about a deleted item: %d %s", code, body)
+					}
+					if got := strings.Join(hosts, ","); got != tc.hosts {
+						t.Errorf("providers asked = %q, want %q", got, tc.hosts)
+					}
+					var charged, chats int
+					must(db.GetContext(ctx, &charged, `SELECT COALESCE(SUM(ai_requests),0) FROM account_monthly_usage WHERE user_id=$1`, owner))
+					must(db.GetContext(ctx, &chats, `SELECT count(*) FROM transcript_chat_sessions WHERE user_id=$1`, owner))
+					if charged != tc.charged || chats != 0 {
+						t.Errorf("ai_requests = %d, want %d; %d conversations left", charged, tc.charged, chats)
 					}
 				})
 			}

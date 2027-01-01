@@ -63,6 +63,29 @@ func requireChatItem(ctx context.Context, tx *sqlx.Tx, itemType, itemID string) 
 	return nil
 }
 
+// CheckChatItem reports ErrChatItemDeleted if the PDF or video behind a
+// question is gone. It runs before a provider call, like CheckChatSources,
+// which already covers recordings. SaveChatTurn decides for real.
+func (db *DB) CheckChatItem(ctx context.Context, itemType, itemID string) error {
+	var query string
+	switch itemType {
+	case "pdf":
+		query = `SELECT EXISTS (SELECT 1 FROM pdf_extractions WHERE id = $1)`
+	case "transcript":
+		query = `SELECT EXISTS (SELECT 1 FROM transcripts WHERE id = $1)`
+	default:
+		return nil
+	}
+	var exists bool
+	if err := db.GetContext(ctx, &exists, query, itemID); err != nil {
+		return fmt.Errorf("check chat item: %w", err)
+	}
+	if !exists {
+		return ErrChatItemDeleted
+	}
+	return nil
+}
+
 // deleteItemChats removes every conversation about an item, whoever started
 // it. Messages cascade. Call it in the transaction that deletes the item,
 // after that delete has proved the caller may do so. An answer being saved

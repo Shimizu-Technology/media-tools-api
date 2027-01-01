@@ -369,6 +369,17 @@ func TestCollectionAnswersCitingADeletedItemAreSetAside(t *testing.T) {
 			f.ask(session, "Again", audio)
 			f.expect(session, "Q: Kept|Kept|Q: Ana|Ana|Q: Again|Again", "Q: Doomed|Doomed|Q: Late|Late")
 		})
+		// An answer is matched to its question by ID, whatever their order.
+		f.t.Run("answer that sorts before its question", func(t *testing.T) {
+			f := f.in(t)
+			doomed := f.item("pdf", &f.user, nil)
+			session := f.collection()
+			cite(f, session, "Doomed", "pdf", doomed)()
+			f.exec(`UPDATE transcript_chat_messages SET created_at=created_at - INTERVAL '1 second' WHERE session_id=$1 AND role='assistant'`, session.ID)
+			f.expect(session, "Doomed|Q: Doomed", "")
+			f.must(f.delete(f.ctx, "pdf", doomed, &f.user, nil))
+			f.expect(session, "", "Doomed|Q: Doomed")
+		})
 		f.t.Run("video", func(t *testing.T) {
 			f := f.in(t)
 			doomed, _ := insertTestTranscriptWithJob(t, f.db)

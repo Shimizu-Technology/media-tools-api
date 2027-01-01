@@ -139,23 +139,7 @@ func (db *DB) LoadChatConversation(ctx context.Context, session *models.Transcri
 	for id := range read {
 		ids = append(ids, id)
 	}
-	// PDFs and videos have no revision, so a record does not name them. The
-	// ones an answer cites are looked up too, because they can be deleted.
-	cited := []string{}
 	for i := range messages {
-		if sources := recorded[messages[i].ID]; session.ItemType == "collection" && messages[i].Role == "assistant" && sources != nil {
-			var citations []models.Citation
-			if err := json.Unmarshal(messages[i].Citations, &citations); err != nil {
-				return nil, fmt.Errorf("read chat citations: %w", err)
-			}
-			for _, citation := range citations {
-				if citation.ItemType == "pdf" || citation.ItemType == "transcript" {
-					// The question shares this map, so it follows its answer.
-					sources[citation.ItemID] = 0
-					cited = append(cited, citation.ItemID)
-				}
-			}
-		}
 		// Only questions carry records. They are bookkeeping, not something
 		// to show.
 		if messages[i].Role != "user" || len(messages[i].Citations) == 0 {
@@ -180,9 +164,30 @@ func (db *DB) LoadChatConversation(ctx context.Context, session *models.Transcri
 			}
 		}
 	}
+	// PDFs and videos have no revision, so a record does not name them. The
+	// ones a collection answer cites are looked up too, because they can be
+	// deleted. Every record is read by now, so message order does not matter.
+	cited := []string{}
 	var collectionID *string
 	if session.ItemType == "collection" {
 		collectionID = &session.ItemID
+		for _, message := range messages {
+			sources := recorded[message.ID]
+			if message.Role != "assistant" || sources == nil {
+				continue
+			}
+			var citations []models.Citation
+			if err := json.Unmarshal(message.Citations, &citations); err != nil {
+				return nil, fmt.Errorf("read chat citations: %w", err)
+			}
+			for _, citation := range citations {
+				if citation.ItemType == "pdf" || citation.ItemType == "transcript" {
+					// The question shares this map, so it follows its answer.
+					sources[citation.ItemID] = 0
+					cited = append(cited, citation.ItemID)
+				}
+			}
+		}
 	}
 
 	// An item that was deleted does not come back from this. A PDF or video
