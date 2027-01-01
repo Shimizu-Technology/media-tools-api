@@ -68,3 +68,34 @@ The previous schema-60 binary declines to start against a newer schema. Never ro
 1. Keep admission closed, stop automatic restarts of version 61, and drain or stop all consumers. Check for in-flight dispatch and reconcile uncertain charges before restarting.
 2. With schema rollback authorization, verify the target database, confirm it is clean at 61 and run `make migrate-down` exactly once from the #178 tree with the approved target configured in `DATABASE_URL`. The schema-60 tree lacks the 061 down migration. Verify the version is clean. This removes the processing triggers, lease tokens, usage reference counts, batch notification claim and source revision counter. Retain the job history, audio, transcripts, and usage totals.
 3. Start the verified pre-upgrade build, confirm readiness and worker inventory, and reopen admission. Never roll back below the #174 cutoff protections.
+
+## Results computed from an earlier transcript (#151)
+
+Issue: [#151](https://github.com/Shimizu-Technology/media-tools-api/issues/151) (`p1.10`)
+
+**Rule:** a summary, title, layout, citation or chat answer computed from an older published transcript never appears, is stored as current, or is reused as context after a newer transcript is published. Only a committed replacement invalidates anything. Starting, stopping or rejecting a retry changes nothing.
+
+- **Summary, title and layout** carry the `source_revision` they read. The save locks the recording, compares the revision and writes in one transaction (`requireAudioRevisionTx`). Publication also revokes their jobs, so the revision check is a second, direct guard.
+- **A request for a new summary** writes the handler's earlier copy of the row, including the previous summary text. It now requires the same revision, so it cannot put old text back.
+- **Generated titles** return to the original file name on replacement. A name a person chose (`title_manually_set`) is never changed.
+- **Item and collection answers** are saved with `SaveChatTurn`, which takes a shared lock on every recording the question covered and refuses if any revision moved. The API answers 409 `source_changed` and saves nothing. A check before each provider call avoids paying for an answer that could not be saved.
+- **Earlier answers are kept** and returned in `superseded_messages`. They are never sent to the model.
+
+There is no "based on revision" column. An answer can only be saved while its transcript is current, and answers and passages are both stamped with the database clock after taking the recording's row lock. An answer older than the current passages therefore came from a replaced transcript. Adding a column was rejected because servers from before this change read `transcript_chat_messages` with `SELECT *` and fail on a column they do not know, which would break chat during a rolling deploy or after a code rollback.
+
+`source_revision` now also counts a transcript from before migration 061. So 1 always means a first result, and 2 or more always means a replacement.
+
+### Rolling back this change
+
+No schema change is involved, but an older server does not know that kept answers can be out of date. It would show them as current and send them to the model. After the older server is running everywhere, and with the target database confirmed, remove them. The older server deleted them at publication, so this matches its own behavior:
+
+```sql
+DELETE FROM transcript_chat_messages m
+USING transcript_chat_sessions s, audio_transcriptions a
+WHERE m.session_id = s.id AND s.item_type = 'audio' AND a.id = s.item_id
+  AND a.source_revision >= 1
+  AND m.created_at < (SELECT MIN(p.created_at) FROM media_segments p
+                      WHERE p.item_type = 'audio' AND p.item_id = a.id);
+```
+
+Collection conversations are left alone. The older server never separated them, so they return to how they worked before.

@@ -4,7 +4,6 @@
 package handlers
 
 import (
-	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
@@ -243,24 +242,7 @@ func (h *Handler) GetCollectionChat(c *gin.Context) {
 		return
 	}
 
-	session, err := h.chatSessionForRead(c, "collection", id, userID, apiKeyID)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
-			Error: "database_error", Message: "Failed to load chat session", Code: http.StatusInternalServerError,
-		})
-		return
-	}
-	if session.ID == "" {
-		c.JSON(http.StatusOK, models.ChatResponse{Session: *session, Messages: []models.TranscriptChatMessage{}})
-		return
-	}
-
-	messages, err := h.DB.ListChatMessages(c.Request.Context(), session.ID, 100)
-	if err != nil {
-		messages = []models.TranscriptChatMessage{}
-	}
-
-	c.JSON(http.StatusOK, models.ChatResponse{Session: *session, Messages: messages})
+	h.getChatResponse(c, &chatTarget{ItemType: "collection", ItemID: id, UserID: userID, APIKeyID: apiKeyID})
 }
 
 // PostCollectionChat sends a message about all items in a collection.
@@ -328,14 +310,22 @@ func (h *Handler) PostCollectionChat(c *gin.Context) {
 		return
 	}
 
-	history, _ := h.DB.ListChatMessages(c.Request.Context(), session.ID, 40)
-
-	// Save user message
-	userMsg := &models.TranscriptChatMessage{SessionID: session.ID, Role: "user", Content: req.Message}
+	// Load this before the evidence below. It records which transcript each
+	// recording in the collection has now, and the answer is saved only if all
+	// of them still hold.
+	conversation, err := h.DB.LoadChatConversation(c.Request.Context(), session, 40)
+	if err != nil {
+		log.Printf("Collection chat history load failed (session %s): %v", session.ID, err)
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
+			Error: "database_error", Message: "Failed to load chat history", Code: http.StatusInternalServerError,
+		})
+		return
+	}
+	dispatchContext = h.guardChatSources(dispatchContext, conversation.Sources)
 
 	// Build history for AI
-	chatHistory := make([]summary.ChatMessage, 0, len(history)+1)
-	for _, m := range history {
+	chatHistory := make([]summary.ChatMessage, 0, len(conversation.Current)+1)
+	for _, m := range conversation.Current {
 		if m.Content == "" || (m.Role != "user" && m.Role != "assistant") {
 			continue
 		}
@@ -380,7 +370,7 @@ func (h *Handler) PostCollectionChat(c *gin.Context) {
 		chatHistory,
 		req.Model,
 	)
-	if writeModelUnavailable(c, err) || writeAIUsageCap(c, err) {
+	if writeChatSourceChanged(c, "collection", err) || writeModelUnavailable(c, err) || writeAIUsageCap(c, err) {
 		return
 	}
 	if err != nil {
@@ -390,30 +380,7 @@ func (h *Handler) PostCollectionChat(c *gin.Context) {
 		return
 	}
 
-	if err := h.DB.CreateChatMessage(c.Request.Context(), userMsg); err != nil {
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
-			Error: "database_error", Message: "Failed to save message", Code: http.StatusInternalServerError,
-		})
-		return
-	}
-
-	assistantMsg := &models.TranscriptChatMessage{
-		SessionID: session.ID, Role: "assistant",
-		Content: strings.TrimSpace(answer.Answer), ModelUsed: answer.Model,
-	}
-	assistantMsg.Citations, _ = json.Marshal(answer.Citations)
-	if err := h.DB.CreateChatMessage(c.Request.Context(), assistantMsg); err != nil {
-		log.Printf("Collection assistant message save failed (session %s): %v", session.ID, err)
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
-			Error: "database_error", Message: "Failed to save assistant response", Code: http.StatusInternalServerError,
-		})
-		return
-	}
-
-	c.JSON(http.StatusOK, models.ChatResponse{
-		Session:  *session,
-		Messages: []models.TranscriptChatMessage{*userMsg, *assistantMsg},
-	})
+	h.saveChatTurn(c, session, conversation.Sources, req.Message, answer)
 }
 
 // buildCollectionContext shares the prompt budget across every item before

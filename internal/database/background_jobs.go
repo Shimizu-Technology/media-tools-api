@@ -300,7 +300,10 @@ func (db *DB) QueueAudioSummary(
 			summary_length = $8, summary_status = $9, summary_evidence = $10,
 			summary_error_message = $11
 		WHERE id = $1 AND status = 'completed'
-		  AND summary_status NOT IN ('pending', 'processing')`,
+		  AND summary_status NOT IN ('pending', 'processing')
+		  -- audio is the caller's earlier read and carries the previous summary.
+		  -- Never write that text back over a transcript that replaced it.
+		  AND source_revision = $12`,
 		audio.ID,
 		audio.ContentType,
 		audio.SummaryText,
@@ -312,6 +315,7 @@ func (db *DB) QueueAudioSummary(
 		audio.SummaryStatus,
 		audio.SummaryEvidence,
 		audio.SummaryErrorMessage,
+		audio.SourceRevision,
 	)
 	if err != nil {
 		return fmt.Errorf("mark audio summary pending: %w", err)

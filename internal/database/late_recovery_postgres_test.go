@@ -103,11 +103,11 @@ func TestSupersededFormatterCannotPublish(t *testing.T) {
 	if ok, err := db.CompleteAudioTranscriptionWithSegmentsWithLease(ctx, current, next, nil); err != nil || !ok {
 		t.Fatalf("publication: %t, %v", ok, err)
 	}
-	if err := db.CompleteAudioTranscriptFormattingWithLease(ctx, old, id, "old", "old", "old"); !errors.Is(err, ErrJobLeaseLost) {
+	if err := db.CompleteAudioTranscriptFormattingWithLease(ctx, old, id, 0, "old", "old", "old"); !errors.Is(err, ErrJobLeaseLost) {
 		t.Fatalf("old formatter returned %v, expected lease loss", err)
 	}
 	fresh := claim("audio_transcript_formatting")
-	if err := db.CompleteAudioTranscriptFormattingWithLease(ctx, fresh, id, "new", "new", "new"); err != nil {
+	if err := db.CompleteAudioTranscriptFormattingWithLease(ctx, fresh, id, 2, "new", "new", "new"); err != nil {
 		t.Fatal(err)
 	}
 }

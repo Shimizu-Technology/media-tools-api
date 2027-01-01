@@ -1,11 +1,12 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent } from 'react';
-import { ArrowUp, Loader2 } from 'lucide-react';
+import { ArrowUp, Loader2, RotateCcw } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeSanitize from 'rehype-sanitize';
 import { useNavigate } from 'react-router-dom';
 import { CitationRow } from './CitationChip';
 import { getChat, getErrorMessage, sendChatMessage, type ChatItemType, type ChatMessage, type Citation } from '../lib/api';
+import { conversationMessages, isSourceChanged, questionFor, supersededNote, type ConversationMessage } from '../lib/chatConversation';
 import { chatDraft } from '../lib/chatDraft';
 import { itemDetailPath } from '../lib/library';
 import { useAuthContext } from '../contexts/useAuthContext';
@@ -28,7 +29,14 @@ type ChatPanelProps = {
   /** Grow to the container's height (sheet, side panel) instead of a fixed box. */
   fill?: boolean;
   readOnly?: boolean;
+  /** Changes when the item's published source does; the saved conversation is then read again. */
+  sourceVersion?: string;
+  /** The server reported a newer source than this page is showing. */
+  onSourceChanged?: () => void;
 };
+
+type Saved = { key: string; messages: ConversationMessage[]; error: string };
+type Failure = { message: string; sourceChanged: boolean; question: string; fromDraft: boolean };
 
 export function ChatPanel(props: ChatPanelProps) {
   const { user } = useAuthContext();
@@ -37,36 +45,43 @@ export function ChatPanel(props: ChatPanelProps) {
   return <Conversation key={JSON.stringify([user?.id, props.itemType, props.itemId])} {...props} />;
 }
 
-function Conversation({ itemId, itemType, placeholder, onCitationClick, autoFocus = false, fill = false, readOnly = false }: ChatPanelProps) {
+function Conversation({ itemId, itemType, placeholder, onCitationClick, autoFocus = false, fill = false, readOnly = false, sourceVersion = '', onSourceChanged }: ChatPanelProps) {
   const { requestConsent } = useAIProcessingConsent();
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
   const { user } = useAuthContext();
   const draft = useMemo(() => chatDraft(user?.id, itemType, itemId), [user?.id, itemType, itemId]);
   const input = useSyncExternalStore(draft.subscribe, draft.read);
-  const [isLoading, setIsLoading] = useState(true);
-  const [loadError, setLoadError] = useState('');
+  const [attempt, setAttempt] = useState(0);
+  // Everything shown belongs to one read of the conversation. When the source
+  // changes, the old read stops matching at once, so an answer from the
+  // replaced transcript is never on screen without its note.
+  const readKey = `${sourceVersion}:${attempt}`;
+  const [saved, setSaved] = useState<Saved | null>(null);
+  const [sent, setSent] = useState<{ key: string; messages: ChatMessage[] }>({ key: '', messages: [] });
+  const isLoading = saved?.key !== readKey;
+  const loadError = isLoading ? '' : saved.error;
+  const messages = useMemo<ConversationMessage[]>(() => {
+    if (saved?.key !== readKey) return [];
+    // An answer that arrives after a newer read is already in that read,
+    // marked if it needs to be. Only add the ones sent since this read.
+    return sent.key === readKey ? [...saved.messages, ...sent.messages] : saved.messages;
+  }, [readKey, saved, sent]);
   const [isSending, setIsSending] = useState(false);
-  const [error, setError] = useState('');
+  const [askingAgain, setAskingAgain] = useState('');
+  const [failure, setFailure] = useState<Failure | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const loadedRef = useRef(false);
   const navigate = useNavigate();
 
-  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let current = true;
     loadedRef.current = false;
     getChat(itemType, itemId)
-      .then((response) => { if (current) setMessages(response.messages || []); })
-      .catch((err: unknown) => { if (current) setLoadError(getErrorMessage(err)); })
-      .finally(() => { if (current) setIsLoading(false); });
+      .then((response) => { if (current) setSaved({ key: readKey, messages: conversationMessages(response), error: '' }); })
+      .catch((err: unknown) => { if (current) setSaved({ key: readKey, messages: [], error: getErrorMessage(err) }); });
     return () => { current = false; };
-  }, [itemId, itemType, attempt]);
+  }, [itemId, itemType, readKey]);
 
-  const retryLoad = () => {
-    setLoadError('');
-    setIsLoading(true);
-    setAttempt((n) => n + 1);
-  };
+  const reload = () => setAttempt((n) => n + 1);
 
   // Scroll the conversation box itself, never the page. The first load lands
   // on the latest message without animating.
@@ -88,22 +103,44 @@ function Conversation({ itemId, itemType, placeholder, onCitationClick, autoFocu
 
   // A late history retry could replace or duplicate an answer. Keep the
   // draft editable until this conversation has loaded successfully.
-  const canSend = !readOnly && !isLoading && !loadError && !isSending && Boolean(input.trim());
-  const send = async (event?: FormEvent) => {
-    event?.preventDefault();
-    const text = input.trim();
-    if (!canSend) return;
+  const canAsk = !readOnly && !isLoading && !loadError && !isSending;
+  const canSend = canAsk && Boolean(input.trim());
+  const ask = async (question: string, fromDraft: boolean) => {
+    if (!canAsk || !question) return;
     if (!(await requestConsent())) return;
     setIsSending(true);
-    setError('');
+    setAskingAgain(fromDraft ? '' : question);
+    setFailure(null);
     try {
-      const response = await draft.send(input, () => sendChatMessage(itemType, itemId, text));
-      setMessages((previous) => [...previous, ...response.messages]);
+      const request = () => sendChatMessage(itemType, itemId, question);
+      // Asking an earlier question again leaves the draft alone.
+      const response = fromDraft ? await draft.send(input, request) : await request();
+      setSent((previous) => ({
+        key: readKey,
+        messages: previous.key === readKey ? [...previous.messages, ...response.messages] : response.messages,
+      }));
     } catch (err) {
-      setError(getErrorMessage(err));
+      const sourceChanged = isSourceChanged(err);
+      setFailure({ message: getErrorMessage(err), sourceChanged, question, fromDraft });
+      if (sourceChanged) {
+        // Nothing was saved. Read the conversation again so earlier answers
+        // get their note, and let the page pick up the new transcript.
+        reload();
+        onSourceChanged?.();
+      }
     } finally {
       setIsSending(false);
+      setAskingAgain('');
     }
+  };
+  const send = (event?: FormEvent) => {
+    event?.preventDefault();
+    if (canSend) void ask(input.trim(), true);
+  };
+  const retryFailed = () => {
+    if (!failure) return;
+    // The question is still in the box and may have been edited since.
+    void ask(failure.fromDraft ? input.trim() : failure.question, failure.fromDraft);
   };
 
   return (
@@ -113,36 +150,59 @@ function Conversation({ itemId, itemType, placeholder, onCitationClick, autoFocu
           <p className="flex min-h-11 items-center gap-2 text-callout text-text-secondary" role="status"><Loader2 className="h-4 w-4 animate-spin" />Loading the conversation…</p>
         ) : loadError && messages.length === 0 ? (
           <div className="py-2">
-            <Notice tone="error" action={<Button variant="plain" onClick={retryLoad}>Try again</Button>}>
+            <Notice tone="error" action={<Button variant="plain" onClick={reload}>Try again</Button>}>
               {loadError}
             </Notice>
           </div>
-        ) : messages.length === 0 ? (
+        ) : messages.length === 0 && !askingAgain ? (
           <p className="py-2 text-callout text-text-secondary">{readOnly ? 'No previous questions.' : 'Ask anything about this. Answers cite where they came from.'}</p>
         ) : (
           <ol className="space-y-5 pb-2">
-            {messages.map((message) => message.role === 'user' ? (
+            {messages.map((message, index) => message.role === 'user' ? (
               <li key={message.id} className="flex justify-end">
                 <p className="max-w-[85%] whitespace-pre-wrap rounded-lg bg-fill px-3.5 py-2.5 text-callout">{message.content}</p>
               </li>
             ) : (
               <li key={message.id}>
-                <div className="text-[1.0625rem] leading-7 [&_a]:text-accent-text [&_a]:underline [&_code]:rounded-sm [&_code]:bg-fill [&_code]:px-1 [&_code]:font-mono [&_code]:text-[0.875em] [&_li]:mt-1 [&_ol]:list-decimal [&_ol]:pl-5 [&_p+p]:mt-3 [&_pre]:overflow-x-auto [&_pre]:rounded-md [&_pre]:bg-fill [&_pre]:p-3 [&_ul]:list-disc [&_ul]:pl-5 [&_strong]:font-semibold">
+                <div className={`text-[1.0625rem] leading-7 ${message.superseded ? 'text-text-secondary' : ''} [&_a]:text-accent-text [&_a]:underline [&_code]:rounded-sm [&_code]:bg-fill [&_code]:px-1 [&_code]:font-mono [&_code]:text-[0.875em] [&_li]:mt-1 [&_ol]:list-decimal [&_ol]:pl-5 [&_p+p]:mt-3 [&_pre]:overflow-x-auto [&_pre]:rounded-md [&_pre]:bg-fill [&_pre]:p-3 [&_ul]:list-disc [&_ul]:pl-5 [&_strong]:font-semibold`}>
                   <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeSanitize]} components={{ a: ({ children, href }) => <a href={href} target="_blank" rel="noreferrer">{children}</a> }}>{message.content}</ReactMarkdown>
                 </div>
                 <CitationRow citations={message.citations} onClick={openCitation} />
+                {message.superseded && (
+                  <div className="mt-2" data-superseded-answer>
+                    {/* The button sits under the text: beside it, the side panel leaves one word per line. */}
+                    <Notice tone="warning">
+                      {supersededNote(itemType)}
+                      {!readOnly && questionFor(messages, index) && (
+                        <div className="-mb-2 -ml-4"><Button variant="plain" disabled={!canAsk} icon={<RotateCcw className="h-4 w-4" aria-hidden="true" />} onClick={() => void ask(questionFor(messages, index), false)}>Ask again</Button></div>
+                      )}
+                    </Notice>
+                  </div>
+                )}
                 <AIContentReportButton targetType="chat_message" targetId={message.id} label="Report answer" />
               </li>
             ))}
+            {askingAgain && (
+              <li className="flex justify-end">
+                <p className="max-w-[85%] whitespace-pre-wrap rounded-lg bg-fill px-3.5 py-2.5 text-callout">{askingAgain}</p>
+              </li>
+            )}
             {isSending && <li className="flex items-center gap-2 text-callout text-text-secondary" role="status"><Loader2 className="h-4 w-4 animate-spin" />Thinking…</li>}
           </ol>
         )}
       </div>
-      {error && <div className="mt-3"><Notice tone="error">{error}</Notice></div>}
+      {failure && !isSending && (
+        <div className="mt-3">
+          <Notice tone="error">
+            {failure.message}
+            {!readOnly && <div className="-mb-2 -ml-4"><Button variant="plain" disabled={failure.fromDraft ? !canSend : !canAsk} onClick={retryFailed}>{failure.sourceChanged ? 'Ask again' : 'Try again'}</Button></div>}
+          </Notice>
+        </div>
+      )}
       {readOnly ? (
         <p className="mt-3 text-callout text-text-secondary" role="status">You can ask new questions once processing finishes.</p>
       ) : (
-        <form onSubmit={(event) => void send(event)} className="mt-3 flex items-end gap-2 rounded-[24px] bg-surface-2 py-0.5 pl-4 pr-0.5">
+        <form onSubmit={send} className="mt-3 flex items-end gap-2 rounded-[24px] bg-surface-2 py-0.5 pl-4 pr-0.5">
           <label className="sr-only" htmlFor={`ask-${itemType}-${itemId}`}>{placeholder}</label>
           <textarea
             id={`ask-${itemType}-${itemId}`}
@@ -151,7 +211,7 @@ function Conversation({ itemId, itemType, placeholder, onCitationClick, autoFocu
             onKeyDown={(event) => {
               if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault();
-                void send();
+                send();
               }
             }}
             placeholder={placeholder}

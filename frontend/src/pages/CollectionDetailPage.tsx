@@ -155,7 +155,7 @@ function CollectionDetail({ id }: { id: string }) {
               </div>
               <div className="no-scrollbar -mx-4 mt-1 flex gap-1.5 overflow-x-auto px-4 md:mx-0 md:px-0" role="group" aria-label="Show">
                 {TYPE_FILTERS.map((filter) => (
-                  <button key={filter.label} type="button" aria-pressed={type === filter.value} onClick={() => setFilter({ type: filter.value })} className="pressable flex min-h-11 shrink-0 items-center">
+                  <button key={filter.label} type="button" aria-pressed={type === filter.value} onClick={() => setFilter({ type: filter.value })} className="pressable flex min-h-11 min-w-11 shrink-0 items-center justify-center">
                     <span className={`inline-flex h-8 items-center rounded-full px-3 text-meta font-semibold transition-colors ${type === filter.value ? 'bg-accent-fill text-on-accent' : 'bg-surface-2 text-text-secondary'}`}>{filter.label}</span>
                   </button>
                 ))}
@@ -195,7 +195,7 @@ function CollectionDetail({ id }: { id: string }) {
 
           <RenameCollectionDialog open={dialog === 'rename'} collection={collection} onClose={() => setDialog(null)} onRenamed={(updated) => setCollection((value) => value && { ...value, name: updated.name })} />
           <Dialog open={dialog === 'ask'} onClose={() => setDialog(null)} title={`Ask about ${collection.name}`} size="lg">
-            <ChatPanel itemType="collection" itemId={collection.id} placeholder="Ask about this collection" autoFocus />
+            <ChatPanel itemType="collection" itemId={collection.id} placeholder="Ask about this collection" autoFocus onSourceChanged={load} />
           </Dialog>
         </>
       )}

@@ -1,0 +1,37 @@
+import { describe, expect, it } from 'vitest';
+import type { ChatMessage, ChatResponse } from './api';
+import { conversationMessages, isSourceChanged, questionFor, supersededNote } from './chatConversation';
+
+const message = (id: string, role: ChatMessage['role'], created_at: string): ChatMessage => ({
+  id, role, created_at, session_id: 's', content: `text ${id}`,
+});
+const response = (messages: ChatMessage[], superseded_messages?: ChatMessage[]): ChatResponse => ({
+  session: { id: 's', item_type: 'collection', item_id: 'c', created_at: '', updated_at: '' }, messages, superseded_messages,
+});
+
+describe('conversationMessages', () => {
+  it('keeps the order of a server that predates superseded answers', () => {
+    const messages = [message('b', 'user', '2027-01-01T02:00:00Z'), message('a', 'assistant', '2027-01-01T01:00:00Z')];
+    expect(conversationMessages(response(messages))).toEqual(messages);
+  });
+
+  it('puts old answers back in time order, marked, with each question before its answer', () => {
+    const merged = conversationMessages(response(
+      [message('q1', 'user', '2027-01-01T01:00:00.1Z'), message('a1', 'assistant', '2027-01-01T01:00:00.1002Z')],
+      // The same instant, written the way Go trims and offsets times.
+      [message('q2', 'user', '2027-01-01T11:30:00.5+10:00'), message('a2', 'assistant', '2027-01-01T01:30:00.5001Z')],
+    ));
+    expect(merged.map((entry) => entry.id)).toEqual(['q1', 'a1', 'q2', 'a2']);
+    expect(merged.map((entry) => Boolean(entry.superseded))).toEqual([false, false, true, true]);
+    expect(questionFor(merged, 3)).toBe('text q2');
+    expect(questionFor(merged, 0)).toBe('');
+  });
+});
+
+it('recognizes a changed source and words the note for what was asked', () => {
+  expect(isSourceChanged({ error: 'source_changed', message: 'Ask again', code: 409 })).toBe(true);
+  expect(isSourceChanged({ error: 'transcription_not_ready', message: '', code: 409 })).toBe(false);
+  expect(isSourceChanged(new Error('offline'))).toBe(false);
+  expect(supersededNote('audio')).toContain('This recording’s transcript changed');
+  expect(supersededNote('collection')).toContain('A recording in this collection changed');
+});

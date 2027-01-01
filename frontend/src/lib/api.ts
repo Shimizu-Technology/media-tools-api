@@ -108,6 +108,8 @@ export interface MediaSegment {
 export interface ChatResponse {
   session: ChatSession;
   messages: ChatMessage[];
+  /** Questions and answers from a transcript that has since been replaced. */
+  superseded_messages?: ChatMessage[];
 }
 
 export type AIContentReportTargetType = 'chat_message' | 'transcript_summary' | 'audio_summary';

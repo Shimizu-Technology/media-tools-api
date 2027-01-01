@@ -1,0 +1,646 @@
+package database
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+
+	"github.com/Shimizu-Technology/media-tools-api/internal/models"
+)
+
+// The rule under test (#151): a summary, title, layout, citation or answer
+// computed from an older published transcript never appears, is stored as
+// current, or is reused as context once a newer transcript is published. Only
+// a committed replacement invalidates anything.
+
+const (
+	firstWords  = "We ship on Monday. Ana owns the launch."
+	secondWords = "We ship on Friday. Ana owns the launch."
+	placeholder = "recording-2026-12-31-10-00-00.wav"
+)
+
+type fenceFixture struct {
+	t    *testing.T
+	ctx  context.Context
+	db   *DB
+	user string
+}
+
+func forEachFenceProtocol(t *testing.T, run func(*fenceFixture)) {
+	for _, proto := range segmentProtocols {
+		t.Run(proto.name, func(t *testing.T) {
+			t.Setenv("AUTOMATIC_AUDIO_ENRICHMENT_ENABLED", "false")
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			t.Cleanup(cancel)
+			f := &fenceFixture{t: t, ctx: ctx, db: openPostgresProtocolDB(t, proto.mode == pgx.QueryExecModeSimpleProtocol)}
+			f.user = createPasswordTestUser(t, f.db)
+			run(f)
+		})
+	}
+}
+
+func (f *fenceFixture) must(err error) {
+	f.t.Helper()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *fenceFixture) exec(query string, args ...any) {
+	f.t.Helper()
+	_, err := f.db.ExecContext(f.ctx, query, args...)
+	f.must(err)
+}
+
+// recording creates an owned recording whose first transcript is published.
+func (f *fenceFixture) recording() string {
+	f.t.Helper()
+	id := f.pendingRecording()
+	if err := f.publish(id, f.claimTranscription(id), firstWords); err != nil {
+		f.t.Fatal(err)
+	}
+	return id
+}
+
+func (f *fenceFixture) pendingRecording() string {
+	f.t.Helper()
+	id := insertTestAudioCtx(f.ctx, f.t, f.db, "pending")
+	f.exec(`UPDATE audio_transcriptions SET user_id=$2, original_name=$3 WHERE id=$1`, id, f.user, placeholder)
+	return id
+}
+
+func (f *fenceFixture) claimTranscription(id string) JobLease {
+	f.t.Helper()
+	lease := claimAudioLeaseForTestCtx(f.ctx, f.t, f.db, id, "speech/"+uuid.NewString())
+	_, started, err := f.db.StartAudioTranscription(f.ctx, lease, id)
+	f.must(err)
+	if !started {
+		f.t.Fatal("transcription did not start")
+	}
+	return lease
+}
+
+func (f *fenceFixture) retry(id string) JobLease {
+	f.t.Helper()
+	_, prepared, err := f.db.PrepareAudioRetranscriptionForActor(f.ctx,
+		&models.AudioTranscription{ID: id, Status: "pending", ProcessingStage: "queued"}, &f.user, nil)
+	f.must(err)
+	if !prepared {
+		f.t.Fatal("retry was not accepted")
+	}
+	return f.claimTranscription(id)
+}
+
+// publish returns an error instead of failing so a goroutine can call it.
+func (f *fenceFixture) publish(id string, lease JobLease, words string) error {
+	start, end := int64(0), int64(20_000)
+	published, err := f.db.CompleteAudioTranscriptionWithSegmentsWithLease(f.ctx, lease, &models.AudioTranscription{
+		ID: id, Duration: 20, Language: "en", TranscriptText: words, WordCount: len(strings.Fields(words)),
+		Status: "completed", ProcessingStage: "completed", ProcessingProgress: 100,
+		OmittedRanges: json.RawMessage(`[]`), FormattingStatus: "pending",
+	}, []models.MediaSegment{{StartMS: &start, EndMS: &end, Text: words}})
+	if err == nil && !published {
+		err = errors.New("replacement was not published")
+	}
+	return err
+}
+
+func (f *fenceFixture) replace(id, words string) {
+	f.t.Helper()
+	f.must(f.publish(id, f.retry(id), words))
+}
+
+func (f *fenceFixture) audio(id string) *models.AudioTranscription {
+	f.t.Helper()
+	at, err := f.db.GetAudioTranscription(f.ctx, id)
+	f.must(err)
+	return at
+}
+
+// claim leases a derivative job, creating it if publication did not.
+func (f *fenceFixture) claim(kind, id, payload string) JobLease {
+	f.t.Helper()
+	f.exec(`INSERT INTO background_jobs(job_type,resource_id,payload) VALUES($1,$2,$3::jsonb)
+		ON CONFLICT (job_type,resource_id) WHERE status IN ('queued','running') DO NOTHING`, kind, id, payload)
+	lease := JobLease{Owner: "derivative/" + uuid.NewString()}
+	f.must(f.db.QueryRowContext(f.ctx, `UPDATE background_jobs
+		SET status='running', attempts=1, locked_by=$3, lease_expires_at=clock_timestamp()+INTERVAL '1 minute'
+		WHERE resource_id=$1 AND job_type=$2 AND status='queued' RETURNING id,lease_token`,
+		id, kind, lease.Owner).Scan(&lease.JobID, &lease.Token))
+	return lease
+}
+
+func (f *fenceFixture) session(itemType, itemID string) *models.TranscriptChatSession {
+	f.t.Helper()
+	session, err := f.db.GetOrCreateChatSession(f.ctx, itemType, itemID, &f.user, nil)
+	f.must(err)
+	cleanupLeaseFixture(f.t, f.db, `DELETE FROM transcript_chat_sessions WHERE id=$1`, session.ID)
+	return session
+}
+
+func (f *fenceFixture) conversation(session *models.TranscriptChatSession) *ChatConversation {
+	f.t.Helper()
+	conversation, err := f.db.LoadChatConversation(f.ctx, session, 100)
+	f.must(err)
+	return conversation
+}
+
+// answer builds a turn that cites the current passages of the given recordings.
+func (f *fenceFixture) answer(session *models.TranscriptChatSession, text string, cite ...string) (*models.TranscriptChatMessage, *models.TranscriptChatMessage) {
+	f.t.Helper()
+	citations := []models.Citation{}
+	for _, id := range cite {
+		segments, err := f.db.ListMediaSegments(f.ctx, "audio", id)
+		f.must(err)
+		citations = append(citations, models.Citation{SegmentID: segments[0].ID, ItemType: "audio", ItemID: id})
+	}
+	encoded, err := json.Marshal(citations)
+	f.must(err)
+	return &models.TranscriptChatMessage{SessionID: session.ID, Role: "user", Content: "Q: " + text},
+		&models.TranscriptChatMessage{SessionID: session.ID, Role: "assistant", Content: text, Citations: encoded}
+}
+
+func (f *fenceFixture) ask(session *models.TranscriptChatSession, text string, cite ...string) {
+	f.t.Helper()
+	sources := f.conversation(session).Sources
+	question, answer := f.answer(session, text, cite...)
+	f.must(f.db.SaveChatTurn(f.ctx, sources, question, answer))
+}
+
+func (f *fenceFixture) expect(session *models.TranscriptChatSession, current, superseded string) {
+	f.t.Helper()
+	conversation := f.conversation(session)
+	join := func(messages []models.TranscriptChatMessage) string {
+		var out []string
+		for _, message := range messages {
+			out = append(out, message.Content)
+		}
+		return strings.Join(out, "|")
+	}
+	if got := join(conversation.Current); got != current {
+		f.t.Fatalf("current messages = %q, want %q", got, current)
+	}
+	if got := join(conversation.Superseded); got != superseded {
+		f.t.Fatalf("superseded messages = %q, want %q", got, superseded)
+	}
+	for _, message := range conversation.Superseded {
+		if string(message.Citations) != "[]" {
+			f.t.Fatalf("superseded answer still cites replaced passages: %s", message.Citations)
+		}
+	}
+}
+
+// holdPublication starts an accepted replacement and stops it after it has
+// locked and updated the recording but before it commits. That is the exact
+// window in which a late result used to slip through.
+func (f *fenceFixture) holdPublication(id string, lease JobLease, words string) (release func() error) {
+	f.t.Helper()
+	gate, err := f.db.BeginTxx(f.ctx, nil)
+	f.must(err)
+	f.t.Cleanup(func() { _ = gate.Rollback() })
+	var pid int
+	// replaceMediaSegmentsTx takes this lock after the recording is updated.
+	f.must(gate.QueryRowContext(f.ctx,
+		`SELECT pg_backend_pid() FROM (SELECT pg_advisory_xact_lock(hashtextextended($1, 0))::text OFFSET 0) AS held`,
+		"audio:"+id).Scan(&pid))
+	done := make(chan error, 1)
+	go func() { done <- f.publish(id, lease, words) }()
+	waitForFixtureLock(f.t, f.ctx, f.db, pid, done)
+	return func() error {
+		if err := gate.Commit(); err != nil {
+			return err
+		}
+		return <-done
+	}
+}
+
+// waitForWaiters returns once at least want sessions are blocked on a lock.
+func (f *fenceFixture) waitForWaiters(want int) {
+	f.t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var waiting int
+		f.must(f.db.GetContext(f.ctx, &waiting, `SELECT count(*) FROM pg_stat_activity
+			WHERE datname=current_database() AND cardinality(pg_blocking_pids(pid)) > 0`))
+		if waiting >= want {
+			return
+		}
+		if time.Now().After(deadline) {
+			f.t.Fatalf("%d sessions are waiting, want %d", waiting, want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// Each writer read the first transcript, then tries to save while the second
+// is being committed. It must wait for that commit and then be refused.
+func TestLateDerivativesAreRefusedDuringReplacement(t *testing.T) {
+	forEachFenceProtocol(t, func(f *fenceFixture) {
+		type writer struct {
+			name  string
+			read  func(f *fenceFixture, id string) (write func() error)
+			wants error
+			// A new summary request sees the retry and is turned away at
+			// once. Only a saved read from before the retry can race.
+			immediate bool
+		}
+		writers := []writer{
+			{name: "summary", wants: ErrSummaryLeaseLost, read: func(f *fenceFixture, id string) func() error {
+				f.exec(`UPDATE audio_transcriptions SET summary_status='processing' WHERE id=$1`, id)
+				lease, at := f.claim("audio_summary", id, `{}`), f.audio(id)
+				// A retry is only admitted once no summary is pending. An
+				// automatic job can still be running after its row settled.
+				f.exec(`UPDATE audio_transcriptions SET summary_status='completed', summary_text='Ships Monday.' WHERE id=$1`, id)
+				at.SummaryText, at.SummaryStatus = "Ships Monday.", "completed"
+				return func() error { return f.db.UpdateAudioSummary(f.ctx, at, SummaryLease(lease)) }
+			}},
+			{name: "title", wants: ErrSummaryLeaseLost, read: func(f *fenceFixture, id string) func() error {
+				lease, at := f.claim("audio_summary", id, `{"title_only":true,"title_source":"`+placeholder+`"}`), f.audio(id)
+				return func() error {
+					return f.db.SaveGeneratedAudioTitle(f.ctx, SummaryLease(lease), id, at.SourceRevision, placeholder, "Monday launch")
+				}
+			}},
+			{name: "layout", wants: ErrJobLeaseLost, read: func(f *fenceFixture, id string) func() error {
+				lease, at := f.claim("audio_transcript_formatting", id, `{}`), f.audio(id)
+				return func() error {
+					return f.db.CompleteAudioTranscriptFormattingWithLease(f.ctx, lease, id, at.SourceRevision, at.TranscriptText, "local", "v1")
+				}
+			}},
+			{name: "summary request", wants: ErrAudioSummaryNotQueueable, immediate: true, read: func(f *fenceFixture, id string) func() error {
+				f.exec(`UPDATE audio_transcriptions SET summary_status='completed', summary_text='Ships Monday.' WHERE id=$1`, id)
+				at := f.audio(id)
+				at.SummaryStatus = "pending"
+				return func() error { return f.db.QueueAudioSummary(f.ctx, at, []byte(`{"length":"medium"}`), "") }
+			}},
+			{name: "item answer", wants: ErrChatSourceChanged, read: func(f *fenceFixture, id string) func() error {
+				session := f.session("audio", id)
+				sources := f.conversation(session).Sources
+				question, answer := f.answer(session, "Monday", id)
+				return func() error { return f.db.SaveChatTurn(f.ctx, sources, question, answer) }
+			}},
+			{name: "collection answer", wants: ErrChatSourceChanged, read: func(f *fenceFixture, id string) func() error {
+				session := f.collection(id)
+				sources := f.conversation(session).Sources
+				question, answer := f.answer(session, "Monday", id)
+				return func() error { return f.db.SaveChatTurn(f.ctx, sources, question, answer) }
+			}},
+		}
+		for _, w := range writers {
+			for _, timing := range []string{"while the replacement commits", "after the replacement commits"} {
+				f.t.Run(w.name+" "+timing, func(t *testing.T) {
+					f := *f
+					f.t = t
+					id := f.recording()
+					write := w.read(&f, id)
+					lease := f.retry(id)
+					var err error
+					if timing == "after the replacement commits" {
+						f.must(f.publish(id, lease, secondWords))
+						err = write()
+					} else {
+						release := f.holdPublication(id, lease, secondWords)
+						result := make(chan error, 1)
+						go func() { result <- write() }()
+						if !w.immediate {
+							f.waitForWaiters(2)
+						}
+						f.must(release())
+						err = <-result
+					}
+					if !errors.Is(err, w.wants) {
+						t.Fatalf("late write returned %v, want %v", err, w.wants)
+					}
+					at := f.audio(id)
+					if at.SourceRevision != 2 || at.TranscriptText != secondWords || at.SummaryText != "" || at.SummaryStatus != "none" ||
+						at.FormattedTranscript != "" || at.FormattingStatus != "pending" || at.OriginalName != placeholder {
+						t.Fatalf("a late result reached the new transcript: %+v", at)
+					}
+					var messages int
+					f.must(f.db.GetContext(f.ctx, &messages, `SELECT count(*) FROM transcript_chat_messages m
+						JOIN transcript_chat_sessions s ON s.id=m.session_id WHERE s.user_id=$1`, f.user))
+					if messages != 0 {
+						t.Fatalf("a late answer was stored: %d messages", messages)
+					}
+				})
+			}
+		}
+	})
+}
+
+// The revision alone must refuse a late result, without help from the lease
+// that publication happens to revoke.
+func TestRevisionRefusesDerivativesWithLiveLease(t *testing.T) {
+	forEachFenceProtocol(t, func(f *fenceFixture) {
+		id := f.recording()
+		f.exec(`UPDATE audio_transcriptions SET summary_status='processing' WHERE id=$1`, id)
+		at := f.audio(id)
+		summaryLease := SummaryLease(f.claim("audio_summary", id, `{}`))
+		layoutLease := f.claim("audio_transcript_formatting", id, `{}`)
+		f.exec(`UPDATE audio_transcriptions SET source_revision=source_revision+1 WHERE id=$1`, id)
+
+		at.SummaryText, at.SummaryStatus = "Ships Monday.", "completed"
+		for name, err := range map[string]error{
+			"summary": f.db.UpdateAudioSummary(f.ctx, at, summaryLease),
+			"title":   f.db.SaveGeneratedAudioTitle(f.ctx, summaryLease, id, at.SourceRevision, placeholder, "Monday launch"),
+			"layout":  f.db.CompleteAudioTranscriptFormattingWithLease(f.ctx, layoutLease, id, at.SourceRevision, firstWords, "local", "v1"),
+		} {
+			if !errors.Is(err, ErrSourceSuperseded) {
+				f.t.Errorf("%s returned %v, want ErrSourceSuperseded", name, err)
+			}
+		}
+		if got := f.audio(id); got.SummaryText != "" || got.OriginalName != placeholder || got.FormattedTranscript != "" {
+			f.t.Fatalf("a superseded result was saved: %+v", got)
+		}
+	})
+}
+
+// The other order: results saved in time are cleared by the replacement.
+func TestReplacementClearsSavedDerivatives(t *testing.T) {
+	forEachFenceProtocol(t, func(f *fenceFixture) {
+		f.t.Setenv("AUTOMATIC_AUDIO_ENRICHMENT_ENABLED", "true")
+		id := f.recording()
+		lease := SummaryLease(f.claim("audio_summary", id, `{}`))
+		at := f.audio(id)
+		f.must(f.db.StartAudioSummary(f.ctx, lease, id))
+		at.SummaryText, at.SummaryStatus = "Ships Monday.", "completed"
+		f.must(f.db.UpdateAudioSummary(f.ctx, at, lease))
+		f.must(f.db.SaveGeneratedAudioTitle(f.ctx, lease, id, at.SourceRevision, placeholder, "Monday launch"))
+		layout := f.claim("audio_transcript_formatting", id, `{}`)
+		f.must(f.db.CompleteAudioTranscriptFormattingWithLease(f.ctx, layout, id, at.SourceRevision, firstWords, "local", "v1"))
+		if saved := f.audio(id); saved.SummaryText == "" || saved.OriginalName != "Monday launch" || saved.FormattedTranscript != firstWords {
+			f.t.Fatalf("results from the current transcript were not saved: %+v", saved)
+		}
+
+		f.replace(id, secondWords)
+		got := f.audio(id)
+		if got.SummaryText != "" || got.SummaryStatus != "pending" || got.FormattedTranscript != "" || got.OriginalName != placeholder {
+			f.t.Fatalf("replacement kept results from the earlier transcript: %+v", got)
+		}
+		// The fresh job can title the recording again only from its placeholder.
+		var source string
+		f.must(f.db.GetContext(f.ctx, &source, `SELECT payload->>'title_source' FROM background_jobs
+			WHERE resource_id=$1 AND job_type='audio_summary' AND status='queued'`, id))
+		if source != placeholder {
+			f.t.Fatalf("new title job starts from %q", source)
+		}
+		fresh := SummaryLease(f.claim("audio_summary", id, `{}`))
+		f.must(f.db.SaveGeneratedAudioTitle(f.ctx, fresh, id, got.SourceRevision, placeholder, "Friday launch"))
+		if name := f.audio(id).OriginalName; name != "Friday launch" {
+			f.t.Fatalf("title from the current transcript = %q", name)
+		}
+	})
+}
+
+func TestUserRenameSurvivesReplacement(t *testing.T) {
+	forEachFenceProtocol(t, func(f *fenceFixture) {
+		rename := func(id string) error {
+			_, err := f.db.RenameAudioTranscriptionForActor(f.ctx, id, &f.user, nil, "Board review")
+			return err
+		}
+		// Every case starts with an automatic title, which a replacement
+		// would otherwise put back to the placeholder.
+		titled := func() string {
+			id := f.recording()
+			lease := SummaryLease(f.claim("audio_summary", id, `{"title_source":"`+placeholder+`"}`))
+			f.must(f.db.SaveGeneratedAudioTitle(f.ctx, lease, id, 1, placeholder, "Monday launch"))
+			return id
+		}
+		check := func(name, id string) {
+			if got := f.audio(id); got.OriginalName != "Board review" || !got.TitleManuallySet || got.SourceRevision != 2 {
+				f.t.Fatalf("%s: rename lost: %+v", name, got)
+			}
+		}
+
+		before := titled()
+		f.must(rename(before))
+		f.replace(before, secondWords)
+		check("renamed before", before)
+
+		during := titled()
+		release := f.holdPublication(during, f.retry(during), secondWords)
+		renamed := make(chan error, 1)
+		go func() { renamed <- rename(during) }()
+		f.waitForWaiters(2)
+		f.must(release())
+		f.must(<-renamed)
+		check("renamed while the replacement commits", during)
+
+		// The rename holds the row, so publication read the old name first.
+		ahead := titled()
+		lease := f.retry(ahead)
+		tx, err := f.db.BeginTxx(f.ctx, nil)
+		f.must(err)
+		defer tx.Rollback()
+		_, err = tx.ExecContext(f.ctx, `UPDATE audio_transcriptions SET original_name='Board review', title_manually_set=true WHERE id=$1`, ahead)
+		f.must(err)
+		published := make(chan error, 1)
+		go func() { published <- f.publish(ahead, lease, secondWords) }()
+		f.waitForWaiters(1)
+		f.must(tx.Commit())
+		f.must(<-published)
+		check("replacement waits for the rename", ahead)
+
+		// A file name that was never generated is nobody's to change either.
+		named := f.recording()
+		f.exec(`UPDATE audio_transcriptions SET original_name='Interview with Ben.m4a' WHERE id=$1`, named)
+		f.exec(`INSERT INTO background_jobs(job_type,resource_id,payload,status) VALUES('audio_summary',$1,'{"title_source":"Interview with Ben.m4a"}','completed')`, named)
+		f.replace(named, secondWords)
+		if name := f.audio(named).OriginalName; name != "Interview with Ben.m4a" {
+			f.t.Fatalf("uploaded file name became %q", name)
+		}
+	})
+}
+
+func (f *fenceFixture) collection(audioIDs ...string) *models.TranscriptChatSession {
+	f.t.Helper()
+	var id string
+	f.must(f.db.QueryRowContext(f.ctx, `INSERT INTO collections(name,user_id) VALUES('Launch',$1) RETURNING id`, f.user).Scan(&id))
+	cleanupLeaseFixture(f.t, f.db, `DELETE FROM collections WHERE id=$1`, id)
+	for _, audioID := range audioIDs {
+		f.exec(`INSERT INTO collection_items(collection_id,item_type,item_id) VALUES($1,'audio',$2)`, id, audioID)
+	}
+	return f.session("collection", id)
+}
+
+func TestReplacementSupersedesEarlierAnswers(t *testing.T) {
+	forEachFenceProtocol(t, func(f *fenceFixture) {
+		id, other := f.recording(), f.recording()
+		item, both, unrelated := f.session("audio", id), f.collection(id, other), f.collection(other)
+		f.ask(item, "Monday", id)
+		// The collection answer does not cite the recording that changes. It
+		// was still one of the recordings the question covered.
+		f.ask(both, "Ana", other)
+		f.ask(unrelated, "Ana", other)
+
+		// Starting, rejecting or stopping a retry changes nothing.
+		unchanged := func(when string) {
+			f.t.Helper()
+			f.expect(item, "Q: Monday|Monday", "")
+			f.expect(both, "Q: Ana|Ana", "")
+			if f.audio(id).SourceRevision != 1 {
+				f.t.Fatalf("%s advanced the revision", when)
+			}
+		}
+		lease := f.retry(id)
+		unchanged("starting a retry")
+		_, err := f.db.RejectAudioReplacementWithLease(f.ctx, lease, id, "Some speech was missing.")
+		f.must(err)
+		unchanged("a rejected retry")
+		f.retry(id)
+		_, err = f.db.CancelAudioTranscriptionForActor(f.ctx, id, &f.user, nil, "stopped")
+		f.must(err)
+		unchanged("a stopped retry")
+
+		f.replace(id, secondWords)
+		f.expect(item, "", "Q: Monday|Monday")
+		f.expect(both, "", "Q: Ana|Ana")
+		f.expect(unrelated, "Q: Ana|Ana", "")
+
+		// Asking again starts a clean conversation beside the old one.
+		f.ask(item, "Friday", id)
+		f.ask(both, "Friday", id)
+		f.expect(item, "Q: Friday|Friday", "Q: Monday|Monday")
+		f.expect(both, "Q: Friday|Friday", "Q: Ana|Ana")
+	})
+}
+
+// A retry that has only started must not cost anyone the answer they are
+// waiting for: the published transcript is still the one it came from.
+func TestAnswerInFlightSurvivesRetryThatIsNotPublished(t *testing.T) {
+	forEachFenceProtocol(t, func(f *fenceFixture) {
+		id := f.recording()
+		session := f.session("audio", id)
+		sources := f.conversation(session).Sources
+		question, answer := f.answer(session, "Monday", id)
+		lease := f.retry(id)
+		f.must(f.db.SaveChatTurn(f.ctx, sources, question, answer))
+		_, err := f.db.RejectAudioReplacementWithLease(f.ctx, lease, id, "Some speech was missing.")
+		f.must(err)
+		f.expect(session, "Q: Monday|Monday", "")
+	})
+}
+
+// An answer can commit after publication began but before it got the row. The
+// transaction start time would then date the new passages before the answer
+// and present it as current.
+func TestAnswerSavedWhilePublicationWaitsIsSuperseded(t *testing.T) {
+	forEachFenceProtocol(t, func(f *fenceFixture) {
+		id := f.recording()
+		session := f.session("audio", id)
+		sources := f.conversation(session).Sources
+		question, answer := f.answer(session, "Monday", id)
+		lease := f.retry(id)
+
+		tx, err := f.db.BeginTxx(f.ctx, nil)
+		f.must(err)
+		defer tx.Rollback()
+		f.must(compareChatSources(f.ctx, tx, sources, "FOR SHARE"))
+		published := make(chan error, 1)
+		go func() { published <- f.publish(id, lease, secondWords) }()
+		f.waitForWaiters(1)
+		f.must(insertChatMessage(f.ctx, tx, question))
+		f.must(insertChatMessage(f.ctx, tx, answer))
+		f.must(tx.Commit())
+		f.must(<-published)
+		f.expect(session, "", "Q: Monday|Monday")
+	})
+}
+
+func TestCollectionAnswerSourceRules(t *testing.T) {
+	forEachFenceProtocol(t, func(f *fenceFixture) {
+		t := f.t
+		t.Run("a first transcript replaces nothing", func(t *testing.T) {
+			f := *f
+			f.t = t
+			ready, pending := f.recording(), f.pendingRecording()
+			session := f.collection(ready, pending)
+			f.ask(session, "Monday", ready)
+			sources := f.conversation(session).Sources
+			question, answer := f.answer(session, "Ana", ready)
+			f.must(f.publish(pending, f.claimTranscription(pending), firstWords))
+			f.must(f.db.SaveChatTurn(f.ctx, sources, question, answer))
+			f.expect(session, "Q: Monday|Monday|Q: Ana|Ana", "")
+		})
+		t.Run("a recording that is being retried still counts", func(t *testing.T) {
+			// Its words are left out of new evidence, but earlier answers
+			// about it are in the history the model sees.
+			f := *f
+			f.t = t
+			steady, retried := f.recording(), f.recording()
+			session := f.collection(steady, retried)
+			f.ask(session, "Monday", retried)
+			lease := f.retry(retried)
+			sources := f.conversation(session).Sources
+			question, answer := f.answer(session, "As I said, Monday", steady)
+			f.must(f.publish(retried, lease, secondWords))
+			if err := f.db.SaveChatTurn(f.ctx, sources, question, answer); !errors.Is(err, ErrChatSourceChanged) {
+				t.Fatalf("answer built on replaced history returned %v", err)
+			}
+		})
+		t.Run("a cited recording counts after it leaves the collection", func(t *testing.T) {
+			f := *f
+			f.t = t
+			kept, removed := f.recording(), f.recording()
+			session := f.collection(kept, removed)
+			f.ask(session, "Monday", removed)
+			f.exec(`DELETE FROM collection_items WHERE collection_id=$1 AND item_id=$2`, session.ItemID, removed)
+			f.replace(removed, secondWords)
+			f.expect(session, "", "Q: Monday|Monday")
+		})
+		t.Run("a recording added later does not touch earlier answers", func(t *testing.T) {
+			f := *f
+			f.t = t
+			first, later := f.recording(), f.recording()
+			session := f.collection(first)
+			f.ask(session, "Monday", first)
+			f.exec(`INSERT INTO collection_items(collection_id,item_type,item_id,added_at) VALUES($1,'audio',$2,clock_timestamp())`, session.ItemID, later)
+			f.replace(later, secondWords)
+			f.expect(session, "Q: Monday|Monday", "")
+		})
+		t.Run("a transcript from before revisions counts as the first", func(t *testing.T) {
+			f := *f
+			f.t = t
+			legacy, other := f.recording(), f.recording()
+			f.exec(`UPDATE audio_transcriptions SET source_revision=0 WHERE id=$1`, legacy)
+			session := f.collection(legacy, other)
+			f.ask(session, "Ana", other)
+			f.expect(session, "Q: Ana|Ana", "")
+			f.replace(legacy, secondWords)
+			if revision := f.audio(legacy).SourceRevision; revision != 2 {
+				t.Fatalf("replaced legacy transcript has revision %d, want 2", revision)
+			}
+			f.expect(session, "", "Q: Ana|Ana")
+		})
+		t.Run("a deleted recording refuses the answer", func(t *testing.T) {
+			f := *f
+			f.t = t
+			id := f.recording()
+			session := f.collection(id)
+			sources := f.conversation(session).Sources
+			question, answer := f.answer(session, "Monday", id)
+			f.must(f.db.DeleteAudioTranscriptionForActor(f.ctx, id, &f.user, nil))
+			if err := f.db.SaveChatTurn(f.ctx, sources, question, answer); !errors.Is(err, ErrChatSourceChanged) {
+				t.Fatalf("answer about a deleted recording returned %v", err)
+			}
+		})
+		t.Run("a replacement without timed passages", func(t *testing.T) {
+			f := *f
+			f.t = t
+			id := f.recording()
+			session := f.session("audio", id)
+			f.ask(session, "Monday", id)
+			f.replace(id, secondWords)
+			tx, err := f.db.BeginTxx(f.ctx, nil)
+			f.must(err)
+			f.must(replaceMediaSegmentsTx(f.ctx, tx, "audio", id, nil))
+			f.must(tx.Commit())
+			f.expect(session, "", "Q: Monday|Monday")
+		})
+	})
+}

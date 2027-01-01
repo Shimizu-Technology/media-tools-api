@@ -2,16 +2,20 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/Shimizu-Technology/media-tools-api/internal/database"
 	"github.com/Shimizu-Technology/media-tools-api/internal/middleware"
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
 	evidenceservice "github.com/Shimizu-Technology/media-tools-api/internal/services/evidence"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/summary"
 )
 
@@ -144,7 +148,7 @@ func (h *Handler) getChatResponse(c *gin.Context, target *chatTarget) {
 		return
 	}
 
-	messages, err := h.DB.ListChatMessages(c.Request.Context(), session.ID, 100)
+	conversation, err := h.DB.LoadChatConversation(c.Request.Context(), session, 100)
 	if err != nil {
 		log.Printf("Chat messages load failed (session %s): %v", session.ID, err)
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
@@ -155,13 +159,70 @@ func (h *Handler) getChatResponse(c *gin.Context, target *chatTarget) {
 		return
 	}
 
-	if messages == nil {
-		messages = []models.TranscriptChatMessage{}
-	}
+	// Older clients read only messages, so an answer from a replaced
+	// transcript never looks current to them.
+	c.JSON(http.StatusOK, models.ChatResponse{
+		Session:            *session,
+		Messages:           conversation.Current,
+		SupersededMessages: conversation.Superseded,
+	})
+}
 
+// guardChatSources stops a provider call once a transcript behind the
+// question has been replaced, so the account is not charged for an answer
+// that could not be saved.
+func (h *Handler) guardChatSources(ctx context.Context, sources database.ChatSources) context.Context {
+	return modelpolicy.WithDispatchGuard(ctx, func(ctx context.Context) error {
+		return h.DB.CheckChatSources(ctx, sources)
+	})
+}
+
+// writeChatSourceChanged answers a question whose evidence was replaced while
+// it was being answered. The client keeps the question, so asking again is the
+// whole recovery.
+func writeChatSourceChanged(c *gin.Context, itemType string, err error) bool {
+	if !errors.Is(err, database.ErrChatSourceChanged) {
+		return false
+	}
+	message := "This recording's transcript changed while your question was being answered. Ask again to use the new transcript."
+	if itemType == "collection" {
+		message = "A recording in this collection changed while your question was being answered. Ask again to use its new transcript."
+	}
+	c.JSON(http.StatusConflict, models.ErrorResponse{
+		Error:   "source_changed",
+		Message: message,
+		Code:    http.StatusConflict,
+	})
+	return true
+}
+
+// saveChatTurn stores a finished answer and sends it, or explains why it
+// cannot be used.
+func (h *Handler) saveChatTurn(c *gin.Context, session *models.TranscriptChatSession, sources database.ChatSources, question string, answer *summary.CitedChatResult) {
+	userMsg := &models.TranscriptChatMessage{SessionID: session.ID, Role: "user", Content: question}
+	assistantMsg := &models.TranscriptChatMessage{
+		SessionID: session.ID,
+		Role:      "assistant",
+		Content:   strings.TrimSpace(answer.Answer),
+		ModelUsed: answer.Model,
+	}
+	assistantMsg.Citations, _ = json.Marshal(answer.Citations)
+	err := h.DB.SaveChatTurn(c.Request.Context(), sources, userMsg, assistantMsg)
+	if writeChatSourceChanged(c, session.ItemType, err) {
+		return
+	}
+	if err != nil {
+		log.Printf("Chat turn save failed (session %s): %v", session.ID, err)
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
+			Error:   "database_error",
+			Message: "Failed to save the answer",
+			Code:    http.StatusInternalServerError,
+		})
+		return
+	}
 	c.JSON(http.StatusOK, models.ChatResponse{
 		Session:  *session,
-		Messages: messages,
+		Messages: []models.TranscriptChatMessage{*userMsg, *assistantMsg},
 	})
 }
 
@@ -195,7 +256,9 @@ func (h *Handler) postChatResponse(c *gin.Context, target *chatTarget, req model
 		return
 	}
 
-	history, err := h.DB.ListChatMessages(c.Request.Context(), session.ID, 40)
+	// Load this before the evidence below. It records which transcript each
+	// recording has now, and the answer is saved only if that still holds.
+	conversation, err := h.DB.LoadChatConversation(c.Request.Context(), session, 40)
 	if err != nil {
 		log.Printf("Chat history load failed (session %s): %v", session.ID, err)
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
@@ -205,16 +268,10 @@ func (h *Handler) postChatResponse(c *gin.Context, target *chatTarget, req model
 		})
 		return
 	}
+	dispatchContext = h.guardChatSources(dispatchContext, conversation.Sources)
 
-	userMsg := &models.TranscriptChatMessage{
-		SessionID: session.ID,
-		Role:      "user",
-		Content:   req.Message,
-		ModelUsed: "",
-	}
-
-	chatHistory := make([]summary.ChatMessage, 0, len(history)+1)
-	for _, m := range history {
+	chatHistory := make([]summary.ChatMessage, 0, len(conversation.Current)+1)
+	for _, m := range conversation.Current {
 		chatHistory = append(chatHistory, summary.ChatMessage{
 			Role:    m.Role,
 			Content: m.Content,
@@ -264,7 +321,7 @@ func (h *Handler) postChatResponse(c *gin.Context, target *chatTarget, req model
 		chatHistory,
 		req.Model,
 	)
-	if writeModelUnavailable(c, err) || writeAIUsageCap(c, err) {
+	if writeChatSourceChanged(c, target.ItemType, err) || writeModelUnavailable(c, err) || writeAIUsageCap(c, err) {
 		return
 	}
 	if err != nil {
@@ -276,37 +333,7 @@ func (h *Handler) postChatResponse(c *gin.Context, target *chatTarget, req model
 		return
 	}
 
-	if err := h.DB.CreateChatMessage(c.Request.Context(), userMsg); err != nil {
-		log.Printf("Chat message save failed (session %s): %v", session.ID, err)
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
-			Error:   "database_error",
-			Message: "Failed to save message",
-			Code:    http.StatusInternalServerError,
-		})
-		return
-	}
-
-	assistantMsg := &models.TranscriptChatMessage{
-		SessionID: session.ID,
-		Role:      "assistant",
-		Content:   strings.TrimSpace(answer.Answer),
-		ModelUsed: answer.Model,
-	}
-	assistantMsg.Citations, _ = json.Marshal(answer.Citations)
-	if err := h.DB.CreateChatMessage(c.Request.Context(), assistantMsg); err != nil {
-		log.Printf("Assistant message save failed (session %s): %v", session.ID, err)
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
-			Error:   "database_error",
-			Message: "Failed to save assistant response",
-			Code:    http.StatusInternalServerError,
-		})
-		return
-	}
-
-	c.JSON(http.StatusOK, models.ChatResponse{
-		Session:  *session,
-		Messages: []models.TranscriptChatMessage{*userMsg, *assistantMsg},
-	})
+	h.saveChatTurn(c, session, conversation.Sources, req.Message, answer)
 }
 
 // GetTranscriptChat returns the chat session and messages for a transcript.

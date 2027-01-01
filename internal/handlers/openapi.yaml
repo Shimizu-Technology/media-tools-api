@@ -176,7 +176,7 @@ components:
         summary_error_message: {type: string}
         user_id: {type: string, format: uuid}
         api_key_id: {type: string, format: uuid}
-        source_revision: {type: integer, minimum: 1, description: Increases each time a verified transcript is published. A rejected or failed retry keeps the earlier revision and its words. Omitted (zero) before the first transcript and for recordings published before revisions were tracked, so check transcript_text rather than this field to tell whether a transcript exists.}
+        source_revision: {type: integer, minimum: 1, description: Increases each time a verified transcript is published. A rejected or failed retry keeps the earlier revision and its words. Values of 2 or more mean an earlier transcript was replaced. Omitted (zero) before the first transcript and for recordings published before revisions were tracked, so check transcript_text rather than this field to tell whether a transcript exists.}
         created_at: {type: string, format: date-time}
     BackfillPreview:
       type: object
@@ -348,6 +348,12 @@ components:
           $ref: "#/components/schemas/ChatSession"
         messages:
           type: array
+          description: Messages that match the current transcripts.
+          items:
+            $ref: "#/components/schemas/ChatMessage"
+        superseded_messages:
+          type: array
+          description: Optional. Earlier questions and answers based on a transcript that a verified retry has since replaced. Returned only when reading a conversation and omitted when there are none. Do not present these answers as current. Their citations are empty because the cited passages no longer exist, and they are never sent to the model as context. Ask the question again to use the current transcript.
           items:
             $ref: "#/components/schemas/ChatMessage"
 
@@ -1378,7 +1384,7 @@ paths:
         "404":
           description: Audio transcription not found
         "409":
-          description: Audio transcription not ready
+          description: Audio transcription not ready (transcription_not_ready), or a verified retry replaced the transcript while the question was being answered (source_changed). Nothing is saved for source_changed, so send the same question again.
 
   /pdf/extractions/{id}/chat:
     get:
@@ -2380,11 +2386,18 @@ paths:
     get:
       tags: [Collections]
       summary: Get collection chat history
-      responses: {"200": {description: Chat history}}
+      responses:
+        "200":
+          description: Chat history. Answers from before a recording in the collection was replaced are in superseded_messages.
+          content: {application/json: {schema: {$ref: "#/components/schemas/ChatResponse"}}}
     post:
       tags: [Collections]
       summary: Chat across collection items
-      responses: {"200": {description: Chat response}}
+      responses:
+        "200":
+          description: User + assistant messages
+          content: {application/json: {schema: {$ref: "#/components/schemas/ChatResponse"}}}
+        "409": {description: "The collection has nothing to answer from (no_content or no_evidence), or a recording's transcript was replaced while the question was being answered (source_changed). Nothing is saved for source_changed, so send the same question again."}
   /library/items:
     get:
       tags: [Library]

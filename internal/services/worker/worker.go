@@ -161,6 +161,9 @@ func (e *jobAlreadyFailedError) Unwrap() error { return e.err }
 func isLeaseLostError(err error) bool {
 	return errors.Is(err, database.ErrJobLeaseLost) ||
 		errors.Is(err, database.ErrSummaryLeaseLost) ||
+		// A replacement revokes the lease too. Either way this attempt must
+		// stop quietly and leave the newer transcript's state alone.
+		errors.Is(err, database.ErrSourceSuperseded) ||
 		errors.Is(err, database.ErrUsageClaimLost)
 }
 
@@ -248,7 +251,7 @@ type Pool struct {
 	failAudioAfterSaveError func(context.Context, database.JobLease, string, string) (*models.AudioTranscription, error)
 	getAudioForFormatting   func(context.Context, string) (*models.AudioTranscription, error)
 	startAudioFormatting    func(context.Context, database.JobLease, string) (bool, error)
-	completeAudioFormatting func(context.Context, database.JobLease, string, string, string, string) error
+	completeAudioFormatting func(context.Context, database.JobLease, string, int64, string, string, string) error
 	failAudioFormatting     func(context.Context, database.JobLease, string, string) error
 	formatTranscript        func(context.Context, string) (*transcriptformat.Result, error)
 	dispatchOverride        func(Job) error
@@ -1621,7 +1624,7 @@ func (p *Pool) generateAudioTitle(ctx context.Context, job Job, at *models.Audio
 			return err
 		} else if title = strings.Trim(strings.TrimSpace(title), "\""); title != "" && len([]rune(title)) <= 160 {
 			// Compare-and-swap protects a rename made during the provider call.
-			if err := p.db.SaveGeneratedAudioTitle(ctx, job.summaryLease(), at.ID, source, title); err != nil {
+			if err := p.db.SaveGeneratedAudioTitle(ctx, job.summaryLease(), at.ID, at.SourceRevision, source, title); err != nil {
 				return err
 			}
 		}
@@ -2304,7 +2307,7 @@ func (p *Pool) processAudioTranscriptFormatting(job Job) error {
 		job.markClosed()
 		return &jobAlreadyFailedError{err: fmt.Errorf("format transcript: %w", transcriptformat.ErrInvalidResponse)}
 	}
-	if err := completeFormatting(ctx, lease, at.ID, result.Text, result.Model, result.Version); err != nil {
+	if err := completeFormatting(ctx, lease, at.ID, at.SourceRevision, result.Text, result.Model, result.Version); err != nil {
 		if isLeaseLostError(err) {
 			return err
 		}

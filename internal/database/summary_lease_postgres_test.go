@@ -76,7 +76,7 @@ func TestStaleSummaryWritesAfterReclaim(t *testing.T) {
 			audio.SummaryText = "late"
 			stale(db.UpdateAudioSummary(ctx, audio, old))
 			stale(db.SkipAudioSummary(ctx, old, id, "late"))
-			stale(db.SaveGeneratedAudioTitle(ctx, old, id, audio.OriginalName, "late"))
+			stale(db.SaveGeneratedAudioTitle(ctx, old, id, 0, audio.OriginalName, "late"))
 			saved, err := db.GetAudioTranscription(ctx, id)
 			must(err)
 			if saved.SummaryText != "current" || saved.SummaryStatus != "completed" || saved.OriginalName != audio.OriginalName {

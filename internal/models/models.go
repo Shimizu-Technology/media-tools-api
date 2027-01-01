@@ -172,6 +172,10 @@ type CreateChatMessageRequest struct {
 type ChatResponse struct {
 	Session  TranscriptChatSession   `json:"session"`
 	Messages []TranscriptChatMessage `json:"messages"`
+	// SupersededMessages rest on a transcript that has since been replaced.
+	// They are separate so a client that predates the field shows only
+	// answers that match the current transcript.
+	SupersededMessages []TranscriptChatMessage `json:"superseded_messages,omitempty"`
 }
 
 // AIContentReport is an account-scoped moderation record for a selected AI
