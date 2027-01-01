@@ -1063,6 +1063,8 @@ func (p *Pool) runClaimedJob(workerNumber int, claimed *models.BackgroundJob) {
 			failureMessage = summary.PublicErrorMessage(err)
 		case JobAudioTranscription:
 			failureMessage = publicAudioFailureMessage(err)
+		case JobTranscriptExtraction:
+			failureMessage = publicVideoFailureMessage(err)
 		case JobAudioTranscriptFormat:
 			failureMessage = "Paragraph layout could not finish. The original transcript is still available."
 		}
@@ -2712,6 +2714,9 @@ func isRetryableError(err error) bool {
 	}
 	var providerErr *summary.ProviderError
 	if errors.As(err, &providerErr) {
+		if providerErr.OutOfCredits() {
+			return false // OpenAI sends this as a 429 too
+		}
 		return providerErr.StatusCode == 429 || providerErr.StatusCode >= 500
 	}
 	var transportErr *summary.ProviderTransportError
@@ -3456,6 +3461,34 @@ func publicAudioFailureMessage(err error) string {
 		return public.message
 	}
 	return genericAudioFailureMessage
+}
+
+const genericVideoFailureMessage = "We couldn't get a transcript for this video. Try again. If it keeps failing, check that the link works and the video is public."
+const videoOutOfCreditsMessage = "We couldn't read captions for this video, and Media Tools has run out of credits to transcribe its audio. Once credits are added, try the video again."
+const videoUsageCapMessage = "This video would go over your monthly transcription limit, or its length couldn't be checked."
+const videoTemporaryFailureMessage = "We couldn't get a transcript for this video right now. Please try again in a few minutes."
+const videoSpeechFailureMessage = "We couldn't read captions for this video, and transcribing its audio didn't work."
+
+// publicVideoFailureMessage describes a failed video for its owner. The error
+// itself can hold yt-dlp output, server settings, or a provider's response body,
+// and this message is saved with the video and sent to webhooks.
+func publicVideoFailureMessage(err error) string {
+	var unavailable *modelpolicy.Unavailable
+	var whisperErr *audio.WhisperAPIError
+	switch {
+	case errors.As(err, &unavailable):
+		return unavailable.Error()
+	case isOutOfCredits(err):
+		return videoOutOfCreditsMessage
+	case database.IsUsageCap(err):
+		return videoUsageCapMessage
+	case isRetryableError(err):
+		return videoTemporaryFailureMessage
+	case errors.As(err, &whisperErr), errors.Is(err, audio.ErrNoTranscription):
+		return videoSpeechFailureMessage
+	default:
+		return genericVideoFailureMessage
+	}
 }
 
 const durableAudioSaveFailureMessage = "Transcription finished, but Media Tools could not save the result. The original recording is safe. Please retry transcription."

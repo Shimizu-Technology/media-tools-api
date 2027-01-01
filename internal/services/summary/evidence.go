@@ -383,7 +383,13 @@ func (s *Service) sendJSONCompletion(
 	reqBody chatRequest,
 ) (completion completionResult, status int, responseBody []byte, err error) {
 	if s.useDirectRoute() {
-		return s.sendOpenAICompletion(ctx, reqBody)
+		completion, status, responseBody, err = s.sendOpenAICompletion(ctx, reqBody)
+		if IsOutOfCredits(err) {
+			// Nothing is left on this route, so stop skipping OpenRouter. If
+			// credits were added there, the next attempt can use them.
+			s.resumeOpenRouter()
+		}
+		return completion, status, responseBody, err
 	}
 
 	completion, status, responseBody, err = s.sendProviderCompletion(
@@ -416,9 +422,16 @@ func (s *Service) sendJSONCompletion(
 	if errors.As(fallbackErr, &refused) && !refused.ExplicitSelection {
 		return completion, status, responseBody, err
 	}
-	// A refused fallback must not redirect subsequent retries to the
-	// very route that just expired.
-	if fallbackStatus == http.StatusPaymentRequired {
+	if IsOutOfCredits(fallbackErr) {
+		// Say "out of credits" only when both accounts are. An outage of a
+		// funded primary is still worth retrying.
+		if !IsOutOfCredits(err) {
+			return completion, status, responseBody, err
+		}
+	}
+	// Send later requests straight to the fallback only if it can serve them.
+	// Otherwise credits added to OpenRouter would go unused until the skip ends.
+	if fallbackStatus == http.StatusPaymentRequired && fallbackStillUsable(fallbackErr) {
 		s.deferOpenRouterAfterPaymentFailure()
 	}
 	return fallback, code, body, fallbackErr
@@ -494,7 +507,7 @@ func (s *Service) sendProviderCompletion(
 		return completionResult{}, resp.StatusCode, body, fmt.Errorf("parse %s response: %w", provider, err)
 	}
 	if parsed.Error != nil {
-		return completionResult{}, resp.StatusCode, body, newProviderError(provider, providerErrorStatus(resp.StatusCode, parsed.Error.Code), body, resp.Header.Get("Retry-After"))
+		return completionResult{}, resp.StatusCode, body, newProviderError(provider, providerErrorStatus(resp.StatusCode, parsed.Error.Code.Status), body, resp.Header.Get("Retry-After"))
 	}
 	if len(parsed.Choices) == 0 {
 		return completionResult{}, resp.StatusCode, body, fmt.Errorf("no response from model")
@@ -503,7 +516,7 @@ func (s *Service) sendProviderCompletion(
 	if choice.Error != nil || strings.EqualFold(choice.FinishReason, "error") {
 		code := http.StatusBadGateway
 		if choice.Error != nil {
-			code = providerErrorStatus(resp.StatusCode, choice.Error.Code)
+			code = providerErrorStatus(resp.StatusCode, choice.Error.Code.Status)
 		}
 		return completionResult{}, resp.StatusCode, body, newProviderError(provider, code, body, resp.Header.Get("Retry-After"))
 	}

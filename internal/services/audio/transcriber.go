@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/providercredits"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/transcript"
 )
 
@@ -52,9 +53,8 @@ func (e *WhisperAPIError) OutOfCredits() bool {
 	if json.Unmarshal([]byte(e.Body), &body) != nil {
 		return false
 	}
-	return body.Error.Type == "insufficient_quota" ||
-		body.Error.Code == "insufficient_quota" ||
-		body.Error.Code == "credit_balance_exhausted"
+	code, _ := body.Error.Code.(string)
+	return providercredits.Exhausted(body.Error.Type, code)
 }
 
 // TranscriptionSegment is returned by Whisper's verbose_json response.

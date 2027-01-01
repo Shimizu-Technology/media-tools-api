@@ -38,6 +38,6 @@ export function supersededNote(itemType: ChatItemType, message: ConversationMess
     return 'This answer was saved before Media Tools tracked transcript changes. Ask again for an answer based on the current collection.';
   }
   return itemType === 'collection'
-    ? 'A recording in this collection was changed or deleted since this answer.'
+    ? 'Something in this collection was changed or deleted since this answer.'
     : 'This recording’s transcript changed since this answer.';
 }

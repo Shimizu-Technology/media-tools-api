@@ -84,7 +84,7 @@ func TestPublicErrorMessageClassifiesProviderFailures(t *testing.T) {
 		status int
 		want   string
 	}{
-		{status: http.StatusPaymentRequired, want: "credits may need attention"},
+		{status: http.StatusPaymentRequired, want: "run out of AI credits"},
 		{status: http.StatusTooManyRequests, want: "busy right now"},
 		{status: http.StatusServiceUnavailable, want: "temporarily unavailable"},
 		{status: http.StatusUnauthorized, want: "configuration needs attention"},
@@ -122,7 +122,7 @@ func TestPublicChatErrorMessageHidesProviderDetails(t *testing.T) {
 			t.Fatalf("PublicChatErrorMessage() exposed provider detail %q in %q", sensitive, message)
 		}
 	}
-	if !strings.Contains(message, "credits may need attention") {
+	if !strings.Contains(message, "Once credits are added") {
 		t.Fatalf("PublicChatErrorMessage() = %q, want actionable credit guidance", message)
 	}
 }

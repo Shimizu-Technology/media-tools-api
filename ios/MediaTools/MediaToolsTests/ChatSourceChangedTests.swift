@@ -132,6 +132,22 @@ final class ChatSourceChangedTests: XCTestCase {
         XCTAssertNotNil(chat.error)
     }
 
+    func testRunningOutOfCreditsShowsThePlainMessageAndKeepsTheQuestion() async {
+        let message = "Media Tools has run out of AI credits, so it can't answer questions right now."
+        let chat = ChatViewModel(
+            loadHistory: { ChatResponse(messages: [self.message("2", "assistant", "Monday")]) },
+            ask: { _ in throw APIError.httpError(statusCode: 503, code: "provider_out_of_credits", message: message) }
+        )
+        await chat.load()
+        chat.input = "When?"
+        await chat.send()
+
+        XCTAssertEqual(chat.error, message)
+        XCTAssertEqual(chat.input, "When?")
+        XCTAssertEqual(chat.messages.map(\.content), ["Monday"])
+        XCTAssertFalse(chat.isSending)
+    }
+
     // MARK: - A failed load after an answer
 
     func testUncheckedAnswersGoWhenTheReloadAfterAnAnswerFails() async {
@@ -247,6 +263,20 @@ final class ChatSourceChangedTests: XCTestCase {
         await chat.load()
         XCTAssertTrue(chat.hasSupersededMessages)
         XCTAssertTrue(chat.messages.isEmpty)
+    }
+
+    /// A replaced recording keeps its conversation (#194). Recorded turns carry
+    /// no `source_untracked`, and only the turn asked since is shown.
+    func testAReplacedRecordingShowsOnlyTheAnswersAskedSince() async throws {
+        let body = #"""
+        {"messages":[{"id":"3","role":"user","content":"When?","citations":[]},{"id":"4","role":"assistant","content":"Friday","citations":[]}],
+         "superseded_messages":[{"id":"1","role":"user","content":"When?","citations":[]},{"id":"2","role":"assistant","content":"Monday","citations":[]}]}
+        """#
+        let response = try APIClient.makeDecoder().decode(ChatResponse.self, from: Data(body.utf8))
+        let chat = ChatViewModel(loadHistory: { response }, ask: { _ in response })
+        await chat.load()
+        XCTAssertEqual(chat.messages.map(\.content), ["When?", "Friday"])
+        XCTAssertTrue(chat.hasSupersededMessages)
     }
 
     func testNothingIsAnnouncedWhenEveryAnswerIsCurrent() async throws {
