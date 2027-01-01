@@ -35,7 +35,7 @@ type ChatPanelProps = {
   onSourceChanged?: () => void;
 };
 
-type Saved = { key: string; sourceVersion: string; messages: ConversationMessage[]; error: string };
+type Saved = { key: string; messages: ConversationMessage[]; error: string };
 type Sent = { sourceVersion: string; messages: ChatMessage[] };
 type Failure = { message: string; sourceChanged: boolean; question: string; fromDraft: boolean };
 
@@ -67,8 +67,8 @@ function Conversation({ itemId, itemType, placeholder, onCitationClick, autoFocu
     // The answer was current when it was saved. If the source has changed
     // since it was asked, wait for the read to say so.
     if (sent?.sourceVersion !== sourceVersion) return [];
-    // If the read failed, the earlier answers are unchecked and stay hidden.
-    const earlier = saved && saved.key !== readKey && saved.sourceVersion === sourceVersion ? saved.messages : [];
+    // A failed read has no messages, so unchecked answers leave the screen.
+    const earlier = saved?.messages ?? [];
     return [...earlier, ...sent.messages.filter((message) => !earlier.some(({ id }) => id === message.id))];
   }, [readKey, saved, sent, sourceVersion]);
   const isLoading = isReading && messages.length === 0;
@@ -86,12 +86,12 @@ function Conversation({ itemId, itemType, placeholder, onCitationClick, autoFocu
     getChat(itemType, itemId)
       .then((response) => {
         if (!current) return;
-        setSaved({ key: readKey, sourceVersion, messages: conversationMessages(response), error: '' });
+        setSaved({ key: readKey, messages: conversationMessages(response), error: '' });
         setSent(null);
       })
-      .catch((err: unknown) => { if (current) setSaved({ key: readKey, sourceVersion, messages: [], error: getErrorMessage(err) }); });
+      .catch((err: unknown) => { if (current) setSaved({ key: readKey, messages: [], error: getErrorMessage(err) }); });
     return () => { current = false; };
-  }, [itemId, itemType, readKey, sourceVersion]);
+  }, [itemId, itemType, readKey]);
 
   const reload = () => setAttempt((n) => n + 1);
 
