@@ -120,25 +120,6 @@ func (f *fenceFixture) replace(id, words string) {
 	f.must(f.publish(id, f.retry(id), words))
 }
 
-// replaceKeepingChat replaces a transcript and leaves the item's conversation
-// in place. Publication still deletes it, and a later release will stop doing
-// that, so everything that reads a conversation must already cope.
-func (f *fenceFixture) replaceKeepingChat(id, words string) {
-	f.t.Helper()
-	var kept struct {
-		Sessions string `db:"sessions"`
-		Messages string `db:"messages"`
-	}
-	f.must(f.db.GetContext(f.ctx, &kept, `SELECT
-		(SELECT COALESCE(jsonb_agg(to_jsonb(s)), '[]')::text FROM transcript_chat_sessions s
-		 WHERE s.item_type='audio' AND s.item_id=$1) AS sessions,
-		(SELECT COALESCE(jsonb_agg(to_jsonb(m)), '[]')::text FROM transcript_chat_messages m
-		 JOIN transcript_chat_sessions s ON s.id=m.session_id WHERE s.item_type='audio' AND s.item_id=$1) AS messages`, id))
-	f.replace(id, words)
-	f.exec(`INSERT INTO transcript_chat_sessions SELECT * FROM jsonb_populate_recordset(NULL::transcript_chat_sessions, $1::jsonb)`, kept.Sessions)
-	f.exec(`INSERT INTO transcript_chat_messages SELECT * FROM jsonb_populate_recordset(NULL::transcript_chat_messages, $1::jsonb)`, kept.Messages)
-}
-
 func (f *fenceFixture) audio(id string) *models.AudioTranscription {
 	f.t.Helper()
 	at, err := f.db.GetAudioTranscription(f.ctx, id)
@@ -520,38 +501,46 @@ func TestReplacementSupersedesEarlierAnswers(t *testing.T) {
 		f.must(err)
 		unchanged("a stopped retry")
 
-		// A server from before this change reads every message as current, so
-		// the item's conversation must be gone and not only set aside.
 		f.replace(id, secondWords)
-		if left, err := f.db.ListChatMessages(f.ctx, item.ID, 100); err != nil || len(left) != 0 {
-			f.t.Fatalf("an older server can still read %d item messages: %v", len(left), err)
-		}
+		f.expect(item, "", "Q: Monday|Monday")
 		f.expect(both, "", "Q: Ana|Ana")
 		f.expect(unrelated, "Q: Ana|Ana", "")
-
-		item = f.session("audio", id)
-		f.ask(item, "Friday", id)
-		f.ask(both, "Friday", id)
-		f.expect(item, "Q: Friday|Friday", "")
-		f.expect(both, "Q: Friday|Friday", "Q: Ana|Ana")
-	})
-}
-
-// Reading is ready for a release that keeps an item's conversation.
-func TestKeptItemAnswersAreSetAside(t *testing.T) {
-	forEachFenceProtocol(t, func(f *fenceFixture) {
-		id := f.recording()
-		item := f.session("audio", id)
-		f.ask(item, "Monday", id)
-		f.replaceKeepingChat(id, secondWords)
-		f.expect(item, "", "Q: Monday|Monday")
 		for _, message := range f.conversation(item).Superseded {
 			if message.SourceUntracked {
 				f.t.Errorf("recorded %s message is marked as untracked", message.Role)
 			}
 		}
+
+		// The recording still has the one conversation it had.
+		if again := f.session("audio", id); again.ID != item.ID {
+			f.t.Fatalf("replacement started conversation %s, want %s", again.ID, item.ID)
+		}
 		f.ask(item, "Friday", id)
+		f.ask(both, "Friday", id)
 		f.expect(item, "Q: Friday|Friday", "Q: Monday|Monday")
+		f.expect(both, "Q: Friday|Friday", "Q: Ana|Ana")
+	})
+}
+
+// An answer that races the replacement is refused, and the conversation it was
+// asked in is still there with its earlier answers set aside (#194).
+func TestAnswerRacingReplacementLeavesKeptConversationAlone(t *testing.T) {
+	forEachFenceProtocol(t, func(f *fenceFixture) {
+		id := f.recording()
+		session := f.session("audio", id)
+		f.ask(session, "Monday", id)
+		sources := f.conversation(session).Sources
+		question, answer := f.answer(session, "Still Monday", id)
+
+		release := f.holdPublication(id, f.retry(id), secondWords)
+		saved := make(chan error, 1)
+		go func() { saved <- f.db.SaveChatTurn(f.ctx, sources, question, answer) }()
+		f.waitForWaiters(2)
+		f.must(release())
+		if err := <-saved; !errors.Is(err, ErrChatSourceChanged) {
+			f.t.Fatalf("racing answer returned %v, want ErrChatSourceChanged", err)
+		}
+		f.expect(session, "", "Q: Monday|Monday")
 	})
 }
 
@@ -635,7 +624,7 @@ func TestAnswerWithoutRecordedSourcesFailsSafe(t *testing.T) {
 				return func() { f.saveUnrecorded(question, answer) }
 			}
 			saves := []func(){late(item, id), late(cites, id), late(shares, other)}
-			f.replaceKeepingChat(id, secondWords)
+			f.replace(id, secondWords)
 			for _, save := range saves {
 				save()
 			}
@@ -657,7 +646,7 @@ func TestAnswerWithoutRecordedSourcesFailsSafe(t *testing.T) {
 			}
 			// The first tracked publication replaces the untracked words.
 			session := f.session("audio", untracked)
-			f.replaceKeepingChat(untracked, secondWords)
+			f.replace(untracked, secondWords)
 			f.expect(session, "", "Q: Monday|Monday")
 		})
 		t.Run("replaced by an old instance before this release", func(t *testing.T) {
@@ -693,7 +682,7 @@ func TestAnswerWithoutRecordedSourcesFailsSafe(t *testing.T) {
 			id := f.recording()
 			session := f.session("audio", id)
 			_, stray := f.answer(session, "Monday", id)
-			f.replaceKeepingChat(id, secondWords)
+			f.replace(id, secondWords)
 			f.ask(session, "Friday", id)
 			f.exec(`INSERT INTO transcript_chat_messages(session_id,role,content,citations,created_at)
 				SELECT $1,'assistant',$2,$3,created_at + INTERVAL '1 microsecond' FROM transcript_chat_messages
@@ -731,9 +720,11 @@ func TestRecordedSourcesStayInternal(t *testing.T) {
 	})
 }
 
-// Publication locks the recording and then deletes its conversation. Account deletion goes the other way. A turn being
-// saved must not deadlock with either, because the victim could be the
-// publication, after the transcription was already paid for.
+// A server from before #194 publishes by locking the recording and then
+// deleting its conversation, and it can still run during a rolling deploy.
+// Account deletion goes the other way. A turn being saved must not deadlock
+// with either, because the victim could be the publication, after the
+// transcription was already paid for.
 func TestSavingATurnDoesNotDeadlock(t *testing.T) {
 	forEachFenceProtocol(t, func(f *fenceFixture) {
 		t := f.t
@@ -748,7 +739,7 @@ func TestSavingATurnDoesNotDeadlock(t *testing.T) {
 				return done
 			}
 		}
-		t.Run("publication", func(t *testing.T) {
+		t.Run("publication that deletes the conversation", func(t *testing.T) {
 			f := *f
 			f.t = t
 			id, session, save := start(&f)
@@ -836,10 +827,12 @@ func TestRollbackCleanupRemovesOutOfDateAnswers(t *testing.T) {
 		replaced, steady := f.recording(), f.recording()
 		item, kept, both := f.session("audio", replaced), f.session("audio", steady), f.collection(replaced)
 		f.ask(item, "Monday", replaced)
+		// An answer without a record goes stale with the recording too.
+		f.saveUnrecorded(f.answer(item, "Older Monday", replaced))
 		f.ask(kept, "Ana", steady)
 		f.saveUnrecorded(f.answer(kept, "Older server", steady))
 		f.ask(both, "Monday", replaced)
-		f.replaceKeepingChat(replaced, secondWords)
+		f.replace(replaced, secondWords)
 		f.ask(item, "Friday", replaced)
 		// Only a question carries records. An answer that happens to hold the
 		// same fields is not one, and its citations are never cleared.
@@ -857,9 +850,9 @@ func TestRollbackCleanupRemovesOutOfDateAnswers(t *testing.T) {
 			answers[session.ID] = citations(before, "assistant", session)
 		}
 		f.must(before.Rollback())
-		// The cleanup deletes the first answer in item, so only its second
-		// one has citations to keep.
-		_, answers[item.ID], _ = strings.Cut(answers[item.ID], "|")
+		// The cleanup deletes the first two answers in item, so only its
+		// last one has citations to keep.
+		answers[item.ID] = answers[item.ID][strings.LastIndex(answers[item.ID], "|")+1:]
 		clean(func(tx *sqlx.Tx) {
 			// The older server returns this column as it is stored.
 			for session, want := range map[*models.TranscriptChatSession]string{item: "[]", kept: "[]|[]", both: "[]"} {
@@ -876,11 +869,47 @@ func TestRollbackCleanupRemovesOutOfDateAnswers(t *testing.T) {
 			expect(tx, "collection", both, "Q: Monday|Monday")
 		})
 
-		// What this release leaves behind needs no cleanup.
+		// Nothing asked since the last replacement leaves nothing to show.
 		f.replace(replaced, firstWords)
-		item = f.session("audio", replaced)
-		f.ask(item, "Monday", replaced)
-		clean(func(tx *sqlx.Tx) { expect(tx, "conversation after a replacement", item, "Q: Monday|Monday") })
+		clean(func(tx *sqlx.Tx) { expect(tx, "recording replaced twice", item, "") })
+
+		// The cleanup repeats unrecordedItemAnswerIsStale in SQL. Every case
+		// must keep exactly what this server shows as current.
+		for _, c := range []struct {
+			name string
+			then func(id string)
+			want string
+		}{
+			{"first result", func(string) {}, "Q: Monday|Monday"},
+			{"untracked, with passages filled in later", func(id string) {
+				f.exec(`UPDATE audio_transcriptions SET source_revision=0 WHERE id=$1`, id)
+				f.replacePassages(id, firstWords)
+			}, "Q: Monday|Monday"},
+			{"replaced by an old server", func(id string) { f.replacePassages(id, secondWords) }, ""},
+			{"replaced by an old server, without passages", func(id string) {
+				tx, err := f.db.BeginTxx(f.ctx, nil)
+				f.must(err)
+				defer tx.Rollback()
+				f.must(replaceMediaSegmentsTx(f.ctx, tx, "audio", id, nil))
+				f.must(tx.Commit())
+			}, ""},
+			{"replaced", func(id string) { f.replace(id, secondWords) }, ""},
+			{"untracked, then replaced", func(id string) {
+				f.exec(`UPDATE audio_transcriptions SET source_revision=0 WHERE id=$1`, id)
+				f.replace(id, secondWords)
+			}, ""},
+		} {
+			id := f.recording()
+			session := f.session("audio", id)
+			f.saveUnrecorded(f.answer(session, "Monday", id))
+			c.then(id)
+			set := "Q: Monday|Monday"
+			if c.want != "" {
+				set = ""
+			}
+			f.expect(session, c.want, set)
+			clean(func(tx *sqlx.Tx) { expect(tx, "unrecorded answer, "+c.name, session, c.want) })
+		}
 	})
 }
 
@@ -968,7 +997,7 @@ func TestCollectionAnswerSourceRules(t *testing.T) {
 			item, both := f.session("audio", id), f.collection(id, other)
 			f.ask(item, "Monday", id)
 			f.ask(both, "Ana", other)
-			f.replaceKeepingChat(id, secondWords)
+			f.replace(id, secondWords)
 			tx, err := f.db.BeginTxx(f.ctx, nil)
 			f.must(err)
 			defer tx.Rollback()
