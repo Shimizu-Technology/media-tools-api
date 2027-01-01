@@ -124,7 +124,7 @@ The cost is that every collection answer from before #151 is greyed out with **A
 
 Going back to a server from before #151 does need it. No schema change is involved, but that server reads every saved message as current and sends it to the model. Item conversations now survive a replacement, so there will be out-of-date answers for it to show. **The cleanup must run before the older server takes any traffic.** This follows the same order as the schema rollback above.
 
-1. Close admission, including chat reads and questions, and stop automatic restarts of the current release. Drain or stop every instance and worker that can publish a transcript, and confirm that each has exited. A replacement published after the cleanup could leave an answer the cleanup did not see.
+1. Close admission, including chat reads and questions, and stop automatic restarts of the current release. Stop every instance of the current release, those that serve chat as well as the workers, and confirm that each has exited. A replacement published after the cleanup could leave an answer the cleanup did not see, and a chat answer saved after it would leave a source record behind.
 2. Keep the older build out of service. With the target database confirmed, run the block below. If you are also going below schema 61, run it before the down migration, which drops `source_revision`.
 3. Start the older build, confirm readiness, and only then reopen admission.
 
@@ -136,9 +136,11 @@ The block is one `DO` statement, so it applies completely or not at all, whichev
 
 **It is safe to run again.** Clearing the records removes the proof that an answer is current, so a second run could no longer tell a good answer about a replaced recording from an old one. Setting the revision to 0 settles that. Every item answer that is left is current, and 0 is what migration 061 gave every transcript that existed before it: an answer without a record is current, and the next replacement goes straight to 2. So:
 
-- A second run finds only revision 0 and deletes nothing. The same holds for answers that the older server has saved since.
+- A second run straight after the first finds only revision 0 and deletes nothing. Answers that the older server has saved since are kept too, with the exception below.
 - After rolling forward, the next replacement makes the earlier answers out of date again, and a later cleanup removes them.
-- An older server that replaces a transcript goes from 0 to 1 and deletes the conversation itself, as it always did.
+- An older server that replaces a transcript goes from 0 to 1 and deletes the conversation itself, as it always did. Answers saved after that are kept.
+
+**The exception:** if the older server has replaced a recording more than once since the cleanup, or has replaced it without passages, the rule for [answers without a record](#answers-without-a-record) counts the item answers saved since as out of date, even correct ones. A later run deletes them. So once the older server has been serving, run the block again only as part of another rollback.
 
 Nothing else stored depends on the earlier numbers. Only the records held them, and they are cleared in the same statement. Reload any page that was left open since before the rollback.
 
@@ -152,7 +154,7 @@ DECLARE
   n_cleared bigint;
   n_restarted bigint;
 BEGIN
-  LOCK TABLE audio_transcriptions, transcript_chat_messages IN SHARE ROW EXCLUSIVE MODE;
+  LOCK TABLE audio_transcriptions, transcript_chat_messages IN EXCLUSIVE MODE;
 
   DELETE FROM transcript_chat_messages WHERE id IN (
     SELECT m.id
