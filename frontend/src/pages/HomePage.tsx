@@ -8,10 +8,11 @@ import { formatClock, formatTimeOfDay } from '../lib/format';
 import { canonicalLibraryTitle, itemAttention, itemDetailPath, itemRowView } from '../lib/library';
 import { canQuickRetryLibraryAudio, isPartialItem } from '../lib/partialCoverage';
 import { notifyLibraryActivityChanged } from '../lib/libraryActivityEvents';
-import { isAbortError, recordingFileName, uploadAudio } from '../lib/mediaUpload';
+import { isAbortError, recordingFileName, uploadFailureMessage } from '../lib/mediaUpload';
 import { greeting, limitNeedsYou, selectNeedsYou, type NeedsYouEntry } from '../lib/needsYou';
 import { createOperationSlot } from '../lib/operation';
-import { deleteRecordingDraft, listRecordingDrafts, recoverInterruptedRecordings, type PendingRecording } from '../lib/recordingStore';
+import { listRecordingDrafts, recoverInterruptedRecordings, type PendingRecording } from '../lib/recordingStore';
+import { discardRecording, RecordingGoneError, uploadRecording } from '../lib/recordingUpload';
 import { useAIProcessingConsent } from '../contexts/useAIProcessingConsent';
 import { useLibraryActivity } from '../contexts/useLibraryActivity';
 import { RecordCard } from '../components/home/RecordCard';
@@ -44,6 +45,7 @@ export function HomePage() {
   const [failed, setFailed] = useState<LibraryItem[]>([]);
   const [recordings, setRecordings] = useState<PendingRecording[]>([]);
   const [error, setError] = useState('');
+  const [failedUpload, setFailedUpload] = useState<{ recording: PendingRecording; message: string } | null>(null);
   const [refreshToken, setRefreshToken] = useState(0);
   const [upload, setUpload] = useState<Upload | null>(null);
   const [retrying, setRetrying] = useState<string | null>(null);
@@ -80,26 +82,31 @@ export function HomePage() {
 
   const transcribe = async (recording: PendingRecording) => {
     setError('');
+    setFailedUpload(null);
     const operation = operations.begin();
     if (!(await requestConsent()) || !operation.live()) return;
     setUpload({ id: recording.id, progress: 0 });
     try {
-      const file = new File([recording.blob], recordingFileName(recording.mimeType, recording.createdAt), { type: recording.blob.type || recording.mimeType });
-      const transcription = await uploadAudio(file, (percent) => {
+      const transcription = await uploadRecording(recording, (percent) => {
         if (operation.live()) setUpload((value) => value && { ...value, progress: percent < 0 ? null : percent });
       }, operation.signal);
-      await deleteRecordingDraft(recording.id).catch(() => undefined);
       if (operation.live()) navigate(itemDetailPath('audio', transcription.id));
     } catch (err) {
       if (!operation.live() || isAbortError(err)) return;
       setUpload(null);
-      setError(`The upload did not finish: ${getErrorMessage(err)} The recording is still saved on this device.`);
+      if (err instanceof RecordingGoneError) {
+        setError(err.message);
+        await refreshRecordings();
+        return;
+      }
+      setFailedUpload({ recording, message: `${uploadFailureMessage(err)} The recording is still saved on this device.` });
     }
   };
 
   const removeRecording = async (recording: PendingRecording) => {
     if (!window.confirm('Delete this recording from this device? It has not been uploaded.')) return;
-    await deleteRecordingDraft(recording.id).catch(() => undefined);
+    await discardRecording(recording.id);
+    setFailedUpload((failed) => (failed?.recording.id === recording.id ? null : failed));
     await refreshRecordings();
   };
 
@@ -132,6 +139,7 @@ export function HomePage() {
       </header>
 
       {error && <div className="mt-3"><Notice tone="error" action={<Button variant="plain" onClick={() => setRefreshToken((value) => value + 1)}>Try again</Button>}>{error}</Notice></div>}
+      {failedUpload && <div className="mt-3"><Notice tone="error" action={<Button variant="plain" onClick={() => void transcribe(failedUpload.recording)}>Try again</Button>}>{failedUpload.message}</Notice></div>}
 
       <div className="mt-3.5 md:mt-5 lg:grid lg:grid-cols-[minmax(0,1.05fr)_minmax(0,1fr)] lg:items-start lg:gap-10">
         <div className="min-w-0">
@@ -249,7 +257,7 @@ function NeedsYouRow({ entry, upload, retrying, onTranscribe, onDelete, onRetry 
           { label: 'Play or review', icon: <Play />, onSelect: () => navigate(APP_ROUTES.add) },
           { label: 'Download', icon: <Download />, onSelect: () => downloadBlob(recording.blob, recordingFileName(recording.mimeType, recording.createdAt)) },
           { kind: 'separator' },
-          { label: 'Delete', icon: <Trash2 />, tone: 'danger', onSelect: () => onDelete(recording) },
+          { label: 'Delete', icon: <Trash2 />, tone: 'danger', disabled: uploading, onSelect: () => onDelete(recording) },
         ]}
       />
     </AttentionRow>

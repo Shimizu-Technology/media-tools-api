@@ -312,16 +312,17 @@ func (s *Service) ChatEvidence(
 		return nil, fmt.Errorf("model returned an empty answer")
 	}
 	citations := resolveCitations(output.Citations, segments)
-	lowerAnswer := strings.ToLower(output.Answer)
+	// Models differ in which apostrophe they type: GPT-6 Luna writes "don’t"
+	// where GPT-4.1 mini wrote "don't". Treat both the same, or an honest
+	// "I don’t know" is refused for having no citation.
+	lowerAnswer := strings.ReplaceAll(strings.ToLower(output.Answer), "’", "'")
 	answerDeclines := strings.Contains(lowerAnswer, "don't know") ||
 		strings.Contains(lowerAnswer, "do not know") ||
 		strings.Contains(lowerAnswer, "not enough evidence") ||
 		strings.Contains(lowerAnswer, "cannot determine") ||
 		strings.Contains(lowerAnswer, "can't help") ||
-		strings.Contains(lowerAnswer, "can’t help") ||
 		strings.Contains(lowerAnswer, "cannot help") ||
 		strings.Contains(lowerAnswer, "can't assist") ||
-		strings.Contains(lowerAnswer, "can’t assist") ||
 		strings.Contains(lowerAnswer, "cannot assist") ||
 		strings.Contains(lowerAnswer, "unable to help") ||
 		strings.Contains(lowerAnswer, "unable to assist") ||
@@ -475,7 +476,7 @@ func (s *Service) dispatchCompletion(
 	endpoint string,
 	apiKey string,
 ) (completion completionResult, status int, responseBody []byte, err error) {
-	jsonBody, err := json.Marshal(reqBody)
+	jsonBody, err := json.Marshal(reqBody.forProvider(provider))
 	if err != nil {
 		return completionResult{}, 0, nil, fmt.Errorf("marshal %s request: %w", provider, err)
 	}

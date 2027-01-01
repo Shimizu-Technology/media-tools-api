@@ -136,6 +136,9 @@ func (h *Handler) chatSessionForRead(c *gin.Context, itemType, itemID string, us
 
 func (h *Handler) getChatResponse(c *gin.Context, target *chatTarget) {
 	session, err := h.chatSessionForRead(c, target.ItemType, target.ItemID, target.UserID, target.APIKeyID)
+	if writeChatItemDeleted(c, err) {
+		return
+	}
 	if err != nil {
 		log.Printf("Chat session load failed (%s:%s): %v", target.ItemType, target.ItemID, err)
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
@@ -180,6 +183,20 @@ func (h *Handler) guardChatSources(ctx context.Context, sources database.ChatSou
 	})
 }
 
+// writeChatItemDeleted answers a request whose recording, PDF or video was
+// deleted while it ran. It is the same 404 the client gets if it tries again.
+func writeChatItemDeleted(c *gin.Context, err error) bool {
+	if !errors.Is(err, database.ErrChatItemDeleted) {
+		return false
+	}
+	c.JSON(http.StatusNotFound, models.ErrorResponse{
+		Error:   "not_found",
+		Message: "This item was deleted, and its conversation with it.",
+		Code:    http.StatusNotFound,
+	})
+	return true
+}
+
 // writeChatSourceChanged answers a question whose evidence was replaced while
 // it was being answered. The client keeps the question, so asking again is the
 // whole recovery.
@@ -222,7 +239,7 @@ func (h *Handler) saveChatTurn(c *gin.Context, session *models.TranscriptChatSes
 	}
 	assistantMsg.Citations, _ = json.Marshal(answer.Citations)
 	err := h.DB.SaveChatTurn(c.Request.Context(), sources, userMsg, assistantMsg)
-	if writeChatSourceChanged(c, session.ItemType, err) {
+	if writeChatSourceChanged(c, session.ItemType, err) || writeChatItemDeleted(c, err) {
 		return
 	}
 	if err != nil {
@@ -260,6 +277,9 @@ func (h *Handler) postChatResponse(c *gin.Context, target *chatTarget, req model
 	dispatchContext := h.chatDispatch(c)
 
 	session, err := h.DB.GetOrCreateChatSession(c.Request.Context(), target.ItemType, target.ItemID, target.UserID, target.APIKeyID)
+	if writeChatItemDeleted(c, err) {
+		return
+	}
 	if err != nil {
 		log.Printf("Chat session load failed (%s:%s): %v", target.ItemType, target.ItemID, err)
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
@@ -287,6 +307,10 @@ func (h *Handler) postChatResponse(c *gin.Context, target *chatTarget, req model
 		return
 	}
 	dispatchContext = h.guardChatSources(dispatchContext, conversation.Sources)
+	// A PDF or video has no revision to compare, only an item that can go.
+	dispatchContext = modelpolicy.WithDispatchGuard(dispatchContext, func(ctx context.Context) error {
+		return h.DB.CheckChatItem(ctx, target.ItemType, target.ItemID)
+	})
 
 	chatHistory := make([]summary.ChatMessage, 0, len(conversation.Current)+1)
 	for _, m := range conversation.Current {
@@ -339,7 +363,7 @@ func (h *Handler) postChatResponse(c *gin.Context, target *chatTarget, req model
 		chatHistory,
 		req.Model,
 	)
-	if writeChatSourceChanged(c, target.ItemType, err) || writeModelUnavailable(c, err) || writeAIUsageCap(c, err) {
+	if writeChatSourceChanged(c, target.ItemType, err) || writeChatItemDeleted(c, err) || writeModelUnavailable(c, err) || writeAIUsageCap(c, err) {
 		return
 	}
 	if err != nil {

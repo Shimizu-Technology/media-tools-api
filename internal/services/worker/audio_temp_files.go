@@ -8,7 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
+
+// audioSourceDownloadTimeout fits the 2 GB limit at about 1.2 MB/s, far below
+// what the server normally gets from storage.
+const audioSourceDownloadTimeout = 30 * time.Minute
 
 // audioAttemptWorkspace owns the per-attempt scratch directory for an audio
 // transcription claim so same-host reclaimed or overlapping attempts never
@@ -85,6 +90,11 @@ func (w *audioAttemptWorkspace) useLocalSource(localPath string) bool {
 // downloadSource downloads the durable audio object into an isolated file
 // inside this attempt's workDir. If download fails after creating a partial
 // file, Cleanup still removes the entire workDir.
+//
+// The storage client does not limit how long a body may take, and a claimed
+// transcription job has no overall deadline: its heartbeat renews the lease for as
+// long as it runs. The limit here stops a stalled transfer from holding a worker
+// forever. The deadline error is retryable.
 func (w *audioAttemptWorkspace) downloadSource(
 	ctx context.Context,
 	filename, s3Key string,
@@ -99,7 +109,9 @@ func (w *audioAttemptWorkspace) downloadSource(
 		ext = ".webm"
 	}
 	dst := filepath.Join(workDir, "source"+ext)
-	if err := download(ctx, s3Key, dst); err != nil {
+	downloadCtx, cancel := context.WithTimeout(ctx, audioSourceDownloadTimeout)
+	defer cancel()
+	if err := download(downloadCtx, s3Key, dst); err != nil {
 		return "", err
 	}
 	w.sourcePath = dst

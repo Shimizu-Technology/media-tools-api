@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -56,9 +57,9 @@ func (s *Service) defaultTitleModel() string {
 	if s.titleModel != "" {
 		return s.titleModel
 	}
-	// Keep the existing production route until a replacement is qualified.
-	// The normal retirement guard still applies when it expires.
-	return "openai/gpt-4o-mini"
+	// The normal retirement guard still applies if this model is scheduled
+	// for shutdown later.
+	return "openai/gpt-6-luna"
 }
 
 // WithOpenAIFallback configures a direct OpenAI route for provider failures.
@@ -67,6 +68,13 @@ func (s *Service) defaultTitleModel() string {
 func (s *Service) WithOpenAIFallback(apiKey, model string) *Service {
 	s.openAIAPIKey = strings.TrimSpace(apiKey)
 	s.openAIFallbackModel = strings.TrimSpace(model)
+	return s
+}
+
+// WithHTTPClient replaces the transport. The text trial uses it to enforce its
+// spending cap on every request this service makes, including retries.
+func (s *Service) WithHTTPClient(client *http.Client) *Service {
+	s.httpClient = client
 	return s
 }
 
@@ -211,11 +219,51 @@ type Result struct {
 // These match the OpenAI chat completions format used by OpenRouter.
 
 type chatRequest struct {
-	Model          string               `json:"model"`
-	Messages       []chatMessage        `json:"messages"`
-	MaxTokens      int                  `json:"max_tokens"`
-	ResponseFormat *responseFormat      `json:"response_format,omitempty"`
-	Provider       *providerPreferences `json:"provider,omitempty"`
+	Model               string               `json:"model"`
+	Messages            []chatMessage        `json:"messages"`
+	MaxTokens           int                  `json:"max_tokens,omitempty"`
+	MaxCompletionTokens int                  `json:"max_completion_tokens,omitempty"`
+	Reasoning           *reasoningOptions    `json:"reasoning,omitempty"`        // OpenRouter
+	ReasoningEffort     string               `json:"reasoning_effort,omitempty"` // direct OpenAI
+	ResponseFormat      *responseFormat      `json:"response_format,omitempty"`
+	Provider            *providerPreferences `json:"provider,omitempty"`
+}
+
+type reasoningOptions struct {
+	Effort string `json:"effort"`
+}
+
+// reasoningOffModels reason by default, and reasoning tokens count against the
+// output limit. At the default effort a short answer could spend its whole
+// budget before writing a word, so these requests turn reasoning off. List
+// only models documented to accept effort "none"; some GPT-6 models reject it.
+// https://developers.openai.com/api/docs/models/gpt-6-luna
+// https://developers.openai.com/api/docs/models/gpt-6.1-terra
+var reasoningOffModels = map[string]bool{
+	"gpt-6-luna":    true,
+	"gpt-6.1-terra": true,
+}
+
+// OpenAI dates snapshots as 2026-09-22 and OpenRouter as 20260922.
+var snapshotDate = regexp.MustCompile(`-(\d{4}-\d{2}-\d{2}|\d{8})$`)
+
+// forProvider adapts the shared request to the model that will receive it.
+// Other models keep the original request shape.
+func (r chatRequest) forProvider(provider string) chatRequest {
+	r.Model = strings.TrimSpace(r.Model)
+	// Dated snapshots and OpenRouter routing variants such as ":nitro" are the
+	// same model. An operator may also type the name in another case.
+	model, _, _ := strings.Cut(strings.TrimPrefix(strings.ToLower(r.Model), "openai/"), ":")
+	if !reasoningOffModels[snapshotDate.ReplaceAllString(model, "")] {
+		return r
+	}
+	r.MaxCompletionTokens, r.MaxTokens = r.MaxTokens, 0
+	if provider == "OpenRouter" {
+		r.Reasoning = &reasoningOptions{Effort: "none"}
+	} else {
+		r.ReasoningEffort = "none"
+	}
+	return r
 }
 
 type responseFormat struct {

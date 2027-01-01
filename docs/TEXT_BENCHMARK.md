@@ -107,6 +107,59 @@ go run ./internal/benchmark/textbench/testdata/synthetic/gen.go
   authorized live evidence separately and require each candidate to pass every
   required task on both splits, including titles and gap abstention.
 
+## Live trial
+
+`mtbench text` never opens a connection. The separate `cmd/texttrial` command
+sends generated sources through the app's own summary, answer and title code. It
+compares the current models, GPT-6 Luna and GPT-6.1 Terra on OpenRouter and on
+the direct OpenAI fallback.
+
+```bash
+# Rehearsal (default): sends nothing, prints the calls and expected cost.
+go run ./cmd/texttrial
+
+# Live: spends money. Needs the owner's approval first.
+mkdir -p benchmark-private
+( set -a; . "$HOME/.text-trial.env"; set +a
+  exec go run ./cmd/texttrial -live -cap-usd 2 -out benchmark-private/text-trial-1 )
+```
+
+**Keys:** keep them out of the command line, where shell history and the process
+list would record them. Create a private file outside the repository, then add
+the two values in an editor:
+
+```bash
+( umask 077; touch "$HOME/.text-trial.env" )
+# TEXT_TRIAL_OPENROUTER_API_KEY=...
+# TEXT_TRIAL_OPENAI_API_KEY=...
+```
+
+The parentheses in the live command keep the keys out of your own shell. Delete
+the file after the trial.
+
+- **Cases:** a cited meeting summary with the recording prompt and with the
+  video prompt, a title, an item answer, a collection answer, a question the
+  recording cannot answer, a 90-minute transcript and a PDF question. Each
+  candidate answers each case three times. No other source text can be sent.
+- **Cap:** before each HTTP request, including retries, the command sets aside
+  the most it could cost. If that would pass the cap, the request is not sent and
+  the run stops. Each request asks for the standard price tier, and OpenRouter
+  also gets a maximum price. The full amount stays counted unless the provider
+  reports complete usage, or refuses the request for its key, credit, route or
+  rate limit. **The cap covers one run.** A second run can spend it again.
+- **Refusals:** the command rejects caps above $5, an output directory that
+  exists, a model without a listed price and any OpenRouter request without zero
+  data retention. It ignores the app's own variables.
+- **Result:** `PASSED` needs every planned Luna answer on both routes to pass its
+  checks, and every other model to have answered. `FAILED` means Luna gave a bad
+  answer. `INCOMPLETE` means answers are missing, a route was left out, fewer
+  than three repeats ran or the run stopped early. Only `PASSED` exits cleanly.
+- **Review:** automatic checks cannot prove an answer is right. A person must
+  read `review.md`, which shows each answer with the passages it cites, the
+  expected facts and how the model finished.
+- Run it before 2027-01-13 00:00 UTC. After that the current models are refused
+  and there is nothing to compare against.
+
 ## Keeping real results private
 
 Real excerpts, recorded live outputs, human review sheets, and JSON reports

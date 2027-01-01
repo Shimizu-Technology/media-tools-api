@@ -190,7 +190,7 @@ components:
         summary_error_message: {type: string}
         user_id: {type: string, format: uuid}
         api_key_id: {type: string, format: uuid}
-        source_revision: {type: integer, minimum: 1, description: Increases each time a verified transcript is published. A rejected or failed retry keeps the earlier revision and its words. Values of 2 or more mean an earlier transcript was replaced. Omitted (zero) before the first transcript and for recordings published before revisions were tracked, so check transcript_text rather than this field to tell whether a transcript exists.}
+        source_revision: {type: integer, minimum: 1, description: Increases each time a verified transcript is published. A rejected or failed retry keeps the earlier revision and its words. Values of 2 or more mean an earlier transcript was replaced. Omitted (zero) before the first transcript and for recordings published before revisions were tracked. The count starts over at zero if the server is rolled back. Check transcript_text rather than this field to tell whether a transcript exists.}
         created_at: {type: string, format: date-time}
     BackfillPreview:
       type: object
@@ -370,7 +370,7 @@ components:
             $ref: "#/components/schemas/ChatMessage"
         superseded_messages:
           type: array
-          description: Optional. The turns the server identified as outdated. Returned only when reading a conversation and omitted when there are none. In a collection, these are the turns that used a recording which has since been replaced or deleted, and every turn with no record of the transcripts it used (source_untracked). A collection turn that is not listed here therefore matched the current transcripts when the conversation was read. In the chat of a single recording, publishing a replacement deletes the earlier conversation, so this is normally omitted. Any earlier turn that remains is listed once the server can tell that its transcript was replaced. Do not present these answers as current. Their citations are empty because the cited passages may no longer exist, and they are never sent to the model as context. Ask the question again to use the current transcript.
+          description: Optional. The turns the server identified as outdated. Returned only when reading a conversation and omitted when there are none. In a collection, these are the turns that used a recording which has since been replaced or deleted, the turns whose answer cites a PDF or video which has since been deleted, and every turn with no record of the transcripts it used (source_untracked). A collection turn that is not listed here therefore matched the current transcripts when the conversation was read. In the chat of a single recording, these are the turns from before its transcript was replaced, once the server can tell that it was. Publishing a replacement keeps the conversation. Do not present these answers as current. Their citations are empty because the cited passages may no longer exist, and they are never sent to the model as context. Ask the question again to use the current transcript.
           items:
             $ref: "#/components/schemas/ChatMessage"
 
@@ -1347,7 +1347,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ChatResponse"
         "404":
-          description: Transcript not found
+          description: Transcript not found, or deleted together with its conversation while the question was being answered (not_found). Nothing is saved
         "409":
           description: Transcript not ready
         "503":
@@ -1376,7 +1376,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ChatResponse"
         "404":
-          description: Audio transcription not found
+          description: Audio transcription not found, or deleted together with its conversation while the request ran (not_found)
         "409":
           description: Audio transcription not ready
 
@@ -1405,9 +1405,9 @@ paths:
               schema:
                 $ref: "#/components/schemas/ChatResponse"
         "404":
-          description: Audio transcription not found
+          description: Audio transcription not found, or deleted together with its conversation while the request ran (not_found)
         "409":
-          description: Audio transcription not ready (transcription_not_ready), or a verified retry replaced the transcript while the question was being answered (source_changed). Nothing is saved for source_changed, so send the same question again.
+          description: Audio transcription not ready (transcription_not_ready), or the transcript was replaced by a verified retry, or the recording deleted, while the question was being answered (source_changed). Nothing is saved for source_changed, so send the same question again. If the recording was deleted, that returns 404.
         "503":
           description: No AI provider could answer because Media Tools has run out of provider credits (provider_out_of_credits). Nothing is saved, so keep the question and send it again after credits are added. Retrying automatically does not help.
           content:
@@ -1434,7 +1434,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ChatResponse"
         "404":
-          description: PDF extraction not found
+          description: PDF extraction not found, or deleted together with its conversation while the request ran (not_found)
         "409":
           description: PDF extraction not ready
 
@@ -1463,7 +1463,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ChatResponse"
         "404":
-          description: PDF extraction not found
+          description: PDF extraction not found, or deleted together with its conversation while the request ran (not_found). Nothing is saved
         "409":
           description: PDF extraction not ready
         "503":
@@ -2307,7 +2307,7 @@ paths:
     delete:
       tags: [Audio]
       summary: Delete an audio transcription
-      responses: {"200": {description: Audio transcription deleted}}
+      responses: {"200": {description: The recording was deleted together with every conversation about it}}
   /audio/transcriptions/{id}/cancel:
     post:
       tags: [Audio]
@@ -2373,7 +2373,7 @@ paths:
     delete:
       tags: [PDF]
       summary: Delete a PDF extraction
-      responses: {"200": {description: PDF extraction deleted}}
+      responses: {"200": {description: The PDF was deleted together with every conversation about it}}
   /collections:
     get:
       tags: [Collections]
@@ -2423,7 +2423,7 @@ paths:
       summary: Get collection chat history
       responses:
         "200":
-          description: Chat history. The turns the server identified as outdated are in superseded_messages. That covers every turn that used a recording which was since replaced or deleted, and every turn with no record of the transcripts it used.
+          description: Chat history. The turns the server identified as outdated are in superseded_messages. That covers every turn that used a recording which was since replaced or deleted, every turn whose answer cites a PDF or video which was since deleted, and every turn with no record of the transcripts it used.
           content: {application/json: {schema: {$ref: "#/components/schemas/ChatResponse"}}}
     post:
       tags: [Collections]

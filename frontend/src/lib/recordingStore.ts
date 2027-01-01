@@ -151,6 +151,16 @@ export async function listRecordingDrafts(): Promise<PendingRecording[]> {
     .sort((a, b) => b.createdAt - a.createdAt);
 }
 
+/** True only when this device's storage can be read and no longer holds the draft. */
+export async function isRecordingDraftGone(id: string): Promise<boolean> {
+  if (!available()) return false;
+  try {
+    return !(await listRecordingDrafts()).some((draft) => draft.id === id);
+  } catch {
+    return false;
+  }
+}
+
 export async function deleteRecordingDraft(id: string): Promise<void> {
   if (!available()) return;
   const db = await open();

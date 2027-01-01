@@ -63,7 +63,7 @@ func (h *Handler) DeleteAccount(c *gin.Context) {
 	}
 	cleanupAfter := time.Now().UTC()
 	if h.AudioStorage != nil && h.AudioStorage.IsConfigured() {
-		cleanupAfter = cleanupAfter.Add(h.AudioStorage.PresignedURLExpiry() + 5*time.Minute)
+		cleanupAfter = cleanupAfter.Add(h.AudioStorage.UploadURLExpiry() + 5*time.Minute)
 	}
 	request, err := h.DB.RequestAccountDeletionWithReceipt(
 		c.Request.Context(), user.ID, nil, cleanupAfter, body.DeletionReceiptToken, snapshot,
