@@ -190,10 +190,9 @@ function Conversation({ itemId, itemType, placeholder, onCitationClick, autoFocu
                 <CitationRow citations={message.citations} onClick={openCitation} />
                 {message.superseded && (
                   <div className="mt-2" data-superseded-answer>
-                    {/* The button sits under the text: beside it, the side panel leaves one word per line. */}
+                    {/* Ask again sits on the question above: see questionFor. */}
                     <Notice tone="warning">
                       {supersededNote(itemType, message)}
-                      {askAgain(index, '-mb-2 -ml-4')}
                     </Notice>
                   </div>
                 )}

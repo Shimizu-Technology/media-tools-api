@@ -19,16 +19,12 @@ export function conversationMessages(response: ChatResponse): ConversationMessag
 /** What Ask again sends from this message. Empty means no button here. */
 export function questionFor(messages: ConversationMessage[], index: number): string {
   const message = messages[index];
-  if (!message?.superseded) return '';
-  // These questions and answers were saved one by one, so two requests at once
-  // left Q1, Q2, A1, A2. Nothing says which answer belongs to which question,
-  // and only the question itself is safe to send.
-  if (message.source_untracked) return message.role === 'user' ? message.content : '';
-  if (message.role !== 'assistant') return '';
-  // A recorded turn is saved in one piece, with the question right before its
-  // answer. A question that is current or has no record belongs to another turn.
-  const previous = messages[index - 1];
-  return previous?.role === 'user' && previous.superseded && !previous.source_untracked ? previous.content : '';
+  // The button sits on the old question, never under an answer. Older
+  // questions and answers were saved one by one, so two requests at once left
+  // Q1, Q2, A1, A2, and nothing the client receives says which answer belongs
+  // to which question. That includes old recording answers, which carry no
+  // source_untracked flag. Only the question itself is always safe to send.
+  return message?.superseded && message.role === 'user' ? message.content : '';
 }
 
 /** The server refused to save an answer because its source was replaced. */
