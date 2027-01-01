@@ -112,7 +112,8 @@ This model returns text without times. The server cuts the prepared MP3 into
 pieces of 5 to 15 seconds, at the quietest moment in each range, and sends each
 piece alone. The words then get the start and end of their piece
 (`internal/services/audio/pieces.go`). We do not guess a time inside the piece,
-so a citation can start up to 15 seconds before its words.
+so a citation can start up to 15 seconds before its words, or 22 for words that a
+wider request found (see below).
 
 - Each piece has its own checkpoint. The model and `pause-cuts-v1` are in the
   fingerprint, so pieces and `whisper-1` chunks are never joined. A recording in
@@ -124,15 +125,33 @@ so a citation can start up to 15 seconds before its words.
 
   | Answer | Silent piece | Piece with sound |
   | --- | --- | --- |
-  | Blank | silence | sent once more, then reported as a gap, however short |
+  | Blank | silence | one wider request if there are words next to it, otherwise a gap, however short |
   | Words | left out and reported as a gap | kept |
 
   An answer that leaves a gap is not saved as finished, so a retry asks about that
   piece again. A blank answer does not start a retry by itself. If another error
-  does, each of the job's attempts (at most five) asks up to twice.
+  does, each of the job's attempts (at most five) asks again, with at most one
+  wider request per blank piece.
 
   Music or noise without words is therefore reported as a gap too. The checks
   for repeated text still apply to recordings.
+- The model sometimes returns nothing for clear speech, and the same audio gives
+  the same blank again. So when all pieces are done, `RecoverBlanks`
+  (`internal/services/audio/blanks.go`) sends a blank piece once more with 5 to 7
+  seconds of each neighbour, cut at the quietest moment.
+  - Only a neighbour with at least three words is included. If neither has them,
+    or the piece is over 20 dB quieter than they are, nothing is sent.
+  - The last three words before the piece and the first three after it must each
+    come back exactly once. Only the text between them is kept. Otherwise the gap
+    stays. The neighbours' own words never change.
+  - The words found get the times of everything that was sent, because we do not
+    know where in it they are. That is at most 29 seconds, and it overlaps the
+    citations next to it.
+  - They are saved under the blank piece's own checkpoint, so a later attempt does
+    not pay for them again. They never lead to another wider request in the same
+    attempt.
+  - Languages written without spaces have no separate words to compare, so their
+    blank pieces stay gaps.
 - Silence is reported only when a whole minute of the recording had no words, as
   with 60-second chunks. Ordinary pauses are not gaps.
 - The pieces are WAV, because cutting an MP3 lost about 0.1 seconds at every cut.

@@ -2503,22 +2503,87 @@ func (p *Pool) transcribePieces(
 	var checkpointObserved atomic.Bool
 	var wg sync.WaitGroup
 
+	hashes := make([]string, len(pieces))
+	answers := make([]*audio.TranscriptionResult, len(pieces)) // For RecoverBlanks.
+
+	send := func(ctx context.Context, piece audio.Piece) (*audio.TranscriptionResult, error) {
+		return p.transcribeMeasured(ctx, piece.Path, originalName, func(d time.Duration) {
+			providerCalls.Add(1)
+			providerNanos.Add(d.Nanoseconds())
+		})
+	}
+	// save keeps a finished answer for a retry.
+	save := func(index int, result *audio.TranscriptionResult) error {
+		// An incomplete fingerprint has no key, and an unexpected model
+		// has no proof. Either way, saving the chunk would leave a row
+		// that could never be reused. An answer with a problem is not
+		// finished work: if it were saved, no later retry could send
+		// that piece again.
+		key := fingerprint.CheckpointKey(hashes[index])
+		if p.db == nil || key == "" || !fingerprint.AcceptsModel(result.Model) || pieces[index].Problem(result) != "" {
+			return nil
+		}
+		started := time.Now()
+		defer func() {
+			checkpointNanos.Add(time.Since(started).Nanoseconds())
+			checkpointObserved.Store(true)
+		}()
+		encoded, err := audio.EncodeCheckpoint(fingerprint, hashes[index], result)
+		if err != nil {
+			return &checkpointError{err}
+		}
+		// A sibling may have stopped new requests while this successful
+		// result was in flight. Keep it for retry. The job context and
+		// lease still enforce revocation.
+		err = p.db.SaveAudioChunkCheckpointWithLease(ctx, lease, audioID, key, encoded)
+		if err == nil {
+			checkpointWrites.Add(1)
+		} else if !isLeaseLostError(err) {
+			err = &checkpointError{err}
+		}
+		return err
+	}
+	// place cleans an answer and puts it on the recording's timeline.
+	place := func(index int, result *audio.TranscriptionResult) chunkTranscription {
+		chunkStart, chunkLimit := pieces[index].Start, pieces[index].End
+		if p.audioTranscriber.TimesByPiece() {
+			result = audio.SpanWholePiece(result, chunkLimit-chunkStart)
+		}
+		cleanedText, cleanedSegments, removedSegments, kind, qualityErr := assessTranscriptionChunk(result)
+		if problem := pieces[index].Problem(result); problem != "" {
+			kind, qualityErr = audio.SpeechUncertain, errors.New(problem)
+		}
+		if removedSegments > 0 {
+			log.Printf("🧹 Audio job %s removed %d repeated Whisper segment(s) from chunk %d/%d", audioID, removedSegments, index+1, len(pieces))
+		}
+		chunkEnd := chunkLimit
+		if result.Duration > 0 {
+			chunkEnd = min(chunkLimit, chunkStart+result.Duration)
+		}
+		chunkResult := chunkTranscription{
+			Index: index, Start: chunkStart, Text: cleanedText, Language: result.Language, Duration: chunkEnd - chunkStart,
+			Segments: audio.CapSegments(audio.ShiftSegments(cleanedSegments, chunkStart, index+1), pieces[index].LatestEnd()),
+		}
+		if qualityErr != nil {
+			chunkResult.Omitted = &omittedAudioRange{
+				Start: chunkStart, End: chunkEnd, Reason: qualityErr.Error(), Kind: kind,
+			}
+			log.Printf("⚠️  Audio job %s omitted chunk %d/%d (%.1fs-%.1fs): %v",
+				audioID, index+1, len(pieces), chunkStart, chunkEnd, qualityErr)
+		}
+		return chunkResult
+	}
+
 	for workerIndex := 0; workerIndex < concurrency; workerIndex++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for index := range indexes {
-				partPath := pieces[index].Path
-				partName := fmt.Sprintf("%s.part.%03d%s",
-					strings.TrimSuffix(originalName, filepath.Ext(originalName)),
-					index+1,
-					filepath.Ext(partPath),
-				)
 				log.Printf("📝 Audio job %s sending chunk %d/%d to Whisper", audioID, index+1, len(pieces))
 				var result *audio.TranscriptionResult
 				var err error
 				checkpointStart := time.Now()
-				hash, hashErr := fileSHA256(chunkCtx, partPath)
+				hash, hashErr := fileSHA256(chunkCtx, pieces[index].Path)
 				if hashErr != nil {
 					checkpointNanos.Add(time.Since(checkpointStart).Nanoseconds())
 					checkpointObserved.Store(true)
@@ -2526,6 +2591,7 @@ func (p *Pool) transcribePieces(
 					cancel()
 					continue
 				}
+				hashes[index] = hash
 				if p.db != nil {
 					result, err = p.loadChunkCheckpoint(chunkCtx, audioID, hash, fingerprint)
 					if result != nil {
@@ -2535,37 +2601,8 @@ func (p *Pool) transcribePieces(
 				}
 				checkpointNanos.Add(time.Since(checkpointStart).Nanoseconds())
 				if result == nil && err == nil {
-					result, err = pieces[index].Ask(func() (*audio.TranscriptionResult, error) {
-						return p.transcribeMeasured(chunkCtx, partPath, partName, func(d time.Duration) {
-							providerCalls.Add(1)
-							providerNanos.Add(d.Nanoseconds())
-						})
-					})
-					// An incomplete fingerprint has no key, and an unexpected model
-					// has no proof. Either way, saving the chunk would leave a row
-					// that could never be reused. An answer with a problem is not
-					// finished work: if it were saved, no later retry could send
-					// that piece again.
-					if key := fingerprint.CheckpointKey(hash); err == nil && p.db != nil && key != "" && fingerprint.AcceptsModel(result.Model) && pieces[index].Problem(result) == "" {
-						writeStart := time.Now()
-						encoded, encodeErr := audio.EncodeCheckpoint(fingerprint, hash, result)
-						if encodeErr != nil {
-							err = &checkpointError{encodeErr}
-						} else {
-							// A sibling may have stopped new requests while this
-							// successful result was in flight. Keep it for retry.
-							// The job context and lease still enforce revocation.
-							saveErr := p.db.SaveAudioChunkCheckpointWithLease(ctx, lease, audioID, key, encoded)
-							if saveErr == nil {
-								checkpointWrites.Add(1)
-							} else if isLeaseLostError(saveErr) {
-								err = saveErr
-							} else {
-								err = &checkpointError{saveErr}
-							}
-						}
-						checkpointNanos.Add(time.Since(writeStart).Nanoseconds())
-						checkpointObserved.Store(true)
+					if result, err = send(chunkCtx, pieces[index]); err == nil {
+						err = save(index, result)
 					}
 				}
 				pieces[index].Discard()
@@ -2580,33 +2617,10 @@ func (p *Pool) transcribePieces(
 					}
 					continue
 				}
-				chunkStart, chunkLimit := pieces[index].Start, pieces[index].End
-				if p.audioTranscriber.TimesByPiece() {
-					result = audio.SpanWholePiece(result, chunkLimit-chunkStart)
+				results[index] = place(index, result)
+				if results[index].Omitted == nil || results[index].Text == "" {
+					answers[index] = result
 				}
-				cleanedText, cleanedSegments, removedSegments, kind, qualityErr := assessTranscriptionChunk(result)
-				if problem := pieces[index].Problem(result); problem != "" {
-					kind, qualityErr = audio.SpeechUncertain, errors.New(problem)
-				}
-				if removedSegments > 0 {
-					log.Printf("🧹 Audio job %s removed %d repeated Whisper segment(s) from chunk %d/%d", audioID, removedSegments, index+1, len(pieces))
-				}
-				chunkEnd := chunkLimit
-				if result.Duration > 0 {
-					chunkEnd = min(chunkLimit, chunkStart+result.Duration)
-				}
-				chunkResult := chunkTranscription{
-					Index: index, Start: chunkStart, Text: cleanedText, Language: result.Language, Duration: chunkEnd - chunkStart,
-					Segments: audio.CapSegments(audio.ShiftSegments(cleanedSegments, chunkStart, index+1), chunkLimit),
-				}
-				if qualityErr != nil {
-					chunkResult.Omitted = &omittedAudioRange{
-						Start: chunkStart, End: chunkEnd, Reason: qualityErr.Error(), Kind: kind,
-					}
-					log.Printf("⚠️  Audio job %s omitted chunk %d/%d (%.1fs-%.1fs): %v",
-						audioID, index+1, len(pieces), chunkStart, chunkEnd, qualityErr)
-				}
-				results[index] = chunkResult
 				done := completed.Add(1)
 				progress := 40 + int(float64(done)/float64(len(pieces))*50)
 				if p.db != nil {
@@ -2637,6 +2651,23 @@ sendLoop:
 	}
 	close(indexes)
 	wg.Wait()
+
+	if chunkFailure(results) == nil && chunkCtx.Err() == nil {
+		audio.RecoverBlanks(chunkCtx, pieces, answers, concurrency, send, func(index int, result *audio.TranscriptionResult, err error) bool {
+			if err == nil {
+				recovered := place(index, result)
+				if recovered.Omitted != nil {
+					return true // Still a gap, and not saved.
+				}
+				if err = save(index, result); err == nil {
+					results[index] = recovered
+					return true
+				}
+			}
+			results[index] = chunkTranscription{Index: index, Err: fmt.Errorf("chunk transcription failed (%d): %w", index+1, err)}
+			return false
+		})
+	}
 
 	stats := chunkTimingStats{
 		providerDuration:   time.Duration(providerNanos.Load()),
