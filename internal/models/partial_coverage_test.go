@@ -295,7 +295,7 @@ func TestLibraryAndCollectionItemApplyAudioCoverage(t *testing.T) {
 		ItemTitle:  "Client call.m4a",
 		ItemStatus: "completed",
 	}
-	ci.ApplyAudioCoverage("Omitted 1 section.", json.RawMessage(`[{"start":5,"end":20}]`))
+	ci.ApplyAudioCoverage("Omitted 1 section.", json.RawMessage(`[{"start":5,"end":20}]`), true)
 	if ci.CanonicalTitle != "Client call.m4a" {
 		t.Fatalf("CollectionItem.CanonicalTitle = %q", ci.CanonicalTitle)
 	}
@@ -304,5 +304,32 @@ func TestLibraryAndCollectionItemApplyAudioCoverage(t *testing.T) {
 	}
 	if ci.Coverage == nil || !ci.Coverage.IsPartial {
 		t.Fatalf("unexpected CollectionItem coverage: %+v", ci.Coverage)
+	}
+}
+
+// A failed retry that kept a complete earlier transcript reports "complete"
+// in Library and Collection rows, matching the detail response (#150). A
+// failure with no words stays "unknown".
+func TestListRowsReportKeptTranscriptCoverage(t *testing.T) {
+	kept := LibraryItem{ID: "a1", ItemType: "audio", Status: "failed", AudioStatus: "failed", WordCount: 120}
+	kept.ApplyAudioCoverage()
+	if kept.Coverage == nil || kept.Coverage.Status != "complete" {
+		t.Fatalf("kept library coverage = %+v, want complete", kept.Coverage)
+	}
+	empty := LibraryItem{ID: "a2", ItemType: "audio", Status: "failed", AudioStatus: "failed"}
+	empty.ApplyAudioCoverage()
+	if empty.Coverage == nil || empty.Coverage.Status != "unknown" {
+		t.Fatalf("empty library coverage = %+v, want unknown", empty.Coverage)
+	}
+
+	keptItem := CollectionItem{ID: "c1", ItemType: "audio", ItemID: "a1", ItemStatus: "failed"}
+	keptItem.ApplyAudioCoverage("", nil, true)
+	if keptItem.Coverage == nil || keptItem.Coverage.Status != "complete" {
+		t.Fatalf("kept collection coverage = %+v, want complete", keptItem.Coverage)
+	}
+	emptyItem := CollectionItem{ID: "c2", ItemType: "audio", ItemID: "a2", ItemStatus: "failed"}
+	emptyItem.ApplyAudioCoverage("", nil, false)
+	if emptyItem.Coverage == nil || emptyItem.Coverage.Status != "unknown" {
+		t.Fatalf("empty collection coverage = %+v, want unknown", emptyItem.Coverage)
 	}
 }

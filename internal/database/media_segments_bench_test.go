@@ -133,7 +133,12 @@ func generateSyntheticAudioSegments(count int) ([]models.MediaSegment, string) {
 
 func claimAudioLeaseForTest(t *testing.T, db *DB, audioID, owner string) JobLease {
 	t.Helper()
-	ctx := context.Background()
+	return claimAudioLeaseForTestCtx(context.Background(), t, db, audioID, owner)
+}
+
+// claimAudioLeaseForTestCtx lets a suite keep its own deadline on fixture claims.
+func claimAudioLeaseForTestCtx(ctx context.Context, t *testing.T, db *DB, audioID, owner string) JobLease {
+	t.Helper()
 	var job models.BackgroundJob
 	if err := db.GetContext(ctx, &job, `
 		UPDATE background_jobs

@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -226,39 +227,131 @@ func (db *DB) SaveAudioChunkCheckpointWithLease(
 	return tx.Commit()
 }
 
+// AudioCompletionOutcome distinguishes an accepted publication from a coverage
+// rejection that intentionally kept the earlier usable transcript intact.
+type AudioCompletionOutcome struct {
+	Published       bool
+	Rejected        bool
+	RejectionReason string
+	Audio           *models.AudioTranscription
+}
+
 // CompleteAudioTranscriptionWithSegmentsWithLease atomically validates the
-// active lease, publishes the transcript and seekable segments, advances
-// source_revision, cleans up checkpoints, schedules derivative jobs, and marks
-// the durable background_jobs row completed in a single transaction.
+// active lease, verifies replacement coverage against any earlier usable
+// transcript, publishes the transcript and seekable segments, invalidates
+// stale derivatives, advances source_revision, cleans up checkpoints,
+// schedules derivative jobs, and marks the durable background_jobs row
+// completed in a single transaction.
+//
+// Boundary with #151: this path enforces replacement acceptance, atomic
+// publication, stale derivative invalidation on accepted cutover, and
+// completion notice guards. Racing in-flight downstream answers (summaries,
+// titles, formatting, item/collection chat) against changed evidence is
+// handled separately in #151.
 func (db *DB) CompleteAudioTranscriptionWithSegmentsWithLease(
 	ctx context.Context,
 	lease JobLease,
 	audio *models.AudioTranscription,
 	segments []models.MediaSegment,
 ) (bool, error) {
+	outcome, err := db.CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome(ctx, lease, audio, segments)
+	return outcome.Published, err
+}
+
+// CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome performs the same
+// atomic replacement check and publication as
+// CompleteAudioTranscriptionWithSegmentsWithLease and returns whether the
+// candidate was published or rejected (with the committed row snapshot).
+func (db *DB) CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome(
+	ctx context.Context,
+	lease JobLease,
+	audio *models.AudioTranscription,
+	segments []models.MediaSegment,
+) (AudioCompletionOutcome, error) {
 	tx, err := db.BeginTxx(ctx, nil)
 	if err != nil {
-		return false, fmt.Errorf("begin audio completion: %w", err)
+		return AudioCompletionOutcome{}, fmt.Errorf("begin audio completion: %w", err)
 	}
 	defer tx.Rollback()
 
-	if _, err := lockJobLeaseTx(ctx, tx, lease, "audio_transcription", audio.ID); err != nil {
-		return false, err
+	lease.Token, err = lockJobLeaseTx(ctx, tx, lease, "audio_transcription", audio.ID)
+	if err != nil {
+		return AudioCompletionOutcome{}, err
+	}
+
+	// Read the earlier coverage without locking the audio row. Only this
+	// publication path writes these columns, and it already holds the
+	// transcription job lock, which also serializes it against Stop and Delete.
+	// Taking the audio row lock here would sit outside revokeSourceJobs'
+	// savepoint: a title or formatting writer holding its job lock while it
+	// waits for this row could then never finish, and revocation would exhaust
+	// its retries. The later UPDATEs keep their status predicates.
+	var prior struct {
+		TranscriptText string          `db:"transcript_text"`
+		WordCount      int             `db:"word_count"`
+		QualityWarning string          `db:"quality_warning"`
+		OmittedRanges  json.RawMessage `db:"omitted_ranges"`
+	}
+	err = tx.GetContext(ctx, &prior, `
+		SELECT transcript_text, word_count,
+			COALESCE(quality_warning, '') AS quality_warning,
+			COALESCE(omitted_ranges, '[]'::jsonb) AS omitted_ranges
+		FROM audio_transcriptions
+		WHERE id = $1 AND status IN ('pending', 'processing')`, audio.ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return AudioCompletionOutcome{}, nil
+	}
+	if err != nil {
+		return AudioCompletionOutcome{}, fmt.Errorf("load prior audio coverage: %w", err)
+	}
+
+	decision := models.EvaluateAudioReplacementCoverage(
+		models.ReplacementCoverageSnapshot{
+			TranscriptText: prior.TranscriptText,
+			WordCount:      prior.WordCount,
+			QualityWarning: prior.QualityWarning,
+			OmittedRanges:  prior.OmittedRanges,
+		},
+		models.ReplacementCoverageSnapshot{
+			TranscriptText: audio.TranscriptText,
+			WordCount:      audio.WordCount,
+			QualityWarning: audio.QualityWarning,
+			OmittedRanges:  audio.OmittedRanges,
+		},
+	)
+	if !decision.Accepted {
+		return rejectAudioReplacementTx(ctx, tx, lease, audio.ID, decision.Reason)
+	}
+	// A candidate can look complete after repeated-segment cleanup while
+	// covering far less speech than the earlier version, so compare the
+	// speaking time and words too. Only this path writes these segments.
+	if strings.TrimSpace(prior.TranscriptText) != "" {
+		var priorSegments []models.MediaSegment
+		if err := tx.SelectContext(ctx, &priorSegments, `
+			SELECT start_ms, end_ms, text FROM media_segments
+			WHERE item_type = 'audio' AND item_id = $1
+			ORDER BY ordinal`, audio.ID); err != nil {
+			return AudioCompletionOutcome{}, fmt.Errorf("load prior audio segments: %w", err)
+		}
+		retention := models.EvaluateSpeechRetention(prior.WordCount, priorSegments, audio.WordCount, segments)
+		if !retention.Accepted {
+			return rejectAudioReplacementTx(ctx, tx, lease, audio.ID, retention.Reason)
+		}
 	}
 
 	// A live formatter or automatic title job may still hold the previous
 	// words. Retire its claim before publishing the new source, so its late
 	// writes fail and the unique active-job index admits a fresh derivative.
 	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.job_control','cancel',true)`); err != nil {
-		return false, err
+		return AudioCompletionOutcome{}, err
 	}
 	if err := revokeSourceJobs(ctx, tx, "audio_transcriptions",
 		`resource_id=$1 AND job_type IN ('audio_transcript_formatting','audio_summary')`,
 		"Transcript was replaced.", audio.ID); err != nil {
-		return false, fmt.Errorf("retire previous transcript jobs: %w", err)
+		return AudioCompletionOutcome{}, fmt.Errorf("retire previous transcript jobs: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.job_control','',true)`); err != nil {
-		return false, err
+		return AudioCompletionOutcome{}, err
 	}
 
 	result, err := tx.ExecContext(ctx, `
@@ -270,6 +363,14 @@ func (db *DB) CompleteAudioTranscriptionWithSegmentsWithLease(
 			formatted_transcript_text = $13, formatting_status = $14,
 			formatting_model = $15, formatting_version = $16,
 			formatting_error_message = $17,
+			summary_text = '',
+			key_points = '[]'::jsonb,
+			action_items = '[]'::jsonb,
+			decisions = '[]'::jsonb,
+			summary_model = '',
+			summary_status = 'none',
+			summary_evidence = '{}'::jsonb,
+			summary_error_message = '',
 			source_revision = source_revision + 1
 		WHERE id = $1 AND status IN ('pending', 'processing')`,
 		audio.ID,
@@ -291,22 +392,24 @@ func (db *DB) CompleteAudioTranscriptionWithSegmentsWithLease(
 		audio.FormattingError,
 	)
 	if err != nil {
-		return false, fmt.Errorf("complete audio transcription: %w", err)
+		// A lease that expired while revocation retried trips the 061
+		// fence; report it as a lost lease, not a save failure.
+		return AudioCompletionOutcome{}, fmt.Errorf("complete audio transcription: %w", failureWriteError(err))
 	}
 	rows, err := result.RowsAffected()
 	if err != nil {
-		return false, fmt.Errorf("inspect audio completion: %w", err)
+		return AudioCompletionOutcome{}, fmt.Errorf("inspect audio completion: %w", err)
 	}
 	if rows == 0 {
-		return false, nil
+		return AudioCompletionOutcome{}, nil
 	}
 	if err := replaceMediaSegmentsTx(ctx, tx, "audio", audio.ID, segments); err != nil {
-		return false, err
+		return AudioCompletionOutcome{}, failureWriteError(err)
 	}
 	if audio.FormattingStatus == "pending" {
 		payload, err := marshalAudioTranscriptFormattingPayload(audio.ID)
 		if err != nil {
-			return false, err
+			return AudioCompletionOutcome{}, err
 		}
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO background_jobs (job_type, resource_id, payload, priority)
@@ -316,14 +419,14 @@ func (db *DB) CompleteAudioTranscriptionWithSegmentsWithLease(
 			DO UPDATE SET payload = EXCLUDED.payload, priority = EXCLUDED.priority, updated_at = NOW()
 			WHERE background_jobs.status = 'queued'`, audio.ID, payload, PriorityAudioTranscriptFormatting)
 		if err != nil {
-			return false, fmt.Errorf("queue transcript formatting: %w", err)
+			return AudioCompletionOutcome{}, fmt.Errorf("queue transcript formatting: %w", err)
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM transcript_chat_sessions WHERE item_type='audio' AND item_id=$1`, audio.ID); err != nil {
-		return false, err
+		return AudioCompletionOutcome{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM audio_chunk_checkpoints WHERE audio_id=$1`, audio.ID); err != nil {
-		return false, err
+		return AudioCompletionOutcome{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `
  WITH ready AS (UPDATE audio_transcriptions SET waveform_status='pending'
@@ -332,11 +435,11 @@ func (db *DB) CompleteAudioTranscriptionWithSegmentsWithLease(
  INSERT INTO background_jobs(job_type,resource_id,priority,max_attempts)
  SELECT 'audio_waveform',id,5,3 FROM ready
  ON CONFLICT(job_type,resource_id) WHERE status IN ('queued','running') DO NOTHING`, audio.ID); err != nil {
-		return false, err
+		return AudioCompletionOutcome{}, err
 	}
 	if os.Getenv("AUTOMATIC_AUDIO_ENRICHMENT_ENABLED") == "true" {
 		if _, err := tx.ExecContext(ctx, `UPDATE audio_transcriptions a SET summary_status='pending' WHERE a.id=$1 AND COALESCE((SELECT automatic_summaries FROM processing_preferences p WHERE p.user_id=a.user_id),true)`, audio.ID); err != nil {
-			return false, err
+			return AudioCompletionOutcome{}, err
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO background_jobs(job_type,resource_id,payload)
  SELECT 'audio_summary', a.id, jsonb_build_object('audio_id',a.id,'length','medium','content_type',a.content_type,'automatic',true,'title_source',CASE WHEN a.title_manually_set THEN '' ELSE a.original_name END,'title_only',NOT COALESCE(p.automatic_summaries,true))
@@ -344,16 +447,91 @@ func (db *DB) CompleteAudioTranscriptionWithSegmentsWithLease(
  WHERE a.id=$1
  ON CONFLICT (job_type,resource_id) WHERE status IN ('queued','running') DO UPDATE SET payload=EXCLUDED.payload WHERE background_jobs.status='queued'`, audio.ID)
 		if err != nil {
-			return false, err
+			return AudioCompletionOutcome{}, err
 		}
 	}
+	var committed models.AudioTranscription
+	if err := tx.GetContext(ctx, &committed, `SELECT `+audioTranscriptionSelectColumns+` FROM audio_transcriptions WHERE id = $1`, audio.ID); err != nil {
+		return AudioCompletionOutcome{}, fmt.Errorf("reload committed audio transcription: %w", err)
+	}
 	if err := completeJobLeaseTx(ctx, tx, lease); err != nil {
-		return false, err
+		return AudioCompletionOutcome{}, err
 	}
 	if err := tx.Commit(); err != nil {
-		return false, fmt.Errorf("commit audio completion: %w", err)
+		return AudioCompletionOutcome{}, fmt.Errorf("commit audio completion: %w", err)
 	}
-	return true, nil
+	return AudioCompletionOutcome{Published: true, Audio: &committed}, nil
+}
+
+// settleFormattingAfterFailedAttempt ends a layout that was waiting when the
+// attempt began. The formatter only works on completed recordings, so after a
+// failed, stopped or rejected attempt nothing would finish it and the page
+// would keep showing formatting in progress. Keep an existing layout of the
+// kept transcript; otherwise offer layout again later.
+const settleFormattingAfterFailedAttempt = `formatting_status = CASE
+		WHEN formatting_status IN ('pending', 'processing') THEN
+			CASE WHEN btrim(COALESCE(formatted_transcript_text, ''), E' \t\n\r') <> '' THEN 'completed' ELSE 'none' END
+		ELSE formatting_status
+	END`
+
+// RejectAudioReplacementWithLease closes a retry whose candidate the worker
+// could not use (for example, no usable speech or a failed quality check)
+// while keeping the earlier transcript and its derivatives intact. It only
+// applies when an earlier usable transcript exists: otherwise it returns an
+// empty outcome and the caller reports an ordinary failure.
+func (db *DB) RejectAudioReplacementWithLease(ctx context.Context, lease JobLease, audioID, reason string) (AudioCompletionOutcome, error) {
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		return AudioCompletionOutcome{}, fmt.Errorf("begin audio replacement rejection: %w", err)
+	}
+	defer tx.Rollback()
+	lease.Token, err = lockJobLeaseTx(ctx, tx, lease, "audio_transcription", audioID)
+	if err != nil {
+		return AudioCompletionOutcome{}, err
+	}
+	return rejectAudioReplacementTx(ctx, tx, lease, audioID, reason)
+}
+
+// rejectAudioReplacementTx keeps the earlier transcript, records why the new
+// attempt was not used, clears that attempt's checkpoints and closes its
+// claim. The status stays failed so the CLI and API report the attempt as
+// unsuccessful; readers use HasUsableTranscript to keep the earlier words
+// usable. The caller must already hold the transcription job lease.
+func rejectAudioReplacementTx(ctx context.Context, tx *sqlx.Tx, lease JobLease, audioID, reason string) (AudioCompletionOutcome, error) {
+	var retained models.AudioTranscription
+	err := tx.GetContext(ctx, &retained, `
+		UPDATE audio_transcriptions
+		SET status = 'failed',
+			processing_stage = 'failed',
+			processing_progress = 100,
+			error_message = $2,
+			`+settleFormattingAfterFailedAttempt+`
+		WHERE id = $1 AND status IN ('pending', 'processing')
+		  AND btrim(transcript_text, E' \t\n\r') <> ''
+		RETURNING `+audioTranscriptionSelectColumns, audioID, reason)
+	if errors.Is(err, sql.ErrNoRows) {
+		return AudioCompletionOutcome{}, nil
+	}
+	if err != nil {
+		return AudioCompletionOutcome{}, fmt.Errorf("reject replacement audio transcription: %w", failureWriteError(err))
+	}
+	// Clear checkpoints from the rejected attempt so a future retry does
+	// not replay the same regressed chunks.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM audio_chunk_checkpoints WHERE audio_id = $1`, audioID); err != nil {
+		return AudioCompletionOutcome{}, fmt.Errorf("clear rejected audio checkpoints: %w", err)
+	}
+	if err := closeFailedClaim(ctx, tx, lease, reason); err != nil {
+		return AudioCompletionOutcome{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return AudioCompletionOutcome{}, fmt.Errorf("commit rejected replacement audio transcription: %w", err)
+	}
+	return AudioCompletionOutcome{
+		Published:       false,
+		Rejected:        true,
+		RejectionReason: reason,
+		Audio:           &retained,
+	}, nil
 }
 
 // FailAudioTranscriptionAfterProcessingErrorWithLease atomically fails both the
@@ -394,8 +572,14 @@ func (db *DB) FailAudioTranscriptionAfterProcessingErrorWithLeaseSnapshot(
 	var snapshot models.AudioTranscription
 	err = tx.GetContext(ctx, &snapshot, `
 		UPDATE audio_transcriptions
-		SET status = 'failed', error_message = $2,
-			processing_stage = 'failed', processing_progress = 100
+		SET status = 'failed',
+			error_message = CASE
+				WHEN btrim(transcript_text, E' \t\n\r') <> '' AND POSITION('earlier transcript' IN LOWER($2)) = 0
+					THEN TRIM($2) || ' Your earlier transcript was kept.'
+				ELSE $2
+			END,
+			processing_stage = 'failed', processing_progress = 100,
+			`+settleFormattingAfterFailedAttempt+`
 		WHERE id = $1
 		  AND status IN ('pending', 'processing')
 		RETURNING `+audioTranscriptionSelectColumns, id, message)

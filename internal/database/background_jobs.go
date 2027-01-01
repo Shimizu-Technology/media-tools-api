@@ -88,6 +88,10 @@ func revokeDeletedJobs(ctx context.Context, tx *sqlx.Tx, source, predicate strin
 	return revokeSourceJobs(ctx, tx, source, predicate, "Resource was deleted.", args...)
 }
 
+// testHookAfterRevokeContention lets tests observe that revocation met a
+// locked job and released its savepoint before retrying. Nil in production.
+var testHookAfterRevokeContention func()
+
 // Stop, Delete and transcript replacement all need the same lock sequence.
 // Callers set the transaction-local control action and bind the source ID first.
 func revokeSourceJobs(ctx context.Context, tx *sqlx.Tx, source, predicate, message string, args ...any) error {
@@ -128,6 +132,9 @@ func revokeSourceJobs(ctx context.Context, tx *sqlx.Tx, source, predicate, messa
 		}
 		if _, err := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT revoke_jobs"); err != nil {
 			return err
+		}
+		if hook := testHookAfterRevokeContention; hook != nil {
+			hook()
 		}
 		jobs = nil
 		select {
@@ -852,7 +859,13 @@ func failJobResource(ctx context.Context, tx *sqlx.Tx, kind, id, message string)
 		var at models.AudioTranscription
 		err := tx.GetContext(ctx, &at, `
 			UPDATE audio_transcriptions
-			SET status='failed', processing_stage=$3, processing_progress=100, error_message=$2
+			SET status='failed', processing_stage=$3, processing_progress=100,
+				`+settleFormattingAfterFailedAttempt+`,
+				error_message=CASE
+					WHEN btrim(transcript_text, E' \t\n\r') <> '' AND $3 <> 'invalid_source' AND POSITION('earlier transcript' IN LOWER($2)) = 0
+						THEN TRIM($2) || ' Your earlier transcript was kept.'
+					ELSE $2
+				END
 			WHERE id=$1 AND status IN ('pending','processing')
 			RETURNING `+audioTranscriptionSelectColumns, id, message, stage)
 		if errors.Is(err, sql.ErrNoRows) {

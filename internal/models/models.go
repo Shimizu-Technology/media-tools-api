@@ -334,6 +334,7 @@ type AudioTranscription struct {
 	SummaryErrorMessage string              `json:"summary_error_message,omitempty" db:"summary_error_message"`
 	UserID              *string             `json:"user_id,omitempty" db:"user_id"`
 	APIKeyID            *string             `json:"api_key_id,omitempty" db:"api_key_id"`
+	SourceRevision      int64               `json:"source_revision,omitempty" db:"source_revision"`
 	CreatedAt           time.Time           `json:"created_at" db:"created_at"`
 	SearchVector        string              `json:"-" db:"search_vector"`
 }

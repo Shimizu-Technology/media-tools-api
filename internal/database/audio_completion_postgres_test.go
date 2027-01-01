@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -35,8 +36,15 @@ func openPostgresIntegrationDB(t *testing.T) *DB {
 
 func insertTestAudio(t *testing.T, db *DB, status string) string {
 	t.Helper()
+	return insertTestAudioCtx(context.Background(), t, db, status)
+}
+
+// insertTestAudioCtx inserts the fixture under the caller's deadline. Cleanup
+// keeps its own bounded context so it still runs after that deadline expires.
+func insertTestAudioCtx(ctx context.Context, t *testing.T, db *DB, status string) string {
+	t.Helper()
 	var id string
-	err := db.QueryRowContext(context.Background(), `
+	err := db.QueryRowContext(ctx, `
 		INSERT INTO audio_transcriptions (filename, original_name, status)
 		VALUES ($1, $2, $3)
 		RETURNING id`, uuid.NewString()+".m4a", "integration-test.m4a", status).Scan(&id)
@@ -48,8 +56,10 @@ func insertTestAudio(t *testing.T, db *DB, status string) string {
 			`DELETE FROM background_jobs WHERE resource_id = $1`,
 			`DELETE FROM audio_transcriptions WHERE id = $1`,
 		}
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
 		for _, query := range cleanupQueries {
-			if _, err := db.ExecContext(context.Background(), query, id); err != nil {
+			if _, err := db.ExecContext(cleanupCtx, query, id); err != nil {
 				t.Errorf("clean up audio integration fixture: %v", err)
 			}
 		}

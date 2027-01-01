@@ -55,7 +55,13 @@ describe('item attention', () => {
     expect(itemAttention({ ...base, item_type: 'youtube', status: 'pending', summary_status: '', word_count: 0 })?.label).toBe('Getting transcript');
   });
   it('flags failures', () => {
-    expect(itemAttention({ ...base, status: 'failed' })).toEqual({ kind: 'failed', label: 'Transcription failed' });
+    expect(itemAttention({ ...base, status: 'failed', word_count: 0 })).toEqual({ kind: 'failed', label: 'Transcription failed' });
+    // A retry that failed after an earlier transcript was kept says so (#150).
+    expect(itemAttention({ ...base, status: 'failed', word_count: 42 })).toEqual({ kind: 'failed', label: 'Earlier transcript kept' });
+    // Collection rows have no word count; the kept version's coverage decides.
+    const coverage = { is_partial: false, missing_ranges: [], missing_count: 0 };
+    expect(itemAttention({ ...base, status: 'failed', word_count: 0, coverage: { ...coverage, status: 'complete' } })).toEqual({ kind: 'failed', label: 'Earlier transcript kept' });
+    expect(itemAttention({ ...base, status: 'failed', word_count: 0, coverage: { ...coverage, status: 'unknown' } })).toEqual({ kind: 'failed', label: 'Transcription failed' });
   });
 });
 

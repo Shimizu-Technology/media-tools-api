@@ -14,6 +14,7 @@ export type PartialAwareItem = {
   quality_warning?: string;
   omitted_ranges?: OmittedAudioRange[];
   coverage?: TranscriptCoverage;
+  transcript_text?: string;
 };
 
 export type AudioPlaybackState = 'loading' | 'ready' | 'unavailable';
@@ -82,7 +83,9 @@ export function getPartialCoverage(item: PartialAwareItem | null | undefined): T
   const missingRanges = normalizeRanges(item.omitted_ranges);
   const warning = item.quality_warning?.trim() || '';
   const isPartial = Boolean(warning || missingRanges.length > 0);
-  if (!isPartial && item.status !== 'completed') {
+  // A failed retry that kept earlier words reports that version's coverage (#150).
+  const keptEarlierWords = item.status === 'failed' && Boolean(item.transcript_text?.trim());
+  if (!isPartial && item.status !== 'completed' && !keptEarlierWords) {
     return {
       status: 'unknown',
       is_partial: false,
@@ -120,6 +123,16 @@ type ExistingResultCandidate = Partial<Pick<
 >> & { summary_status?: string; excerpt?: string };
 
 /**
+ * Mirrors the API rule for new questions about a recording: a completed
+ * recording, or one whose latest retry failed, stopped or was rejected while
+ * its earlier transcript was kept (#150). An active retry stays read-only.
+ */
+export function canAskAboutAudio(audio: Pick<AudioTranscription, 'status' | 'transcript_text'> | null | undefined): boolean {
+  if (!audio?.transcript_text?.trim()) return false;
+  return audio.status === 'completed' || audio.status === 'failed';
+}
+
+/**
  * True when an audio item already has saved transcript or summary content that
  * a destructive one-tap retry would overwrite before safe replacement ships.
  */
@@ -147,20 +160,16 @@ export function canQuickRetryLibraryAudio(item: LibraryItem | null | undefined):
 }
 
 /**
- * Evaluates whether an audio recording can safely be retried in one tap.
- * Any partial item or recording with existing transcript/summary results is
- * blocked until safe replacement (#150/#151) lands, so existing work is never lost.
+ * Evaluates whether an audio recording can safely be retried.
+ * Safe replacement (#150) preserves the earlier transcript, evidence, summary
+ * and conversation until a replacement with equal or better coverage is
+ * verified, so partial and completed recordings with saved audio can be
+ * retried directly.
  */
 export function evaluateAudioRetry(audio: AudioTranscription | null | undefined): { allowed: boolean; reason?: string } {
   if (!audio) return { allowed: false };
   if (audio.status === 'pending' || audio.status === 'processing') {
     return { allowed: false, reason: 'Transcription is already in progress.' };
-  }
-  if (isPartialItem(audio) || hasExistingAudioResults(audio)) {
-    return {
-      allowed: false,
-      reason: 'Retry is off because it could replace your transcript, summary and conversation.',
-    };
   }
   if (audio.summary_status === 'pending' || audio.summary_status === 'processing') {
     return {
@@ -190,7 +199,7 @@ export function evaluateAudioRetry(audio: AudioTranscription | null | undefined)
  */
 export function canFetchAudioPlaybackUrl(audio: AudioTranscription | null | undefined): boolean {
   if (!audio) return false;
-  if (audio.status === 'pending') return false;
+  if (audio.status === 'pending' && !hasExistingAudioResults(audio)) return false;
   if (audio.audio_s3_status === 'pending' || audio.audio_s3_status === 'not_configured' || audio.audio_s3_status === 'failed') {
     return false;
   }
@@ -219,7 +228,10 @@ export function resolveAudioPlaybackState({
     return 'unavailable';
   }
   const activeRecording = audio.status === 'pending' || audio.status === 'processing';
-  if (audio.status === 'pending' || (activeRecording && audio.audio_s3_status === 'pending')) {
+  // A queued retry that kept an earlier transcript plays like any saved
+  // recording. A first upload still waits for its audio.
+  const firstPending = audio.status === 'pending' && !hasExistingAudioResults(audio);
+  if (firstPending || (activeRecording && audio.audio_s3_status === 'pending')) {
     return 'loading';
   }
   if (!canFetchAudioPlaybackUrl(audio) && !currentAudioUrl) {

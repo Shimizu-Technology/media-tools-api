@@ -219,9 +219,13 @@ func (db *DB) CancelAudioTranscriptionForActor(ctx context.Context, id string, u
 	query := fmt.Sprintf(`
 		UPDATE audio_transcriptions
 		SET status = 'failed',
-			error_message = $4,
+			error_message = CASE
+				WHEN btrim(transcript_text, E' \t\n\r') <> '' THEN 'Processing was stopped. Your earlier transcript was kept.'
+				ELSE $4
+			END,
 			processing_stage = 'failed',
-			processing_progress = 100
+			processing_progress = 100,
+			`+settleFormattingAfterFailedAttempt+`
 		WHERE id = $1
 		  AND status IN ('pending', 'processing')
 		  AND (($2::uuid IS NOT NULL AND user_id = $2)

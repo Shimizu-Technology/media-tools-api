@@ -1675,6 +1675,10 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 	if at.Status == "completed" || at.Status == "failed" {
 		return nil
 	}
+	// Remember whether a retry started with earlier words. Only this
+	// attempt's own publication can replace them, so this snapshot stays
+	// valid even if a later read fails.
+	startedWithEarlierTranscript := strings.TrimSpace(at.TranscriptText) != ""
 
 	attempt := p.startTiming(job, at.ID, diagnostics.AttemptTranscription, at.RetryCount+1)
 	stages := diagnostics.NewUnknownStageBreakdown()
@@ -2001,6 +2005,28 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 	if err == nil && latest.Status == "failed" {
 		return errAudioStopped
 	}
+	// rejectReplacement keeps the earlier transcript without sending a
+	// webhook. The database decides under the job lease whether earlier words
+	// exist, so a failed read above cannot turn a rejection into a failure
+	// notice. It reports handled=false only for a first attempt with no
+	// earlier words, which still fails and notifies as before.
+	rejectReplacement := func(reason string) (bool, error) {
+		outcome, err := p.db.RejectAudioReplacementWithLease(ctx, lease, at.ID, reason)
+		stages.Save = diagnostics.ObservedDuration(time.Since(saveStart))
+		if err != nil {
+			return true, p.handleAudioSaveError(ctx, job, at.ID, workspace.hasSharedLocalSource(), err)
+		}
+		if !outcome.Rejected {
+			if startedWithEarlierTranscript {
+				// The earlier words exist, so the row left the active
+				// state: Stop or Delete won. Publish nothing.
+				return true, errAudioStopped
+			}
+			return false, nil
+		}
+		p.finishRejectedAudioReplacement(job, attempt, stages, metrics, at.ID, outcome.RejectionReason, &published)
+		return true, nil
+	}
 	stitchedText, stitchedSegments, stitchedRemovedSegments := sanitizeStitchedTranscription(transcriptText, transcriptionSegments)
 	if stitchedRemovedSegments > 0 {
 		log.Printf("🧹 Audio job %s removed %d repeated Whisper segment(s) after stitching", at.ID, stitchedRemovedSegments)
@@ -2021,11 +2047,17 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 	// instead of seeing a misleading "completed" state that cannot be chatted with.
 	if strings.TrimSpace(at.TranscriptText) == "" || at.WordCount == 0 {
 		currentStage = "quality"
+		if handled, err := rejectReplacement(models.EmptyReplacementReason); handled {
+			return err
+		}
 		return newPublicAudioError(emptyTranscriptionErrorMessage(len(omittedRanges)))
 	}
 
 	if qualityErr := validateTranscriptionQuality(at.TranscriptText, at.Duration, transcriptionSegments); qualityErr != nil {
 		currentStage = "quality"
+		if handled, err := rejectReplacement(models.QualityRejectedReplacementReason(qualityErr.Error())); handled {
+			return err
+		}
 		return newPublicAudioError("Transcription quality check failed: " + qualityErr.Error() + ". The original recording was saved, so you can re-transcribe it from the same audio.")
 	}
 
@@ -2057,12 +2089,16 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 		})
 	}
 	metrics.SegmentCount = diagnostics.IntPtr(len(segments))
-	updated, err := p.db.CompleteAudioTranscriptionWithSegmentsWithLease(ctx, lease, at, segments)
+	outcome, err := p.db.CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome(ctx, lease, at, segments)
 	stages.Save = diagnostics.ObservedDuration(time.Since(saveStart))
 	if err != nil {
 		return p.handleAudioSaveError(ctx, job, at.ID, workspace.hasSharedLocalSource(), err)
 	}
-	if !updated {
+	if outcome.Rejected {
+		p.finishRejectedAudioReplacement(job, attempt, stages, metrics, at.ID, outcome.RejectionReason, &published)
+		return nil
+	}
+	if !outcome.Published {
 		return errAudioStopped
 	}
 	job.markClosed()
@@ -2076,7 +2112,11 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 	// optional summary) inside the same database transaction. Wake workers
 	// without calling Submit so a concurrent delete cannot be undone.
 	p.Wake()
-	p.NotifyWebhook("audio.completed", at.UserID, at.APIKeyID, at)
+	committed := at
+	if outcome.Audio != nil {
+		committed = outcome.Audio
+	}
+	p.NotifyWebhook("audio.completed", committed.UserID, committed.APIKeyID, committed)
 	if workspace.hasSharedLocalSource() {
 		postCommit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		p.cleanupTerminalLocalAudioSource(postCommit, at.ID, job.QueueID)
@@ -3346,4 +3386,30 @@ func isLocalizedRecordingName(base string) bool {
 	}
 	parts := localizedRecordingName.FindStringSubmatch(base)
 	return parts != nil && len(recordingNameWord.FindAllString(parts[1], -1)) <= 3
+}
+
+// finishRejectedAudioReplacement records a retry whose candidate was not used
+// because an earlier transcript was kept. Only committed replacements send
+// completion notices, and a rejected candidate is not a new failure of the
+// recording, so no webhook is sent. The local source stays so the user can
+// retry again later.
+func (p *Pool) finishRejectedAudioReplacement(
+	job Job,
+	attempt diagnostics.Attempt,
+	stages diagnostics.StageBreakdown,
+	metrics diagnostics.AttemptMetrics,
+	audioID, reason string,
+	published *bool,
+) {
+	job.markClosed()
+	*published = true
+	attempt.Finish(diagnostics.AttemptUpdate{
+		Stages:        stages,
+		HasStages:     true,
+		Metrics:       metrics,
+		Readable:      false,
+		Outcome:       diagnostics.OutcomeFailed,
+		ErrorCategory: diagnostics.ErrorQualityRejected,
+	})
+	log.Printf("⚠️  Audio replacement rejected for %s (prior transcript kept): %s", audioID, reason)
 }

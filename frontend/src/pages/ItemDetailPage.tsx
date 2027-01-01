@@ -41,7 +41,7 @@ import { formatClock, formatDuration, formatItemDate, pluralize } from '../lib/f
 import { notifyLibraryActivityChanged } from '../lib/libraryActivityEvents';
 import { clearLibraryPageCache } from '../lib/libraryPageCache';
 import { addVideoLink } from '../lib/mediaUpload';
-import { canFetchAudioPlaybackUrl, evaluateAudioRetry, getPartialCoverage, resolveAudioPlaybackState, type AudioPlaybackState } from '../lib/partialCoverage';
+import { canAskAboutAudio, canFetchAudioPlaybackUrl, evaluateAudioRetry, getPartialCoverage, resolveAudioPlaybackState, type AudioPlaybackState } from '../lib/partialCoverage';
 import { parseKeyPoints } from '../lib/summaries';
 import { activeSegmentId } from '../lib/waveform';
 import { useAIProcessingConsent } from '../contexts/useAIProcessingConsent';
@@ -182,9 +182,13 @@ function ItemDetail({ itemType, itemId }: { itemType?: string; itemId?: string }
   const partialCoverage = useMemo(() => (audio ? getPartialCoverage(audio) : null), [audio]);
   const audioRetry = useMemo(() => evaluateAudioRetry(audio), [audio]);
   const complete = status === 'completed';
-  const canRead = complete || Boolean(audio?.transcript_text);
-  // A successful retry replaces the segments and removes the old chat.
-  const contentKey = `${type}:${itemId}:${complete}`;
+  const hasRetainedTranscript = Boolean(audio?.transcript_text?.trim());
+  const canRead = complete || hasRetainedTranscript;
+  const canAsk = type === 'audio' ? canAskAboutAudio(audio) : complete;
+  // Keep segments and conversation mounted (with any unsent draft intact)
+  // while a retry runs or if a replacement is rejected. Only reload once an
+  // accepted replacement advances source_revision.
+  const contentKey = type === 'audio' ? `${type}:${itemId}:${audio?.source_revision ?? 0}` : `${type}:${itemId}:${complete}`;
 
   useEffect(() => {
     if (complete && type === 'transcript') void loadVideoSummary();
@@ -430,6 +434,19 @@ function ItemDetail({ itemType, itemId }: { itemType?: string; itemId?: string }
     notifyLibraryActivityChanged();
   });
 
+  const retryAudio = () => void run('retry', async () => {
+    if (!audio) return;
+    setItem(await retryAudioTranscription(audio.id));
+    notifyLibraryActivityChanged();
+  }, { ai: true });
+
+  // The menu retry runs on a finished recording without the inline notes, so
+  // it says what a used retry replaces before starting (#150).
+  const confirmRetryAudio = () => {
+    if (!window.confirm('Retry transcription? Your current transcript stays readable while it runs. Media Tools checks the new attempt and keeps your current transcript if it finds speech missing, though the check can miss some gaps. If the new version is used, its summary and conversation start fresh.')) return;
+    retryAudio();
+  };
+
   const formatTranscript = () => void run('format', async () => {
     if (audio) setItem(await formatAudioTranscript(audio.id));
   }, { ai: true });
@@ -446,6 +463,7 @@ function ItemDetail({ itemType, itemId }: { itemType?: string; itemId?: string }
     ...(audio && complete && (audio.formatting_status === 'none' || audio.formatting_status === 'failed' || audio.formatting_status === 'skipped')
       ? [{ label: 'Tidy into paragraphs', icon: <AlignLeft />, onSelect: formatTranscript }]
       : []),
+    ...(audio && complete && audioRetry.allowed ? [{ label: 'Retry transcription', icon: <RefreshCw />, onSelect: confirmRetryAudio }] : []),
     ...(audio && isActive(status) ? [{ label: 'Stop processing', icon: <Square />, onSelect: stopProcessing }] : []),
     { label: preferences.archived ? 'Move out of archive' : 'Archive', icon: <Archive />, onSelect: () => void savePreferences({ archived: !preferences.archived }) },
     { kind: 'separator' },
@@ -501,13 +519,14 @@ function ItemDetail({ itemType, itemId }: { itemType?: string; itemId?: string }
         {message && <div className="mt-4"><Notice tone="success">{message}</Notice></div>}
         {error && dialog !== 'summarize' && dialog !== 'rename' && dialog !== 'export' && <div className="mt-4"><Notice tone="error">{error}</Notice></div>}
 
-        {isActive(status) && <ProgressNote label={view.progressLabel} progress={view.progress} onStop={audio ? stopProcessing : undefined} stopping={busy === 'cancel'} />}
+        {isActive(status) && <ProgressNote label={view.progressLabel} progress={view.progress} hasRetainedTranscript={hasRetainedTranscript} onStop={audio ? stopProcessing : undefined} stopping={busy === 'cancel'} />}
 
         {status === 'failed' && (
           <FailedNote
             type={type}
             message={view.errorMessage}
             retryReason={type === 'audio' && !audioRetry.allowed ? audioRetry.reason : undefined}
+            hasRetainedTranscript={hasRetainedTranscript}
             busy={busy === 'retry'}
             onRetry={type === 'pdf' || (type === 'audio' && !audioRetry.allowed) ? undefined : () => void run('retry', async () => {
               if (type === 'audio') {
@@ -528,6 +547,8 @@ function ItemDetail({ itemType, itemId }: { itemType?: string; itemId?: string }
             playbackState={audioPlaybackState}
             onSeekRange={seekAudioRange}
             retryReason={status === 'failed' ? undefined : audioRetry.reason}
+            onRetry={status === 'completed' && audioRetry.allowed ? retryAudio : undefined}
+            retryBusy={busy === 'retry'}
           />
         )}
 
@@ -575,18 +596,18 @@ function ItemDetail({ itemType, itemId }: { itemType?: string; itemId?: string }
           {/* Wide windows: the conversation sits beside the reading column. */}
           <aside className="hidden xl:block" aria-labelledby="ask-heading">
             <div className="sticky top-8 flex h-[calc(100dvh-4rem)] flex-col rounded-lg bg-surface p-4">
-              <h2 id="ask-heading" className="mb-3 text-heading">{complete ? 'Ask' : 'Conversation'}</h2>
-              <ChatPanel key={contentKey} itemId={item.id} itemType={type} placeholder={askPlaceholder} onCitationClick={openCitation} fill readOnly={!complete} />
+              <h2 id="ask-heading" className="mb-3 text-heading">{canAsk ? 'Ask' : 'Conversation'}</h2>
+              <ChatPanel key={contentKey} itemId={item.id} itemType={type} placeholder={askPlaceholder} onCitationClick={openCitation} fill readOnly={!canAsk} />
             </div>
           </aside>
           {/* Otherwise one button at the thumb opens it. */}
           <div className="pointer-events-none fixed inset-x-0 bottom-0 z-20 px-4 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:left-[var(--sidebar-width)] md:px-8 xl:hidden" data-app-chrome>
             <button type="button" onClick={() => setActiveDialog('ask')} className="pressable pointer-events-auto mx-auto flex min-h-[3.25rem] w-full max-w-3xl items-center justify-center gap-2 rounded-full bg-accent-fill text-body font-semibold text-on-accent shadow-overlay">
-              <Sparkles className="h-[18px] w-[18px]" aria-hidden="true" />{complete ? 'Ask about this' : 'View conversation'}
+              <Sparkles className="h-[18px] w-[18px]" aria-hidden="true" />{canAsk ? 'Ask about this' : 'View conversation'}
             </button>
           </div>
-          <Dialog open={dialog === 'ask'} onClose={() => setActiveDialog(null)} title={complete ? 'Ask' : 'Conversation'} size="lg">
-            <div className="flex h-[min(70dvh,640px)] flex-col"><ChatPanel key={contentKey} itemId={item.id} itemType={type} placeholder={askPlaceholder} onCitationClick={(citation) => { setActiveDialog(null); openCitation(citation); }} autoFocus fill readOnly={!complete} /></div>
+          <Dialog open={dialog === 'ask'} onClose={() => setActiveDialog(null)} title={canAsk ? 'Ask' : 'Conversation'} size="lg">
+            <div className="flex h-[min(70dvh,640px)] flex-col"><ChatPanel key={contentKey} itemId={item.id} itemType={type} placeholder={askPlaceholder} onCitationClick={(citation) => { setActiveDialog(null); openCitation(citation); }} autoFocus fill readOnly={!canAsk} /></div>
           </Dialog>
         </>
       )}
@@ -608,36 +629,48 @@ function BackLink({ label, onBack }: { label: string; onBack: () => void }) {
   );
 }
 
-function ProgressNote({ label, progress, onStop, stopping }: { label: string; progress: number; onStop?: () => void; stopping: boolean }) {
+function ProgressNote({ label, progress, hasRetainedTranscript = false, onStop, stopping }: { label: string; progress: number; hasRetainedTranscript?: boolean; onStop?: () => void; stopping: boolean }) {
   return (
     <div className="mt-6" role="status" aria-live="polite">
       <p className="flex items-center gap-2 text-body font-medium"><Loader2 className="h-4 w-4 animate-spin text-text-secondary" aria-hidden="true" />{label}{progress > 0 && <span className="text-text-secondary tabular">{progress}%</span>}</p>
       {progress > 0 && <div className="mt-3 h-1 overflow-hidden rounded-full bg-separator"><div className="h-full rounded-full bg-accent-fill transition-[width] duration-500" style={{ width: `${Math.min(progress, 100)}%` }} /></div>}
-      <p className="mt-2 text-callout text-text-secondary">This keeps going if you leave. The transcript and summary appear here by themselves.</p>
+      <p className="mt-2 text-callout text-text-secondary">
+        {hasRetainedTranscript
+          ? 'Retrying in the background. Your earlier transcript, summary and conversation stay readable below until the new version passes its checks. If the new version is used, its summary and conversation start fresh.'
+          : 'This keeps going if you leave. The transcript and summary appear here by themselves.'}
+      </p>
       {onStop && <Button variant="plain" className="-ml-4 mt-1" onClick={onStop} busy={stopping}>Stop processing</Button>}
     </div>
   );
 }
 
-function FailedNote({ type, message, retryReason, busy, onRetry, onDelete }: {
+function FailedNote({ type, message, retryReason, hasRetainedTranscript = false, busy, onRetry, onDelete }: {
   type: ItemDetailType;
   message: string;
   retryReason?: string;
+  hasRetainedTranscript?: boolean;
   busy: boolean;
   onRetry?: () => void;
   onDelete: () => void;
 }) {
+  const heading = type === 'audio'
+    ? (hasRetainedTranscript ? 'Earlier transcript kept' : 'Transcription failed')
+    : type === 'transcript'
+      ? 'The transcript could not be fetched'
+      : 'This PDF could not be read';
   const copy = type === 'audio'
-    ? (retryReason || 'The recording is saved, so trying again does not need the file.')
+    ? (retryReason || (hasRetainedTranscript
+      ? 'Your earlier transcript, summary and conversation are still readable below. You can try again without re-uploading. If a new version is used, its summary and conversation start fresh.'
+      : 'The recording is saved, so trying again does not need the file.'))
     : type === 'transcript'
       ? 'Trying again starts a new attempt for the same link. This one stays until you delete it.'
       : 'A PDF cannot be retried from here. If it is a scan, it has no text to read; otherwise add the file again.';
   return (
     <div className="mt-4 rounded-lg bg-warning-surface p-4" role="alert">
-      <p className="flex items-start gap-2 text-body font-semibold"><AlertCircle className="mt-0.5 h-[18px] w-[18px] shrink-0 text-warning" aria-hidden="true" />{type === 'audio' ? 'Transcription failed' : type === 'transcript' ? 'The transcript could not be fetched' : 'This PDF could not be read'}</p>
-      {message && <p className="mt-1 text-callout">{message}</p>}
-      {/* Show the retry explanation whenever automatic retry is blocked, or the default copy when no server message is present. */}
-      {(type !== 'audio' || !message || Boolean(retryReason)) && <p className="mt-1 text-callout text-text-secondary">{copy}</p>}
+      <p className="flex items-start gap-2 text-body font-semibold"><AlertCircle className="mt-0.5 h-[18px] w-[18px] shrink-0 text-warning" aria-hidden="true" />{heading}</p>
+      {message && <p className="mt-1 break-words text-callout">{message}</p>}
+      {/* Show the retry explanation whenever automatic retry is blocked, a retained transcript is kept, or no server message is present. */}
+      {(type !== 'audio' || !message || Boolean(retryReason) || hasRetainedTranscript) && <p className="mt-1 text-callout text-text-secondary">{copy}</p>}
       <div className="mt-3 flex flex-wrap gap-2">
         {onRetry ? (
           <Button variant="primary" onClick={onRetry} busy={busy} icon={<RefreshCw className="h-4 w-4" />}>Try again</Button>
@@ -667,11 +700,15 @@ function PartialCoverageBanner({
   playbackState,
   onSeekRange,
   retryReason,
+  onRetry,
+  retryBusy = false,
 }: {
   coverage: NonNullable<ReturnType<typeof getPartialCoverage>>;
   playbackState: AudioPlaybackState;
   onSeekRange: (seconds: number) => void;
   retryReason?: string;
+  onRetry?: () => void;
+  retryBusy?: boolean;
 }) {
   const ranges = coverage.missing_ranges;
   const canSeek = playbackState === 'ready';
@@ -735,6 +772,16 @@ function PartialCoverageBanner({
         )}
         {retryReason && (
           <p className="mt-2 text-meta text-text-secondary">{retryReason}</p>
+        )}
+        {onRetry && (
+          <div className="mt-3 flex flex-wrap items-center gap-3">
+            <Button variant="primary" onClick={onRetry} busy={retryBusy} icon={<RefreshCw className="h-4 w-4" />}>
+              Retry transcription
+            </Button>
+            <p className="text-meta text-text-secondary">
+              Your current transcript stays readable while Media Tools retries. Media Tools checks the new attempt and keeps the earlier version if it finds speech missing, though the check can miss some gaps. If the new version is used, its summary and conversation start fresh.
+            </p>
+          </div>
         )}
       </Notice>
     </section>

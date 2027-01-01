@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { AudioTranscription, LibraryItem } from './api';
 import {
+  canAskAboutAudio,
   canFetchAudioPlaybackUrl,
   canQuickRetryLibraryAudio,
   canonicalTitleForItem,
@@ -143,12 +144,12 @@ describe('partialCoverage', () => {
     expect(isPartialItem({ id: '4', status: 'completed', omitted_ranges: [] })).toBe(false);
   });
 
-  it('blocks one-tap retry for partial items and items with existing results, while keeping safe retries for ordinary failures', () => {
+  it('allows safe retry for partial and completed recordings while keeping safety guards for busy, invalid, and unavailable sources', () => {
     // Ordinary failed recording with no existing results -> safe to retry
     expect(evaluateAudioRetry(baseAudio)).toEqual({ allowed: true });
     expect(evaluateAudioRetry({ ...baseAudio, audio_s3_key: '', audio_s3_status: 'uploaded' }).allowed).toBe(false);
 
-    // Partial completed recording -> blocked
+    // Partial completed recording with saved audio -> allowed under #150 safe replacement
     const partialCompleted = evaluateAudioRetry({
       ...baseAudio,
       status: 'completed',
@@ -156,11 +157,9 @@ describe('partialCoverage', () => {
       word_count: 1,
       quality_warning: 'Omitted 0:30-0:45.',
     });
-    expect(partialCompleted.allowed).toBe(false);
-    expect(partialCompleted.reason).toContain('replace');
-    expect(partialCompleted.reason).not.toMatch(/re-?upload/i);
+    expect(partialCompleted).toEqual({ allowed: true });
 
-    // Partial failed recording with retained transcript -> blocked
+    // Partial failed recording with retained transcript -> allowed to try again
     const partialFailed = evaluateAudioRetry({
       ...baseAudio,
       status: 'failed',
@@ -168,8 +167,12 @@ describe('partialCoverage', () => {
       word_count: 3,
       omitted_ranges: [{ start: 30, end: 45 }],
     });
-    expect(partialFailed.allowed).toBe(false);
+    expect(partialFailed).toEqual({ allowed: true });
     expect(hasExistingAudioResults({ transcript_text: 'retained partial speech' })).toBe(true);
+
+    // Playback stays enabled during a pending retry when a prior transcript is retained
+    expect(canFetchAudioPlaybackUrl({ ...baseAudio, status: 'pending', transcript_text: '' })).toBe(false);
+    expect(canFetchAudioPlaybackUrl({ ...baseAudio, status: 'pending', transcript_text: 'retained speech' })).toBe(true);
 
     // Busy summary -> blocked with plain explanation
     const busySummary = evaluateAudioRetry({ ...baseAudio, summary_status: 'processing' });
@@ -250,6 +253,50 @@ describe('partialCoverage', () => {
         playbackFailed: true,
       }),
     ).toBe('unavailable');
+  });
+
+  it('plays a queued retry that kept an earlier transcript and still waits for a first upload', () => {
+    const retained = { ...baseAudio, status: 'pending' as const, transcript_text: 'Earlier verified words.', word_count: 3 };
+    expect(
+      resolveAudioPlaybackState({ audio: retained, currentAudioLoaded: true, currentAudioUrl: 'https://example.test/audio.m4a' }),
+    ).toBe('ready');
+    expect(
+      resolveAudioPlaybackState({ audio: retained, currentAudioLoaded: false, currentAudioUrl: '' }),
+    ).toBe('loading');
+    // A first upload with no earlier words keeps the loading state, even with a URL.
+    expect(
+      resolveAudioPlaybackState({
+        audio: { ...baseAudio, status: 'pending' },
+        currentAudioLoaded: true,
+        currentAudioUrl: 'https://example.test/audio.m4a',
+      }),
+    ).toBe('loading');
+    // Audio still uploading during processing stays loading.
+    expect(
+      resolveAudioPlaybackState({
+        audio: { ...retained, status: 'processing', audio_s3_status: 'pending' },
+        currentAudioLoaded: true,
+        currentAudioUrl: 'https://example.test/audio.m4a',
+      }),
+    ).toBe('loading');
+  });
+
+  it('reports the kept version coverage after a failed retry instead of unknown', () => {
+    const kept = { ...baseAudio, status: 'failed' as const, transcript_text: 'Earlier complete words.', word_count: 3 };
+    expect(getPartialCoverage(kept)?.status).toBe('complete');
+    expect(getPartialCoverage({ ...kept, omitted_ranges: [{ start: 45, end: 70, reason: 'silence' }] })?.status).toBe('partial');
+    expect(getPartialCoverage(baseAudio)?.status).toBe('unknown');
+  });
+
+  it('allows new questions on completed recordings and kept transcripts, not during an active retry', () => {
+    const words = { transcript_text: 'Earlier verified words.' };
+    expect(canAskAboutAudio({ status: 'completed', ...words })).toBe(true);
+    expect(canAskAboutAudio({ status: 'failed', ...words })).toBe(true);
+    expect(canAskAboutAudio({ status: 'pending', ...words })).toBe(false);
+    expect(canAskAboutAudio({ status: 'processing', ...words })).toBe(false);
+    expect(canAskAboutAudio({ status: 'failed', transcript_text: '   ' })).toBe(false);
+    expect(canAskAboutAudio({ status: 'completed', transcript_text: '' })).toBe(false);
+    expect(canAskAboutAudio(undefined)).toBe(false);
   });
 
   it('marks terminal pre-019 pending-storage recordings unavailable while retaining active loading states', () => {

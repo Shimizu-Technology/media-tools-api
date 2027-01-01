@@ -159,7 +159,7 @@ func (db *DB) GetCollectionItems(ctx context.Context, collectionID string, userI
 		item.ItemTitle = metadata.Title
 		item.ItemStatus = metadata.Status
 		if item.ItemType == "audio" {
-			item.ApplyAudioCoverage(metadata.QualityWarning, metadata.OmittedRanges)
+			item.ApplyAudioCoverage(metadata.QualityWarning, metadata.OmittedRanges, metadata.HasTranscript)
 		}
 		items = append(items, item)
 	}
@@ -302,6 +302,7 @@ type collectionItemMetadata struct {
 	Status         string          `db:"status"`
 	QualityWarning string          `db:"quality_warning"`
 	OmittedRanges  json.RawMessage `db:"omitted_ranges"`
+	HasTranscript  bool            `db:"has_transcript"`
 }
 
 type collectionItemContentRow struct {
@@ -381,7 +382,8 @@ func (db *DB) getOwnedCollectionItemMetadataBatch(ctx context.Context, items []m
 		if err := db.SelectContext(ctx, &rows, `
 			SELECT id, COALESCE(original_name, '') AS title, COALESCE(status, '') AS status,
 			       COALESCE(quality_warning, '') AS quality_warning,
-			       COALESCE(omitted_ranges, '[]'::jsonb) AS omitted_ranges
+			       COALESCE(omitted_ranges, '[]'::jsonb) AS omitted_ranges,
+			       btrim(COALESCE(transcript_text, ''), E' \t\n\r') <> '' AS has_transcript
 			FROM audio_transcriptions
 			WHERE id = ANY($1)
 			  AND (($2::uuid IS NOT NULL AND user_id = $2)
@@ -450,7 +452,8 @@ func (db *DB) getOwnedCollectionItemContentsBatch(ctx context.Context, items []m
 			SELECT id, COALESCE(original_name, '') AS title, COALESCE(transcript_text, '') AS text
 			FROM audio_transcriptions
 			WHERE id = ANY($1)
-			  AND status = 'completed'
+			  -- A failed or rejected retry keeps its earlier transcript usable (#150).
+			  AND (status = 'completed' OR (status = 'failed' AND btrim(transcript_text, E' \t\n\r') <> ''))
 			  AND (($2::uuid IS NOT NULL AND user_id = $2)
 			    OR ($3::uuid IS NOT NULL AND api_key_id = $3))`,
 			pq.Array(groupedIDs["audio"]), userID, apiKeyID,
