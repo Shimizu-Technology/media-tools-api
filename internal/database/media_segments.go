@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jmoiron/sqlx"
+	"github.com/lib/pq"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
 )
@@ -325,71 +326,63 @@ func (db *DB) ListMediaSegments(ctx context.Context, itemType, itemID string) ([
 	return segments, nil
 }
 
-// SearchMediaSegments returns the strongest full-text matches with one segment
-// of surrounding context on either side. If the query has no searchable terms,
-// it returns the opening evidence so the model still has grounded context.
-func (db *DB) SearchMediaSegments(ctx context.Context, itemType, itemID, query string, limit int) ([]models.MediaSegment, error) {
+// These fold the accents people type in names and places, so "Hagåtña" finds
+// "Hagatna". Punctuation that joins words becomes a space, because PostgreSQL
+// reads "opening.Carlos" as one host name. translate deletes the characters at
+// the end of foldFrom that have no partner: accents stored separately from
+// their letter.
+const (
+	foldFrom = "áàâäãåéèêëíìîïóòôöõúùûüñçÁÀÂÄÃÅÉÈÊËÍÌÎÏÓÒÔÖÕÚÙÛÜÑÇ/.-_" + "\u0300\u0301\u0302\u0303\u0308\u030a\u0327"
+	foldTo   = "aaaaaaeeeeiiiiooooouuuuncAAAAAAEEEEIIIIOOOOOUUUUNC    "
+)
+
+// MatchMediaSegments finds the passages of one item that contain any of the
+// terms, in any English form and without stop words. Each term is a list of
+// spellings that count as the same word. The result maps a passage ID to the
+// indexes of the terms in it. A word listed under two terms counts for the
+// first.
+//
+// The stored search_vector keeps exact word forms, which the library search
+// needs. Stemming 2,900 passages here takes about a tenth of a second and
+// avoids a second index.
+func (db *DB) MatchMediaSegments(ctx context.Context, itemType, itemID string, terms [][]string) (map[string][]int, error) {
 	if !validMediaItemType(itemType) {
 		return nil, fmt.Errorf("unsupported media item type %q", itemType)
 	}
-	if limit <= 0 || limit > 30 {
-		limit = 12
+	var words []string
+	var owners []int64
+	for index, term := range terms {
+		for _, word := range term {
+			words = append(words, word)
+			owners = append(owners, int64(index))
+		}
 	}
-
-	query = strings.TrimSpace(query)
-	if query == "" {
-		return db.listOpeningSegments(ctx, itemType, itemID, limit)
+	matches := map[string][]int{}
+	if len(words) == 0 {
+		return matches, nil
 	}
-
-	var segments []models.MediaSegment
-	err := db.SelectContext(ctx, &segments, `
-		WITH ranked AS (
-			SELECT ordinal,
-			       ts_rank_cd(search_vector, websearch_to_tsquery('simple', $3)) AS rank
-			FROM media_segments
-			WHERE item_type = $1
-			  AND item_id = $2
-			  AND search_vector @@ websearch_to_tsquery('simple', $3)
-			ORDER BY rank DESC, ordinal ASC
-			LIMIT $4
-		),
-		neighbors AS (
-			SELECT DISTINCT m.ordinal
-			FROM media_segments AS m
-			INNER JOIN ranked AS r
-			    ON m.ordinal BETWEEN r.ordinal - 1 AND r.ordinal + 1
-			WHERE m.item_type = $1 AND m.item_id = $2
+	var rows []struct {
+		ID   string `db:"id"`
+		Term int    `db:"term"`
+	}
+	if err := db.SelectContext(ctx, &rows, `
+		WITH wanted AS MATERIALIZED (
+			SELECT l.lexeme, MIN(w.term) AS term
+			FROM unnest($3::text[], $4::bigint[]) AS w(word, term)
+			CROSS JOIN LATERAL unnest(to_tsvector('english', translate(w.word, $5::text, $6::text))) AS l
+			GROUP BY l.lexeme
 		)
-		SELECT `+mediaSegmentColumns+`
-		FROM media_segments
-		WHERE item_type = $1
-		  AND item_id = $2
-		  AND ordinal IN (SELECT ordinal FROM neighbors)
-		ORDER BY ordinal ASC
-		LIMIT $5`,
-		itemType, itemID, query, max(1, limit/3), limit,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("search media segments: %w", err)
+		SELECT DISTINCT m.id, wanted.term
+		FROM media_segments AS m
+		CROSS JOIN LATERAL unnest(to_tsvector('english', translate(m.text, $5::text, $6::text))) AS l
+		INNER JOIN wanted ON wanted.lexeme = l.lexeme
+		WHERE m.item_type = $1 AND m.item_id = $2`,
+		itemType, itemID, pq.Array(words), pq.Array(owners), foldFrom, foldTo,
+	); err != nil {
+		return nil, fmt.Errorf("match media segments: %w", err)
 	}
-	if len(segments) == 0 {
-		return db.listOpeningSegments(ctx, itemType, itemID, limit)
+	for _, row := range rows {
+		matches[row.ID] = append(matches[row.ID], row.Term)
 	}
-	return segments, nil
-}
-
-func (db *DB) listOpeningSegments(ctx context.Context, itemType, itemID string, limit int) ([]models.MediaSegment, error) {
-	var segments []models.MediaSegment
-	err := db.SelectContext(ctx, &segments, `
-		SELECT `+mediaSegmentColumns+`
-		FROM media_segments
-		WHERE item_type = $1 AND item_id = $2
-		ORDER BY ordinal ASC
-		LIMIT $3`,
-		itemType, itemID, limit,
-	)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("list opening media segments: %w", err)
-	}
-	return segments, nil
+	return matches, nil
 }

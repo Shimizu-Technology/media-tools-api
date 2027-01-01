@@ -402,7 +402,7 @@ func ask(ctx context.Context, s *summary.Service, tc trialCase) (textbench.TextP
 		} else if tc.ref.Task == textbench.TaskCollectionQA {
 			label = fmt.Sprintf("collection 'Site upgrades' containing %d items", len(tc.pack.Items))
 		}
-		got, err := s.ChatEvidence(ctx, label, segments, []summary.ChatMessage{{Role: "user", Content: tc.pack.Prompt}}, "")
+		got, err := s.ChatEvidence(ctx, label, segments, false, []summary.ChatMessage{{Role: "user", Content: tc.pack.Prompt}}, "")
 		if err != nil {
 			return textbench.TextPayload{}, err
 		}

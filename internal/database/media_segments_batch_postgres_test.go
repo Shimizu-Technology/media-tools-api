@@ -168,34 +168,10 @@ func TestMediaSegmentsBatchBlanksGapsCitationsBothProtocols(t *testing.T) {
 				}
 			}
 
-			// Verify early and late citations resolve via full-text search with exact IDs and timestamps.
-			earlyHits, err := db.SearchMediaSegments(ctx, "audio", audioID, "earlyalpha", 6)
-			if err != nil {
-				t.Fatalf("search early audio citation: %v", err)
-			}
-			foundEarly := false
-			for _, h := range earlyHits {
-				if h.Ordinal == 1 && h.ID == segments[1].ID && *h.StartMS == 3500 && *h.EndMS == 6500 {
-					foundEarly = true
-				}
-			}
-			if !foundEarly {
-				t.Fatalf("early audio citation (ordinal 1) not found in search hits: %+v", earlyHits)
-			}
-
-			lateHits, err := db.SearchMediaSegments(ctx, "audio", audioID, "lateomega", 6)
-			if err != nil {
-				t.Fatalf("search late audio citation: %v", err)
-			}
-			foundLate := false
-			for _, h := range lateHits {
-				if h.Ordinal == total-2 && h.ID == segments[total-2].ID && *h.StartMS == int64((total-2)*3500) {
-					foundLate = true
-				}
-			}
-			if !foundLate {
-				t.Fatalf("late audio citation (ordinal %d) not found in search hits: %+v", total-2, lateHits)
-			}
+			// Early and late passages are found by their words, and the match
+			// names the same ID that was returned and listed above.
+			requireMatch(t, ctx, db, "audio", audioID, "earlyalpha", segments[1].ID)
+			requireMatch(t, ctx, db, "audio", audioID, "lateomega", segments[total-2].ID)
 
 			// 2. PDF pages spanning >1 batch (620 entries, multiple chunks per page, blanks).
 			const pdfTotal = 620
@@ -238,19 +214,10 @@ func TestMediaSegmentsBatchBlanksGapsCitationsBothProtocols(t *testing.T) {
 			if len(pdfListed) != pdfTotal-2 {
 				t.Fatalf("listed PDF segments = %d, want %d", len(pdfListed), pdfTotal-2)
 			}
-			pdfLate, err := db.SearchMediaSegments(ctx, "pdf", pdfDoc.ID, "pdflateappendix", 6)
-			if err != nil {
-				t.Fatalf("search late PDF citation: %v", err)
-			}
-			wantLastPage := ((pdfTotal - 1) / 5) + 1
-			foundPDFLate := false
-			for _, h := range pdfLate {
-				if h.Ordinal == pdfTotal-1 && h.ID == pdfSegments[pdfTotal-1].ID && h.PageNumber != nil && *h.PageNumber == wantLastPage && h.StartMS == nil && h.EndMS == nil {
-					foundPDFLate = true
-				}
-			}
-			if !foundPDFLate {
-				t.Fatalf("late PDF citation (page %d) not found in %+v", wantLastPage, pdfLate)
+			requireMatch(t, ctx, db, "pdf", pdfDoc.ID, "pdflateappendix", pdfSegments[pdfTotal-1].ID)
+			lastPage := pdfListed[len(pdfListed)-1]
+			if lastPage.ID != pdfSegments[pdfTotal-1].ID || lastPage.PageNumber == nil || *lastPage.PageNumber != ((pdfTotal-1)/5)+1 || lastPage.StartMS != nil || lastPage.EndMS != nil {
+				t.Fatalf("late PDF citation has the wrong page: %+v", lastPage)
 			}
 
 			// 3. Video transcript timestamps spanning >1 batch (610 entries).
@@ -290,18 +257,10 @@ func TestMediaSegmentsBatchBlanksGapsCitationsBothProtocols(t *testing.T) {
 			if len(trListed) != trTotal-1 {
 				t.Fatalf("listed transcript segments = %d, want %d", len(trListed), trTotal-1)
 			}
-			trLate, err := db.SearchMediaSegments(ctx, "transcript", trID, "videolatechapter", 6)
-			if err != nil {
-				t.Fatalf("search late video citation: %v", err)
-			}
-			foundVideoLate := false
-			for _, h := range trLate {
-				if h.Ordinal == trTotal-1 && h.ID == trSegments[trTotal-1].ID && *h.StartMS == int64((trTotal-1)*4000) && h.PageNumber == nil {
-					foundVideoLate = true
-				}
-			}
-			if !foundVideoLate {
-				t.Fatalf("late video citation not found in %+v", trLate)
+			requireMatch(t, ctx, db, "transcript", trID, "videolatechapter", trSegments[trTotal-1].ID)
+			lastCaption := trListed[len(trListed)-1]
+			if lastCaption.ID != trSegments[trTotal-1].ID || *lastCaption.StartMS != int64((trTotal-1)*4000) || lastCaption.PageNumber != nil {
+				t.Fatalf("late video citation has the wrong time: %+v", lastCaption)
 			}
 		})
 	}
@@ -342,12 +301,21 @@ func startSegmentReplacement(t *testing.T, ctx context.Context, db *DB) (string,
 	return audioID, leaseV2, v1Before, v1Text
 }
 
+// requireMatch checks that exactly one passage contains the word.
+func requireMatch(t *testing.T, ctx context.Context, db *DB, itemType, itemID, word, wantID string) {
+	t.Helper()
+	matches, err := db.MatchMediaSegments(ctx, itemType, itemID, [][]string{{word}})
+	if err != nil || len(matches) != 1 || len(matches[wantID]) != 1 {
+		t.Fatalf("passages with %q = %v (err %v), want only %s", word, matches, err, wantID)
+	}
+}
+
 func requirePriorCitation(t *testing.T, ctx context.Context, db *DB, id string, old []models.MediaSegment) {
 	t.Helper()
-	hits, err := db.SearchMediaSegments(ctx, "audio", id, "oldcitation", 2)
-	// Search returns neighboring rows for context, ordered by ordinal.
-	if err != nil || len(hits) != 2 || hits[1].ID != old[9].ID || hits[1].StartMS == nil || *hits[1].StartMS != 27000 {
-		t.Fatalf("prior citation changed: hits=%v err=%v", hits, err)
+	requireMatch(t, ctx, db, "audio", id, "oldcitation", old[9].ID)
+	listed, err := db.ListMediaSegments(ctx, "audio", id)
+	if err != nil || len(listed) != 10 || listed[9].ID != old[9].ID || listed[9].StartMS == nil || *listed[9].StartMS != 27000 {
+		t.Fatalf("prior citation changed: passages=%v err=%v", listed, err)
 	}
 }
 
