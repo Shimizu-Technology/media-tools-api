@@ -73,6 +73,8 @@ final class UploadRecoveryTests: XCTestCase {
     private var transfers: [BackgroundUploadMetadata] = []
     private var waits: [TimeInterval] = []
     private var skipsWaits = false
+    /// Answers each lookup of running transfers, in order. Once empty, none are running.
+    private var lookups: [() -> Set<UUID>] = []
 
     /// Leaves one recording in the state it has while iOS is sending it.
     override func setUp() async throws {
@@ -111,6 +113,10 @@ final class UploadRecoveryTests: XCTestCase {
             startTransfer: { [weak self] _, _, metadata, beforeResume in
                 beforeResume(1)
                 self?.transfers.append(metadata)
+            },
+            activeTransferIDs: { [weak self] in
+                guard let self, !self.lookups.isEmpty else { return [] }
+                return self.lookups.removeFirst()()
             }
         )
     }
@@ -310,6 +316,30 @@ final class UploadRecoveryTests: XCTestCase {
         XCTAssertEqual(state, .serverProcessing)
         XCTAssertEqual(server.completions.count, 2)
         XCTAssertEqual(server.presigns, 0)
+    }
+
+    func testAResultThatArrivesWhileLookingForTheTransferIsFinished() async throws {
+        lookups = [{ [] }, { [unowned self] in
+            uploader.receiveBackgroundUploadEvent(.completed(metadata: firstTransfer()))
+            return [recordingID]
+        }]
+        uploader.resumePendingWork()
+        try await wait { state == .serverProcessing }
+
+        XCTAssertEqual(state, .serverProcessing)
+        XCTAssertEqual(server.completions, [Self.objectKey])
+        XCTAssertEqual(server.presigns, 0)
+    }
+
+    func testATransferThatIsStillRunningIsLeftAlone() async throws {
+        lookups = [{ [] }, { [unowned self] in [recordingID] }]
+        uploader.resumePendingWork()
+        try await wait { lookups.isEmpty }
+        try await Task.sleep(for: .milliseconds(200))
+
+        XCTAssertEqual(state, .uploading)
+        XCTAssertTrue(server.completions.isEmpty)
+        XCTAssertTrue(waits.isEmpty)
     }
 
     /// The lost reply may have made an item, so a new object could add a second one.

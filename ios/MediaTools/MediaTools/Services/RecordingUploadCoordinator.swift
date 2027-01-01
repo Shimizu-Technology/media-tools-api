@@ -138,6 +138,7 @@ final class RecordingUploadCoordinator: BackgroundUploadEventReceiving {
     private let beginBackgroundTime: @MainActor (String) -> any BackgroundTimeHolding
     private let waitBeforeRetry: @MainActor (TimeInterval) async -> Void
     private let startTransfer: StartTransfer
+    private let activeTransferIDs: @MainActor () async -> Set<UUID>
     /// Retries short enough to hold background time for. Entries outlive their retry.
     private var urgentRetries: Set<UUID> = []
 
@@ -169,7 +170,8 @@ final class RecordingUploadCoordinator: BackgroundUploadEventReceiving {
         waitBeforeRetry: @escaping @MainActor (TimeInterval) async -> Void = {
             try? await Task.sleep(for: .seconds($0))
         },
-        startTransfer: StartTransfer? = nil
+        startTransfer: StartTransfer? = nil,
+        activeTransferIDs: (@MainActor () async -> Set<UUID>)? = nil
     ) {
         self.recorder = recorder ?? .shared
         self.service = service
@@ -190,6 +192,7 @@ final class RecordingUploadCoordinator: BackgroundUploadEventReceiving {
         self.undeterminedClaimRetryDelay = undeterminedClaimRetryDelay
         self.beginBackgroundTime = beginBackgroundTime
         self.waitBeforeRetry = waitBeforeRetry
+        self.activeTransferIDs = activeTransferIDs ?? { await transport.activeRecordingIDs() }
         self.startTransfer = startTransfer ?? { file, url, metadata, beforeResume in
             try transport.enqueue(
                 fileURL: file, uploadURL: url, metadata: metadata, beforeResume: beforeResume
@@ -728,7 +731,7 @@ final class RecordingUploadCoordinator: BackgroundUploadEventReceiving {
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(1))
             guard let self else { return }
-            let activeIDs = await self.transport.activeRecordingIDs()
+            let activeIDs = await self.activeTransferIDs()
             guard self.recorder.activeOwnerID == reconciledOwnerID else { return }
             // A finished share has no task left. Its inbox entry is what says so.
             self.recorder.importSharedItems()
@@ -1040,12 +1043,14 @@ final class RecordingUploadCoordinator: BackgroundUploadEventReceiving {
                 if continuesNow { self.continueUpload(recordingID: recordingID) }
             }
             if afterMissedResult {
-                if await self.transport.activeRecordingIDs().contains(recordingID) { return }
+                let isStillRunning = await self.activeTransferIDs().contains(recordingID)
                 guard self.recorder.recording(withID: recordingID)?.state == .uploading else {
-                    // The result arrived just now, before the server was asked.
+                    // The result arrived during that lookup. Its handler could not go on
+                    // while this task was running, whatever the lookup says.
                     continuesNow = self.retryTasks[recordingID] == nil
                     return
                 }
+                if isStillRunning { return }
             }
             guard self.isActiveOwner(
                 recordingID: recordingID,
