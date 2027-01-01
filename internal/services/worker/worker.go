@@ -49,6 +49,7 @@ import (
 	emailservice "github.com/Shimizu-Technology/media-tools-api/internal/services/email"
 	evidenceservice "github.com/Shimizu-Technology/media-tools-api/internal/services/evidence"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/providerguard"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/storage"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/summary"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/transcript"
@@ -2479,8 +2480,11 @@ func (p *Pool) transcribePieces(
 		return nil, chunkTimingStats{}, nil
 	}
 	concurrency := min(max(1, p.chunkConcurrency), len(pieces))
-	chunkCtx, cancel := context.WithCancel(ctx)
+	chunkCtx, cancel := context.WithCancel(providerguard.WithJob(ctx))
 	defer cancel()
+	// Stops handing out chunks but lets requests already sent finish.
+	sendCtx, stopSending := context.WithCancel(chunkCtx)
+	defer stopSending()
 
 	cutter, err := audio.NewCutter(chunkCtx, pieces)
 	if err != nil {
@@ -2565,7 +2569,13 @@ func (p *Pool) transcribePieces(
 				pieces[index].Discard()
 				if err != nil {
 					results[index] = chunkTranscription{Index: index, Err: fmt.Errorf("chunk transcription failed (%d): %w", index+1, err)}
-					cancel()
+					if providerguard.IsPaused(err) {
+						// Requests sent before the pause are paid for. Save
+						// their chunks, so a retry does not buy them again.
+						stopSending()
+					} else {
+						cancel()
+					}
 					continue
 				}
 				chunkStart, chunkLimit := pieces[index].Start, pieces[index].End
@@ -2611,7 +2621,7 @@ func (p *Pool) transcribePieces(
 sendLoop:
 	for index := range pieces {
 		if err := cutter.Cut(pieces[index]); err != nil {
-			if chunkCtx.Err() == nil {
+			if sendCtx.Err() == nil {
 				results[index] = chunkTranscription{Index: index, Err: err}
 				cancel()
 			}
@@ -2619,7 +2629,7 @@ sendLoop:
 		}
 		select {
 		case indexes <- index:
-		case <-chunkCtx.Done():
+		case <-sendCtx.Done():
 			break sendLoop
 		}
 	}
@@ -2706,7 +2716,7 @@ func whisperUploadFilename(path, originalName string) string {
 // Retryable: 5xx server errors, 429 rate limits, timeouts, network errors.
 // Non-retryable: 4xx client errors (bad format, bad API key, etc).
 func isRetryableError(err error) bool {
-	if err == nil || modelpolicy.Refused(err) {
+	if err == nil || modelpolicy.Refused(err) || providerguard.IsPaused(err) {
 		return false
 	}
 
@@ -2808,8 +2818,10 @@ func (p *Pool) transcribeFileWithRetry(ctx context.Context, path, originalName s
 
 		// Don't retry non-transient errors (4xx, bad format, etc). For some minutes after
 		// credits are added, OpenAI still refuses an occasional request for having none,
-		// and the next attempt works, so that one refusal must not end the job.
-		if !isRetryableError(err) && !isOutOfCredits(err) {
+		// and the next attempt works, so that one refusal must not end the job. The
+		// provider guard allows this only soon after a recovery. At any other time the
+		// refusal pauses the account, and the next attempt stops here without a request.
+		if providerguard.IsPaused(err) || !isRetryableError(err) && !isOutOfCredits(err) {
 			log.Printf("❌ Non-retryable error, failing immediately: %v", err)
 			return nil, err
 		}
@@ -3460,9 +3472,12 @@ func newPublicAudioError(message string) error { return &publicAudioError{messag
 const genericAudioFailureMessage = "We couldn't finish this transcription. Your recording is saved, so you can try again."
 
 // Trying again cannot work until someone adds credits, so this must not suggest it will.
-const outOfCreditsMessage = "Media Tools has run out of transcription credits. Your recording is saved. Once credits are added, retry to finish it."
+const outOfCreditsMessage = "Your recording is saved. Transcription is paused because Media Tools has run out of credits. Once an admin adds credits or raises the limit, retry to finish it."
 
 func isOutOfCredits(err error) bool {
+	if providerguard.IsPaused(err) {
+		return true
+	}
 	var whisperErr *audio.WhisperAPIError
 	return errors.As(err, &whisperErr) && whisperErr.OutOfCredits()
 }
@@ -3483,7 +3498,7 @@ func publicAudioFailureMessage(err error) string {
 }
 
 const genericVideoFailureMessage = "We couldn't get a transcript for this video. Try again. If it keeps failing, check that the link works and the video is public."
-const videoOutOfCreditsMessage = "We couldn't read captions for this video, and Media Tools has run out of credits to transcribe its audio. Once credits are added, try the video again."
+const videoOutOfCreditsMessage = "We couldn't read captions for this video, and Media Tools has run out of credits to transcribe its audio. Once an admin adds credits or raises the limit, try the video again."
 const videoUsageCapMessage = "This video would go over your monthly transcription limit, or its length couldn't be checked."
 const videoTemporaryFailureMessage = "We couldn't get a transcript for this video right now. Please try again in a few minutes."
 const videoSpeechFailureMessage = "We couldn't read captions for this video, and transcribing its audio didn't work."

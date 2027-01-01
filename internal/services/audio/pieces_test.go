@@ -17,10 +17,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/providerguard"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/providerguard/guardtest"
 )
 
 // speechLevels is steady sound at the given level with quiet stretches in it.
@@ -406,6 +409,51 @@ func TestCaptionlessVideoGetsTimesFromItsPieces(t *testing.T) {
 		return 429, `{"error":{"type":"insufficient_quota","code":"credit_balance_exhausted"}}`
 	}); !errors.As(err, &refused) || !refused.OutOfCredits() {
 		t.Fatalf("err = %v, want the provider's refusal", err)
+	}
+}
+
+// A video is one job for the provider guard, although it sends many pieces.
+func TestVideoPiecesFollowTheCreditPause(t *testing.T) {
+	path := toneRecording(t, 39, "between(t,11,12)+between(t,24,25)")
+	const noCredits = `{"error":{"type":"insufficient_quota","code":"credit_balance_exhausted"}}`
+	store := guardtest.NewStore()
+	video := func(answer func(int) (int, string)) (int, error) {
+		t.Helper()
+		var calls atomic.Int64
+		transcriber := replacementTranscriber(func(call int, _ map[string][]string) (int, string) {
+			calls.Add(1)
+			return answer(call)
+		})
+		transcriber.Guard = providerguard.New(store, map[providerguard.Provider]string{providerguard.OpenAI: "synthetic-key"})
+		file, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+		_, err = NewWhisperAdapter(transcriber).TranscribeForYouTube(t.Context(), file, "audio.mp3")
+		return int(calls.Load()), err
+	}
+	refuse := func(int) (int, string) { return 429, noCredits }
+	if calls, err := video(refuse); err == nil || calls < 1 || calls > 3 {
+		t.Fatalf("calls=%d err=%v, want each piece refused at most once", calls, err)
+	}
+	if calls, err := video(refuse); !providerguard.IsPaused(err) || calls != 0 {
+		t.Fatalf("calls=%d err=%v, want nothing sent while paused", calls, err)
+	}
+
+	// Credits are back. The first piece tests the account while the others wait,
+	// and the one stray refusal that follows is asked again.
+	store.Advance(6 * time.Minute)
+	if calls, err := video(func(call int) (int, string) {
+		switch call {
+		case 1:
+			time.Sleep(500 * time.Millisecond)
+		case 2:
+			return 429, noCredits
+		}
+		return 200, `{"text":"Words."}`
+	}); err != nil || calls != 4 {
+		t.Fatalf("calls=%d err=%v, want the first retry to finish the video", calls, err)
 	}
 }
 

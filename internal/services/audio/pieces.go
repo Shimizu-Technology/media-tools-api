@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/providerguard"
 )
 
 // gpt-transcribe returns words without times, and playback, citations and retry
@@ -425,7 +426,7 @@ func (t *Transcriber) transcribeInPieces(ctx context.Context, audioData io.Reade
 	if err != nil {
 		return nil, err
 	}
-	result, gaps, err := TranscribePieces(ctx, pieces, videoPieceConcurrency, t.sendPiece)
+	result, gaps, err := TranscribePieces(providerguard.WithJob(ctx), pieces, videoPieceConcurrency, t.sendPiece)
 	if err != nil {
 		return nil, err
 	}
@@ -473,7 +474,10 @@ func passing(err error) bool {
 	}
 	var apiErr *WhisperAPIError
 	if errors.As(err, &apiErr) {
-		return !apiErr.OutOfCredits() && (apiErr.StatusCode == http.StatusTooManyRequests || apiErr.StatusCode >= 500)
+		// This includes having no credits. Soon after a top-up OpenAI still refuses
+		// an occasional request for that. At any other time the refusal pauses the
+		// account, and the guard stops the next attempt before it is sent.
+		return apiErr.StatusCode == http.StatusTooManyRequests || apiErr.StatusCode >= 500
 	}
 	var netErr net.Error
 	return errors.Is(err, ErrNoTranscription) || errors.As(err, &netErr)

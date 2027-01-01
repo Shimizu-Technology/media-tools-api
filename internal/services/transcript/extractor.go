@@ -73,6 +73,8 @@ type WhisperResult struct {
 type WhisperTranscriber interface {
 	TranscribeForYouTube(ctx context.Context, audioData io.Reader, filename string) (*WhisperResult, error)
 	CheckAvailability() error
+	// CheckPaused fails while the speech account is out of credits.
+	CheckPaused(ctx context.Context) error
 }
 
 // YtDlpExtractor uses the yt-dlp CLI tool to extract transcripts.
@@ -202,6 +204,10 @@ func (e *YtDlpExtractor) ExtractFromURL(ctx context.Context, videoURL, videoID s
 	// Step 3: Fallback to Whisper if configured
 	if e.whisper != nil {
 		if err := e.whisper.CheckAvailability(); err != nil {
+			return nil, err
+		}
+		// Downloading the audio is wasted work if it cannot be transcribed.
+		if err := e.whisper.CheckPaused(ctx); err != nil {
 			return nil, err
 		}
 		if err := durationGuard(ctx, true); err != nil {

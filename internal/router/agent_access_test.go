@@ -291,6 +291,8 @@ func TestScopedAgentKeyEndToEnd(t *testing.T) {
 		{"DELETE", "/api/v1/keys/" + agent.ID, ""},
 		{"GET", "/api/v1/webhooks", ""},
 		{"GET", "/api/v1/ops/audio/health", ""},
+		{"GET", "/api/v1/ops/providers", ""},
+		{"POST", "/api/v1/ops/providers/openai/resume", ""},
 		{"GET", "/api/v1/user/agent-activity", ""},
 		{"POST", "/api/v1/ai-content-reports", `{}`},
 	}

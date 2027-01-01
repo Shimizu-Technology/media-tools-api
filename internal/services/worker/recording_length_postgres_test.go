@@ -18,6 +18,7 @@ import (
 	"github.com/Shimizu-Technology/media-tools-api/internal/database"
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/audio"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/providerguard"
 )
 
 // ownedAudio adds a queued recording with an owner, so the attempt is charged
@@ -51,12 +52,13 @@ func ownedAudio(ctx context.Context, t *testing.T, db *database.DB, name string)
 // deletes its source file, so it gets a copy.
 func runRecording(t *testing.T, db *database.DB, audioID, source string) *models.AudioTranscription {
 	t.Helper()
-	return runRecordingWith(t, db, audioID, source, audio.TranscriberOptions{})
+	return runRecordingWith(t, db, audioID, source, audio.TranscriberOptions{}, nil)
 }
 
-func runRecordingWith(t *testing.T, db *database.DB, audioID, source string, opts audio.TranscriberOptions) *models.AudioTranscription {
+func runRecordingWith(t *testing.T, db *database.DB, audioID, source string, opts audio.TranscriberOptions, guard *providerguard.Guard) *models.AudioTranscription {
 	t.Helper()
 	pool := speechPool(t, db, opts)
+	pool.audioTranscriber.Guard = guard
 	pool.audioTempRoot = t.TempDir()
 	content, err := os.ReadFile(source)
 	if err != nil {

@@ -25,6 +25,7 @@ import (
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/providercredits"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/providerguard"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/transcript"
 )
 
@@ -38,6 +39,10 @@ type WhisperAPIError struct {
 }
 
 func (e *WhisperAPIError) Error() string {
+	if e.OutOfCredits() {
+		// OpenAI's message links to the account's billing page. Keep it out of logs.
+		return fmt.Sprintf("Whisper API returned status %d: out of credits", e.StatusCode)
+	}
 	return fmt.Sprintf("Whisper API returned status %d: %s", e.StatusCode, e.Body)
 }
 
@@ -155,6 +160,7 @@ type TranscriberOptions struct {
 // Transcriber handles media transcription via OpenAI's transcription API.
 type Transcriber struct {
 	Policy     modelpolicy.Policy
+	Guard      *providerguard.Guard // Nil sends requests even when credits ran out.
 	apiKey     string
 	model      string
 	language   string
@@ -248,6 +254,12 @@ func (t *Transcriber) ResumesChunks() bool {
 	return t != nil && len(t.acceptedModels) > 0
 }
 
+// CheckPaused reports whether speech requests are paused because the account ran
+// out of credits. Call it before preparing audio that could not be sent.
+func (t *Transcriber) CheckPaused(ctx context.Context) error {
+	return t.Guard.Check(ctx, providerguard.OpenAI)
+}
+
 func (t *Transcriber) CheckAvailability() error {
 	if !t.IsConfigured() {
 		return &modelpolicy.Unavailable{Operation: modelpolicy.Speech}
@@ -270,7 +282,26 @@ func (t *Transcriber) TranscribeMeasured(ctx context.Context, audioData io.Reade
 	if err := t.CheckAvailability(); err != nil {
 		return nil, err
 	}
+	// Ask before anything is charged, so a paused account costs the user nothing.
+	permit, err := t.Guard.Acquire(ctx, providerguard.OpenAI)
+	if err != nil {
+		return nil, err
+	}
+	result, err := t.send(ctx, audioData, filename, observe)
+	outcome := providerguard.Unproven
+	var refused *WhisperAPIError
+	switch {
+	case err == nil:
+		outcome = providerguard.Succeeded
+	case errors.As(err, &refused) && refused.OutOfCredits():
+		outcome = providerguard.OutOfCredits
+	}
+	permit.Done(ctx, outcome)
+	return result, err
+}
 
+// send makes one request that the provider guard has admitted.
+func (t *Transcriber) send(ctx context.Context, audioData io.Reader, filename string, observe func(time.Duration)) (*TranscriptionResult, error) {
 	// Stream multipart data through a pipe instead of copying files up to 24MB
 	// into a second in-memory buffer before the request can begin.
 	bodyReader, bodyWriter := io.Pipe()

@@ -146,7 +146,7 @@ func TestShortRecordingGetsTimesFromTheReplacement(t *testing.T) {
 	useFakeSpeech(t, func(int, *http.Request, []byte) (int, string) {
 		return 200, `{"text":"Call the office tomorrow.","languages":[]}`
 	})
-	got := runRecordingWith(t, db, id, source, audio.TranscriberOptions{Model: audio.GPTTranscribe})
+	got := runRecordingWith(t, db, id, source, audio.TranscriberOptions{Model: audio.GPTTranscribe}, nil)
 	var start, end int64
 	if err := db.QueryRowContext(t.Context(), `SELECT start_ms,end_ms FROM media_segments WHERE item_id=$1`, id).Scan(&start, &end); err != nil {
 		t.Fatal(err)
@@ -168,7 +168,7 @@ func TestReplacementNeverHidesMissingOrInventedWords(t *testing.T) {
 	fake := useFakeSpeech(t, func(call int, _ *http.Request, _ []byte) (int, string) {
 		return 200, fmt.Sprintf(`{"text":%q}`, answers[min(call, len(answers))-1])
 	})
-	got := runRecordingWith(t, db, id, source, audio.TranscriberOptions{Model: audio.GPTTranscribe})
+	got := runRecordingWith(t, db, id, source, audio.TranscriberOptions{Model: audio.GPTTranscribe}, nil)
 	if got.Status != "completed" || got.TranscriptText != distinctWords(0, 20) || fake.calls() != 4 {
 		t.Fatalf("status=%q text=%q calls=%d error=%q", got.Status, got.TranscriptText, fake.calls(), got.ErrorMessage)
 	}
