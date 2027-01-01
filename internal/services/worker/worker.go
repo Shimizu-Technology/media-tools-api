@@ -1978,25 +1978,31 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 		transcriptText = cleanedText
 		language = result.Language
 		duration = result.Duration
-		// A source sent as it is still has only its reported length. The
-		// provider decoded all of it, so the longer of the two cannot cut off
-		// real citations. Without a provider duration, cap only at a length we
-		// measured: an unmeasured header can understate a VBR file badly, so
-		// then the citations stay as the provider gave them (0 means no cap),
-		// as they did before caps existed.
+		// Cap citations at the best length we have. A length we measured from
+		// the prepared copy comes first. Next is the provider's, since it
+		// decoded the whole file. A source sent as it is has only its header's
+		// length, and a VBR header can be wrong in either direction, so it is
+		// never used: with neither length, citations stay as the provider gave
+		// them (0 means no cap), as they did before caps existed.
 		capAt := 0.0
 		switch {
-		case result.Duration > 0:
-			capAt = max(audioDuration, result.Duration)
 		case audioDurationMeasured:
 			capAt = audioDuration
+		case result.Duration > 0:
+			capAt = result.Duration
 		}
 		transcriptionSegments = audio.CapSegments(cleanedSegments, capAt)
 	} else {
 		currentStage = "provider"
 		languageCounts := map[string]int{}
+		// An unmeasured header length could clip the last chunk, so pass 0
+		// instead: each chunk's own length still bounds its times.
+		chunkDuration := 0.0
+		if audioDurationMeasured {
+			chunkDuration = audioDuration
+		}
 		chunkResults, chunkStats, chunkErr := p.transcribeChunksWithLeaseAndTimings(
-			dispatchCtx, lease, at.ID, payload.OriginalName, transcriptionParts, fingerprint, audioDuration,
+			dispatchCtx, lease, at.ID, payload.OriginalName, transcriptionParts, fingerprint, chunkDuration,
 		)
 		if chunkStats.checkpointObserved {
 			stages.Checkpoint = diagnostics.ObservedDuration(chunkStats.checkpointDuration)

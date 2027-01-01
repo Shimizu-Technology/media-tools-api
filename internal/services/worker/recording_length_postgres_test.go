@@ -244,3 +244,37 @@ func TestOneEmptyAnswerDoesNotFailTheRecording(t *testing.T) {
 		t.Fatalf("charged %v seconds, want the 150-second recording once", charged)
 	}
 }
+
+// A VBR mp3 with no Xing header reports a length from its first frames. A
+// quiet opening makes that length far too long. When the file is sent as it
+// is, nothing measures it, so the provider's duration must win over the
+// header's or a citation can run past the end of the recording.
+func TestOverstatedRecordingLengthDoesNotStretchCitations(t *testing.T) {
+	db := backfillDB(t)
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg required")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	source := filepath.Join(t.TempDir(), "synthetic.mp3")
+	generateAudio(t, source, "anoisesrc=r=44100:d=25:a=0.5:seed=1,volume='if(lt(t,5),0,1)':eval=frame",
+		"-c:a", "libmp3lame", "-q:a", "0", "-write_xing", "0")
+	reported, err := probeMediaDuration(ctx, source)
+	if err != nil || reported < 40 {
+		t.Fatalf("ffprobe reports %.1fs (%v), want over 40s: this fixture no longer overstates its length", reported, err)
+	}
+	useFakeSpeech(t, func(int, *http.Request, []byte) (int, string) {
+		return 200, `{"text":"We can begin.","duration":25.0,"segments":[{"text":"We can begin.","start":20,"end":40}]}`
+	})
+	_, audioID := ownedAudio(t, db, "synthetic.mp3")
+	if got := runRecording(t, db, audioID, source); got.Status != "completed" {
+		t.Fatalf("status = %q error = %q, want completed", got.Status, got.ErrorMessage)
+	}
+	var times string
+	if err := db.GetContext(ctx, &times, `SELECT start_ms||'-'||end_ms FROM media_segments WHERE item_id=$1`, audioID); err != nil {
+		t.Fatal(err)
+	}
+	if times != "20000-25000" {
+		t.Fatalf("citation = %s, want it capped at the provider's 25s", times)
+	}
+}
