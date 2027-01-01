@@ -1807,12 +1807,12 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 
 	var transcriptionParts []string
 	chunkSeconds := 0
-	// How long the audio really is, for bounding citations. Some headers only
-	// estimate it, and raw .aac has none, so prefer the length of the copy we
-	// prepare below: ffmpeg decoded all of the source to make it.
-	audioDuration := sourceDuration
-	// Set once audioDuration comes from measuring the prepared copy rather
-	// than the source's header, which can understate a VBR file.
+	// How long the audio really is, for bounding citations: the length of the
+	// copy we prepare below, since ffmpeg decoded all of the source to make
+	// it. The source's header is never used for this. Some headers only
+	// estimate the length, in either direction, and raw .aac has none.
+	var audioDuration float64
+	// Set once audioDuration holds that measurement.
 	audioDurationMeasured := false
 	// If duration probing fails, prefer safe chunking. Splitting a short file into
 	// one part costs little, while silently reverting to a single Whisper request
@@ -1871,7 +1871,7 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 			audioDuration = preparedDuration
 			audioDurationMeasured = true
 		} else {
-			log.Printf("⚠️  Audio job %s could not measure its prepared audio; citations use the source's reported length: %v", at.ID, err)
+			log.Printf("⚠️  Audio job %s could not measure its prepared audio; citations are bounded by the provider or chunk lengths: %v", at.ID, err)
 		}
 
 		if compressedInfo.Size() > whisperTargetBytes || shouldChunkForRecovery {

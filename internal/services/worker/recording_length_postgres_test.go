@@ -260,8 +260,10 @@ func TestOverstatedRecordingLengthDoesNotStretchCitations(t *testing.T) {
 	generateAudio(t, source, "anoisesrc=r=44100:d=25:a=0.5:seed=1,volume='if(lt(t,5),0,1)':eval=frame",
 		"-c:a", "libmp3lame", "-q:a", "0", "-write_xing", "0")
 	reported, err := probeMediaDuration(ctx, source)
-	if err != nil || reported < 40 {
-		t.Fatalf("ffprobe reports %.1fs (%v), want over 40s: this fixture no longer overstates its length", reported, err)
+	// Under the chunking threshold too, or the worker would transcode and
+	// measure the file, and the unmeasured path would go untested.
+	if err != nil || reported < 40 || reported >= whisperDurationChunkThresholdSeconds {
+		t.Fatalf("ffprobe reports %.1fs (%v), want 40s to %ds: this fixture no longer tests an overstated length sent as it is", reported, err, whisperDurationChunkThresholdSeconds)
 	}
 	useFakeSpeech(t, func(int, *http.Request, []byte) (int, string) {
 		return 200, `{"text":"We can begin.","duration":25.0,"segments":[{"text":"We can begin.","start":20,"end":40}]}`
