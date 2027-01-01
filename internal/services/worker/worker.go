@@ -1933,7 +1933,7 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 	// Only chunked work is saved for resuming, so only it needs an identity.
 	var fingerprint audio.Fingerprint
 	if len(transcriptionParts) > 0 {
-		fingerprint = p.chunkFingerprint(at.ID, sourcePath, chunkSeconds)
+		fingerprint = p.chunkFingerprint(ctx, at.ID, sourcePath, chunkSeconds)
 	}
 
 	stages.Preparation = diagnostics.ObservedDuration(time.Since(prepStart))
@@ -2334,8 +2334,8 @@ func (p *Pool) transcribeMeasured(ctx context.Context, path, originalName string
 // chunkFingerprint names what this attempt's chunk results will come from. If
 // the source cannot be read for hashing, the fingerprint stays incomplete and
 // the attempt neither reuses nor saves chunks.
-func (p *Pool) chunkFingerprint(audioID, sourcePath string, chunkSeconds int) audio.Fingerprint {
-	source, err := fileSHA256(sourcePath)
+func (p *Pool) chunkFingerprint(ctx context.Context, audioID, sourcePath string, chunkSeconds int) audio.Fingerprint {
+	source, err := fileSHA256(ctx, sourcePath)
 	if err != nil {
 		log.Printf("⚠️  Audio job %s could not identify its source, so chunk results will not be resumable: %v", audioID, err)
 	}
@@ -2441,7 +2441,7 @@ func (p *Pool) transcribeChunksWithLeaseAndTimings(
 				var result *audio.TranscriptionResult
 				var err error
 				checkpointStart := time.Now()
-				hash, hashErr := fileSHA256(partPath)
+				hash, hashErr := fileSHA256(chunkCtx, partPath)
 				if hashErr != nil {
 					checkpointNanos.Add(time.Since(checkpointStart).Nanoseconds())
 					checkpointObserved.Store(true)
@@ -3334,17 +3334,32 @@ func IsInvalidAudioSourceError(err error) bool {
 	return false
 }
 
-func fileSHA256(path string) (string, error) {
+// fileSHA256 reads the whole file, which for a long recording takes a while,
+// so it stops between reads once ctx is cancelled.
+func fileSHA256(ctx context.Context, path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	if _, err := io.Copy(h, contextReader{ctx, f}); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("%x", h.Sum(nil)), nil
+}
+
+// contextReader fails the next read once its context is done.
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c contextReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
 }
 
 // publicAudioError marks a failure message as written for people. Anything else

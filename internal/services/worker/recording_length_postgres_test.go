@@ -22,22 +22,26 @@ import (
 
 // ownedAudio adds a queued recording with an owner, so the attempt is charged
 // and can be retried.
-func ownedAudio(t *testing.T, db *database.DB, name string) (userID, audioID string) {
+func ownedAudio(ctx context.Context, t *testing.T, db *database.DB, name string) (userID, audioID string) {
 	t.Helper()
 	userID, audioID = uuid.NewString(), uuid.NewString()
-	if _, err := db.Exec(`INSERT INTO users(id,email,password_hash) VALUES($1,$2,'unused')`, userID, userID+"@example.invalid"); err != nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO users(id,email,password_hash) VALUES($1,$2,'unused')`, userID, userID+"@example.invalid"); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
 		for _, step := range [][2]string{
 			{`DELETE FROM background_jobs WHERE resource_id=$1`, audioID}, {`DELETE FROM audio_transcriptions WHERE id=$1`, audioID}, {`DELETE FROM users WHERE id=$1`, userID},
 		} {
-			if _, err := db.Exec(step[0], step[1]); err != nil {
+			// Its own deadline, so a cancelled test still cleans up.
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			_, err := db.ExecContext(cleanupCtx, step[0], step[1])
+			cancel()
+			if err != nil {
 				t.Error(err)
 			}
 		}
 	})
-	if _, err := db.Exec(`INSERT INTO audio_transcriptions(id,filename,original_name,status,user_id) VALUES($1,$2,$2,'pending',$3)`, audioID, name, userID); err != nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO audio_transcriptions(id,filename,original_name,status,user_id) VALUES($1,$2,$2,'pending',$3)`, audioID, name, userID); err != nil {
 		t.Fatal(err)
 	}
 	return userID, audioID
@@ -72,10 +76,10 @@ func runRecording(t *testing.T, db *database.DB, audioID, source string) *models
 	return got
 }
 
-func generateAudio(t *testing.T, path, filter string, args ...string) {
+func generateAudio(ctx context.Context, t *testing.T, path, filter string, args ...string) {
 	t.Helper()
 	command := append([]string{"-v", "error", "-f", "lavfi", "-i", filter}, args...)
-	if out, err := exec.Command("ffmpeg", append(command, path)...).CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(ctx, "ffmpeg", append(command, path)...).CombinedOutput(); err != nil {
 		t.Fatalf("generate recording: %v %s", err, out)
 	}
 }
@@ -117,7 +121,7 @@ func TestUnderstatedRecordingLengthKeepsEveryCitation(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 			defer cancel()
 			source := filepath.Join(t.TempDir(), "synthetic.aac")
-			generateAudio(t, source, test.filter, test.encode...)
+			generateAudio(ctx, t, source, test.filter, test.encode...)
 			reported, err := probeMediaDuration(ctx, source)
 			if err != nil || reported < test.reports[0] || reported > test.reports[1] {
 				t.Fatalf("ffprobe reports %.1fs (%v), want %v: this fixture no longer understates its length", reported, err, test.reports)
@@ -161,7 +165,7 @@ func TestUnderstatedRecordingLengthKeepsEveryCitation(t *testing.T) {
 			}
 			want = append(want, "160000-169000")
 
-			userID, audioID := ownedAudio(t, db, "synthetic.aac")
+			userID, audioID := ownedAudio(ctx, t, db, "synthetic.aac")
 			lastEnd = 169
 			first := runRecording(t, db, audioID, source)
 			if first.Status != "completed" || fake.calls() != test.requests {
@@ -222,8 +226,10 @@ func TestOneEmptyAnswerDoesNotFailTheRecording(t *testing.T) {
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		t.Skip("ffmpeg required")
 	}
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
 	source := filepath.Join(t.TempDir(), "synthetic.mp3")
-	generateAudio(t, source, "sine=frequency=330:sample_rate=16000:duration=150", "-b:a", "32k")
+	generateAudio(ctx, t, source, "sine=frequency=330:sample_rate=16000:duration=150", "-b:a", "32k")
 	sentences := []string{"We opened the meeting.", "", "We reviewed the budget.", "We agreed on dates."}
 	fake := useFakeSpeech(t, func(call int, _ *http.Request, _ []byte) (int, string) {
 		if call == 2 {
@@ -231,13 +237,13 @@ func TestOneEmptyAnswerDoesNotFailTheRecording(t *testing.T) {
 		}
 		return 200, speechAnswer(sentences[call-1])
 	})
-	userID, audioID := ownedAudio(t, db, "synthetic.mp3")
+	userID, audioID := ownedAudio(ctx, t, db, "synthetic.mp3")
 	got := runRecording(t, db, audioID, source)
 	if got.Status != "completed" || got.TranscriptText != "We opened the meeting.\n\nWe reviewed the budget.\n\nWe agreed on dates." || fake.calls() != 4 {
 		t.Fatalf("status=%q text=%q error=%q requests=%d", got.Status, got.TranscriptText, got.ErrorMessage, fake.calls())
 	}
 	var charged []int64
-	if err := db.Select(&charged, `SELECT seconds FROM account_transcription_usage WHERE user_id=$1`, userID); err != nil {
+	if err := db.SelectContext(ctx, &charged, `SELECT seconds FROM account_transcription_usage WHERE user_id=$1`, userID); err != nil {
 		t.Fatal(err)
 	}
 	if len(charged) != 1 || charged[0] < 150 || charged[0] > 151 {
@@ -257,7 +263,7 @@ func TestOverstatedRecordingLengthDoesNotStretchCitations(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 	source := filepath.Join(t.TempDir(), "synthetic.mp3")
-	generateAudio(t, source, "anoisesrc=r=44100:d=25:a=0.5:seed=1,volume='if(lt(t,5),0,1)':eval=frame",
+	generateAudio(ctx, t, source, "anoisesrc=r=44100:d=25:a=0.5:seed=1,volume='if(lt(t,5),0,1)':eval=frame",
 		"-c:a", "libmp3lame", "-q:a", "0", "-write_xing", "0")
 	reported, err := probeMediaDuration(ctx, source)
 	// Under the chunking threshold too, or the worker would transcode and
@@ -268,7 +274,7 @@ func TestOverstatedRecordingLengthDoesNotStretchCitations(t *testing.T) {
 	useFakeSpeech(t, func(int, *http.Request, []byte) (int, string) {
 		return 200, `{"text":"We can begin.","duration":25.0,"segments":[{"text":"We can begin.","start":20,"end":40}]}`
 	})
-	_, audioID := ownedAudio(t, db, "synthetic.mp3")
+	_, audioID := ownedAudio(ctx, t, db, "synthetic.mp3")
 	if got := runRecording(t, db, audioID, source); got.Status != "completed" {
 		t.Fatalf("status = %q error = %q, want completed", got.Status, got.ErrorMessage)
 	}

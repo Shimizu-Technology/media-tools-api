@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -25,7 +26,7 @@ func TestChunkFingerprintDescribesThisAttempt(t *testing.T) {
 		}
 		return path
 	}
-	got := p.chunkFingerprint("fixture", source("a.mp3", "recording a"), 300)
+	got := p.chunkFingerprint(t.Context(), "fixture", source("a.mp3", "recording a"), 300)
 	want := p.audioTranscriber.Fingerprint(
 		"ac5c40e4cfbf300514cbf13c66823476da608a84e72efeed158f877f761f0779", // SHA-256 of "recording a".
 		audio.Preprocessing{Codec: "libmp3lame", Bitrate: "64k", SampleRate: 16000, Channels: 1, ChunkSeconds: 300},
@@ -33,16 +34,16 @@ func TestChunkFingerprintDescribesThisAttempt(t *testing.T) {
 	if got != want || !got.Complete() {
 		t.Fatalf("fingerprint = %+v\nwant %+v", got, want)
 	}
-	if copied := p.chunkFingerprint("fixture", source("renamed.mp3", "recording a"), 300); copied != got {
+	if copied := p.chunkFingerprint(t.Context(), "fixture", source("renamed.mp3", "recording a"), 300); copied != got {
 		t.Error("the same recording under another name got another identity")
 	}
-	if other := p.chunkFingerprint("fixture", source("b.mp3", "recording b"), 300); other == got {
+	if other := p.chunkFingerprint(t.Context(), "fixture", source("b.mp3", "recording b"), 300); other == got {
 		t.Error("another recording got the same identity")
 	}
-	if shorter := p.chunkFingerprint("fixture", filepath.Join(dir, "a.mp3"), 60); shorter.Preprocessing.ChunkSeconds != 60 {
+	if shorter := p.chunkFingerprint(t.Context(), "fixture", filepath.Join(dir, "a.mp3"), 60); shorter.Preprocessing.ChunkSeconds != 60 {
 		t.Errorf("chunk length = %d, want 60", shorter.Preprocessing.ChunkSeconds)
 	}
-	if missing := p.chunkFingerprint("fixture", filepath.Join(dir, "gone.mp3"), 60); missing.Complete() {
+	if missing := p.chunkFingerprint(t.Context(), "fixture", filepath.Join(dir, "gone.mp3"), 60); missing.Complete() {
 		t.Error("an unreadable source still produced a usable identity")
 	}
 }
@@ -92,5 +93,20 @@ func TestChunkTimesStayInsideTheChunk(t *testing.T) {
 				t.Fatalf("citations = %+v, want %v", last.Segments, test.citation)
 			}
 		})
+	}
+}
+
+func TestSourceHashingStopsWhenTheJobIsCancelled(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "recording.mp3")
+	if err := os.WriteFile(path, make([]byte, 1<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := fileSHA256(ctx, path); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if _, err := fileSHA256(t.Context(), path); err != nil {
+		t.Fatal(err)
 	}
 }

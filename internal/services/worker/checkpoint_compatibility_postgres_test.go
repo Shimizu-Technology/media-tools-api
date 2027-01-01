@@ -285,7 +285,7 @@ func TestOlderWorkerCheckpointIsRedoneAndLeftAlone(t *testing.T) {
 	ctx := context.Background()
 	id := pendingAudio(t, db)
 	paths := chunkFiles(t, "chunk from before the upgrade")
-	hash, err := fileSHA256(paths[0])
+	hash, err := fileSHA256(ctx, paths[0])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -455,7 +455,14 @@ func TestSavedRecordingKeepsGapKindsAndBoundedCitations(t *testing.T) {
 	if err := db.SelectContext(ctx, &times, `SELECT start_ms||'-'||end_ms FROM media_segments WHERE item_id=$1 ORDER BY ordinal`, id); err != nil {
 		t.Fatal(err)
 	}
-	if fmt.Sprint(times) != "[57000-60000 225000-230000]" {
+	// The last citation ends at the prepared MP3's measured length. Some
+	// ffmpeg builds count encoder padding in it, so allow a little past 230s
+	// but far less than the uncapped 251s or the chunk's 240s.
+	var lastEnd int64
+	if len(times) == 2 {
+		fmt.Sscanf(times[1], "225000-%d", &lastEnd)
+	}
+	if len(times) != 2 || times[0] != "57000-60000" || lastEnd < 230000 || lastEnd > 230200 {
 		t.Fatalf("citations = %v, want each inside its chunk", times)
 	}
 }

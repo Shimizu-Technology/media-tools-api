@@ -77,10 +77,15 @@ captionless videos:
   to the account. A second such answer fails the chunk like any other error.
 - Times are seconds from the start of the audio that was sent.
   `ShiftSegments` moves them onto the source timeline once, after loading.
-  For recordings, `CapSegments` then ends each citation no later than its chunk
-  and the recording. The recording's length is measured on the MP3 we prepared,
-  because a source can report less than it holds: raw `.aac` only has an
-  estimate. The reported length is used when there is no prepared copy to measure.
+  For recordings, `CapSegments` then ends each citation no later than the
+  recording, using the best length available. The source's own header is never
+  used for this, because it can be wrong in either direction: raw `.aac` has
+  only an estimate, and a VBR MP3 without a Xing header can report several
+  times its real length.
+  - A recording sent whole: the length measured on the MP3 we prepared, then
+    the provider's `duration` if nothing was measured, then no cap.
+  - A recording sent in chunks: each citation ends by its chunk's end, and by
+    the measured length of the prepared MP3 when there is one.
 - `duration` is optional. Without it, a chunk ends at its known length or at the
   end of the recording, whichever comes first.
 - A missing language, speaker or confidence value stays missing.
