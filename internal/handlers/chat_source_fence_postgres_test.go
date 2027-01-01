@@ -253,7 +253,7 @@ func TestChatRefusesAnswerWhenTranscriptIsReplacedMidAnswer(t *testing.T) {
 			sent := len(prompts)
 			sources := database.ChatSources{audioID: 1}
 			guarded := h.guardChatSources(ctx, sources)
-			_, err := h.Summarizer.ChatEvidence(guarded, "recording", []summary.EvidenceSegment{{ID: "one", Text: "We ship on Monday."}},
+			_, err := h.Summarizer.ChatEvidence(guarded, "recording", []summary.EvidenceSegment{{ID: "one", Text: "We ship on Monday."}}, false,
 				[]summary.ChatMessage{{Role: "user", Content: "When?"}}, "")
 			recorder := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(recorder)

@@ -9,6 +9,8 @@ enum BackgroundUploadEvent: Sendable {
 @MainActor
 protocol BackgroundUploadEventReceiving: AnyObject {
     func receiveBackgroundUploadEvent(_ event: BackgroundUploadEvent)
+    /// Returns once retries that are due soon have started. It is always brief.
+    func finishUrgentUploadWork() async
 }
 
 /// The low-level owner of the app's background URLSessions: its own, plus one for
@@ -139,7 +141,8 @@ final class BackgroundUploadService: NSObject, URLSessionDelegate, URLSessionTas
                 objectKey: metadata.objectKey,
                 sizeBytes: metadata.sizeBytes,
                 mimeType: metadata.mimeType,
-                contentType: metadata.contentType
+                contentType: metadata.contentType,
+                failedTransfers: metadata.failedTransfers
             )
             task.taskDescription = try? JSONEncoder().encode(updated).base64EncodedString()
         }
@@ -223,8 +226,14 @@ final class BackgroundUploadService: NSObject, URLSessionDelegate, URLSessionTas
         stateLock.unlock()
         finishedShareSession?.finishTasksAndInvalidate()
         guard let completionHandler else { return }
-        DispatchQueue.main.async {
-            completionHandler()
+        // Results were queued on the main queue before this, so the receiver already
+        // knows about a failed transfer. iOS may suspend the app as soon as the
+        // handler runs, so a retry has to be handed to iOS first.
+        DispatchQueue.main.async { [weak self] in
+            Task { @MainActor in
+                await self?.receiver?.finishUrgentUploadWork()
+                completionHandler()
+            }
         }
     }
 
