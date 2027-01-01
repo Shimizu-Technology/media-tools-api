@@ -142,7 +142,7 @@ final class BackgroundUploadService: NSObject, URLSessionDelegate, URLSessionTas
                 sizeBytes: metadata.sizeBytes,
                 mimeType: metadata.mimeType,
                 contentType: metadata.contentType,
-                retryAttempt: metadata.retryAttempt
+                failedTransfers: metadata.failedTransfers
             )
             task.taskDescription = try? JSONEncoder().encode(updated).base64EncodedString()
         }

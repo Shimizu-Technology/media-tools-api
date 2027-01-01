@@ -86,6 +86,7 @@ struct LocalRecording: Identifiable, Codable, Equatable, Sendable {
         case .waitingForUpload:
             return lastError ?? "Waiting for a connection"
         case .uploading:
+            if let lastError { return lastError }
             let percent = Int(((uploadProgress ?? 0) * 100).rounded())
             return percent > 0 ? "Uploading \(percent)%" : "Starting upload"
         case .finalizingUpload:

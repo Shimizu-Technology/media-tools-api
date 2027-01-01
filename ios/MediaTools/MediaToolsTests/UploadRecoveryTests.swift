@@ -1,14 +1,17 @@
 import XCTest
 @testable import MediaTools
 
-/// Answers like the server without a network. Nothing here can start a real
-/// transfer: every presign fails, which is enough to show that a send was tried.
+/// Answers like the server without a network. Presigning fails unless a test allows it.
 @MainActor
 private final class FakeUploadServer: RecordingUploadServicing {
     private(set) var presigns = 0
     private(set) var completions: [String] = []
     /// Taken in order. Once empty, a completion succeeds.
     var completionErrors: [Error] = []
+    /// Taken in order. Once empty, presigning succeeds.
+    var presignErrors: [Error] = Array(repeating: APIError.invalidFile(message: "No transfer in tests"), count: 50)
+    /// Runs while a completion is on its way, before its answer.
+    var duringCompletion: (() async -> Void)?
 
     func getAudioItem(_ id: String, expectedOwnerID: String?) async throws -> AudioTranscription {
         throw URLError(.notConnectedToInternet)
@@ -18,10 +21,16 @@ private final class FakeUploadServer: RecordingUploadServicing {
     }
     func presignAudioUpload(filename: String, mimeType: String, sizeBytes: Int64, expectedOwnerID: String?) async throws -> AudioUploadPresignResponse {
         presigns += 1
-        throw APIError.invalidFile(message: "No transfer in tests")
+        if !presignErrors.isEmpty { throw presignErrors.removeFirst() }
+        return AudioUploadPresignResponse(
+            uploadUrl: URL(string: "https://storage.invalid/\(presigns)")!, objectKey: "audio/\(presigns).m4a",
+            storedName: "\(presigns).m4a", uploadId: "u", expiresIn: "360m"
+        )
     }
     func completeAudioUpload(_ completion: AudioUploadCompleteRequest, expectedOwnerID: String?) async throws -> AudioTranscription {
         completions.append(completion.objectKey)
+        await duringCompletion?()
+        duringCompletion = nil
         if !completionErrors.isEmpty { throw completionErrors.removeFirst() }
         let data = Data(#"{"id":"remote-1","title":"Memo","status":"pending"}"#.utf8)
         return try APIClient.makeDecoder().decode(AudioTranscription.self, from: data)
@@ -60,6 +69,10 @@ final class UploadRecoveryTests: XCTestCase {
     private var server: FakeUploadServer!
     private var backgroundTime: BackgroundTimeLog!
     private var recordingID: UUID!
+    /// What would have been handed to iOS. No test starts a real transfer.
+    private var transfers: [BackgroundUploadMetadata] = []
+    private var waits: [TimeInterval] = []
+    private var skipsWaits = false
 
     /// Leaves one recording in the state it has while iOS is sending it.
     override func setUp() async throws {
@@ -90,7 +103,15 @@ final class UploadRecoveryTests: XCTestCase {
             localAccountDefaults: defaults,
             aiProcessingConsent: consent,
             isForeground: { false },
-            beginBackgroundTime: { [backgroundTime] in backgroundTime!.begin($0) }
+            beginBackgroundTime: { [backgroundTime] in backgroundTime!.begin($0) },
+            waitBeforeRetry: { [weak self] seconds in
+                self?.waits.append(seconds)
+                try? await Task.sleep(for: self?.skipsWaits == true ? .milliseconds(10) : .seconds(seconds))
+            },
+            startTransfer: { [weak self] _, _, metadata, beforeResume in
+                beforeResume(1)
+                self?.transfers.append(metadata)
+            }
         )
     }
 
@@ -102,14 +123,19 @@ final class UploadRecoveryTests: XCTestCase {
     }
 
     private var state: LocalRecordingState? { recorder.recording(withID: recordingID)?.state }
+    private var row: String { recorder.recording(withID: recordingID)?.recoveryDescription ?? "" }
 
-    private func failTransfer(afterRetries attempt: Int? = nil) {
+    private func firstTransfer(failuresBefore: Int? = nil) -> BackgroundUploadMetadata {
+        BackgroundUploadMetadata(
+            recordingID: recordingID, ownerID: "owner-a", filename: "memo.m4a",
+            objectKey: Self.objectKey, sizeBytes: 42, mimeType: "audio/mp4",
+            contentType: "meeting", failedTransfers: failuresBefore
+        )
+    }
+
+    private func failTransfer(_ transfer: BackgroundUploadMetadata? = nil) {
         uploader.receiveBackgroundUploadEvent(.failed(
-            metadata: BackgroundUploadMetadata(
-                recordingID: recordingID, ownerID: "owner-a", filename: "memo.m4a",
-                objectKey: Self.objectKey, sizeBytes: 42, mimeType: "audio/mp4",
-                contentType: "meeting", retryAttempt: attempt
-            ),
+            metadata: transfer ?? firstTransfer(),
             message: "Upload was rejected with HTTP 503.",
             shouldRetry: true
         ))
@@ -154,7 +180,7 @@ final class UploadRecoveryTests: XCTestCase {
 
     /// The count travels with the transfer, so a new launch continues the backoff.
     func testRepeatedFailuresKeepBackingOffAfterARelaunch() async throws {
-        failTransfer(afterRetries: 5)
+        failTransfer(firstTransfer(failuresBefore: 5))
 
         let started = ContinuousClock.now
         await uploader.finishUrgentUploadWork()
@@ -166,20 +192,54 @@ final class UploadRecoveryTests: XCTestCase {
         XCTAssertEqual(state, .waitingForUpload)
     }
 
-    func testTheRetryCountTravelsWithATransferAndOlderTransfersStillDecode() throws {
-        let sent = BackgroundUploadMetadata(
-            recordingID: recordingID, ownerID: "owner-a", filename: "memo.m4a",
-            objectKey: Self.objectKey, sizeBytes: 42, mimeType: "audio/mp4",
-            contentType: "meeting", retryAttempt: 3
-        )
-        let data = try JSONEncoder().encode(sent)
-        XCTAssertEqual(try JSONDecoder().decode(BackgroundUploadMetadata.self, from: data).retryAttempt, 3)
+    /// Waiting offline sends nothing, so the first transfer starts with a clean count.
+    /// Otherwise its first failure would wait a minute, longer than iOS keeps the app awake.
+    func testTimeSpentOfflineDoesNotCountAsFailedTransfers() async throws {
+        skipsWaits = true
+        server.presignErrors = Array(repeating: URLError(.notConnectedToInternet), count: 5)
+        recorder.markWaitingForUpload(recordingID)
+        uploader.resumePendingWork()
+        try await wait { transfers.count == 1 }
+        XCTAssertEqual(waits, [2, 4, 8, 16, 32])
+
+        failTransfer(try XCTUnwrap(transfers.first))
+        XCTAssertEqual(backgroundTime.held.filter { $0.hasPrefix("retry-") }.count, 1)
+        try await wait { transfers.count == 2 }
+        XCTAssertEqual(waits.last, 2)
+    }
+
+    func testAFileThatStorageKeepsRefusingBacksOff() async throws {
+        skipsWaits = true
+        server.presignErrors = []
+        failTransfer()
+        for count in 1...4 {
+            try await wait { transfers.count == count }
+            failTransfer(try XCTUnwrap(transfers.last))
+        }
+        try await wait { transfers.count == 5 }
+        XCTAssertEqual(waits, [2, 4, 8, 16, 32])
+        XCTAssertEqual(transfers.map(\.failedTransfers), [1, 2, 3, 4, 5], "The next launch reads the count from here")
+    }
+
+    func testALateFailureDoesNotSendAnAcceptedRecordingAgain() async throws {
+        uploader.resumePendingWork()
+        try await wait { state == .serverProcessing }
+
+        failTransfer()
+
+        XCTAssertEqual(state, .serverProcessing)
+        XCTAssertTrue(waits.isEmpty)
+    }
+
+    func testTheFailureCountTravelsWithATransferAndOlderTransfersStillDecode() throws {
+        let data = try JSONEncoder().encode(firstTransfer(failuresBefore: 3))
+        XCTAssertEqual(try JSONDecoder().decode(BackgroundUploadMetadata.self, from: data).failedTransfers, 3)
 
         // A transfer that the previous app version started has no count.
         var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
-        fields["retryAttempt"] = nil
+        fields["failedTransfers"] = nil
         let older = try JSONSerialization.data(withJSONObject: fields)
-        XCTAssertNil(try JSONDecoder().decode(BackgroundUploadMetadata.self, from: older).retryAttempt)
+        XCTAssertNil(try JSONDecoder().decode(BackgroundUploadMetadata.self, from: older).failedTransfers)
     }
 
     // MARK: A result nobody heard
@@ -195,7 +255,7 @@ final class UploadRecoveryTests: XCTestCase {
 
     func testAnUploadThatNeverArrivedIsSentAgain() async throws {
         server.completionErrors = [
-            APIError.httpError(statusCode: 502, code: "storage_error", message: "Uploaded object could not be verified"),
+            APIError.httpError(statusCode: 404, code: "upload_not_found", message: "The uploaded file is not in storage. Send it again."),
         ]
         uploader.resumePendingWork()
         try await wait { server.presigns == 1 }
@@ -212,6 +272,72 @@ final class UploadRecoveryTests: XCTestCase {
 
         try await wait { state == .serverProcessing }
         XCTAssertEqual(server.completions, [Self.objectKey, Self.objectKey])
+        XCTAssertEqual(server.presigns, 0)
+    }
+
+    /// A server from before `upload_not_found` gives this answer for a missing file too.
+    func testAServerThatCannotCheckIsAskedAFewTimesThenThePersonDecides() async throws {
+        skipsWaits = true
+        server.presignErrors = []
+        server.completionErrors = Array(
+            repeating: APIError.httpError(statusCode: 502, code: "storage_error", message: "Uploaded object could not be verified"),
+            count: 50
+        )
+        uploader.resumePendingWork()
+        try await wait { state == .uploadFailed }
+
+        XCTAssertEqual(server.completions.count, RecordingUploadCoordinator.maximumUnverifiedChecks)
+        XCTAssertEqual(waits, [2, 4, 8, 16])
+        XCTAssertTrue(row.contains("Try again to send it"), row)
+        uploader.resumePendingWork()
+        try await Task.sleep(for: .seconds(1.3))
+        XCTAssertEqual(state, .uploadFailed, "Opening the app must not start over")
+        XCTAssertTrue(transfers.isEmpty)
+
+        uploader.queue(try XCTUnwrap(recorder.recording(withID: recordingID)))
+        try await wait { transfers.count == 1 }
+        XCTAssertEqual(state, .uploading)
+    }
+
+    func testAResultThatArrivesDuringTheCheckIsFinished() async throws {
+        server.completionErrors = [URLError(.networkConnectionLost)]
+        server.duringCompletion = { [unowned self] in
+            uploader.receiveBackgroundUploadEvent(.completed(metadata: firstTransfer()))
+        }
+        uploader.resumePendingWork()
+        try await wait { state == .serverProcessing }
+
+        XCTAssertEqual(state, .serverProcessing)
+        XCTAssertEqual(server.completions.count, 2)
+        XCTAssertEqual(server.presigns, 0)
+    }
+
+    func testAFailureThatArrivesDuringTheCheckIsRetried() async throws {
+        skipsWaits = true
+        server.presignErrors = []
+        server.completionErrors = [URLError(.networkConnectionLost)]
+        server.duringCompletion = { [unowned self] in
+            failTransfer()
+            // Long enough for the retry to come due while the check is still running.
+            try? await Task.sleep(for: .milliseconds(200))
+        }
+        uploader.resumePendingWork()
+        try await wait { transfers.count == 1 }
+
+        XCTAssertEqual(transfers.count, 1)
+        XCTAssertEqual(waits, [2])
+    }
+
+    func testACheckThatNeedsSignInSaysSoAndRunsAgainWhenTheAppOpens() async throws {
+        server.completionErrors = [APIError.authenticationRequired(message: "Sign in")]
+        uploader.resumePendingWork()
+        try await wait { server.completions.count == 1 && row.contains("Sign in") }
+        XCTAssertEqual(row, "Recording is safe on this iPhone. Sign in to finish sending it.")
+        XCTAssertEqual(state, .uploading)
+
+        uploader.resumePendingWork()
+        try await wait { state == .serverProcessing }
+        XCTAssertEqual(state, .serverProcessing)
         XCTAssertEqual(server.presigns, 0)
     }
 }
