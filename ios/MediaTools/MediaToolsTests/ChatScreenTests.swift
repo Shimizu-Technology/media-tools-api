@@ -131,7 +131,8 @@ final class ChatScreenTests: XCTestCase {
         _ = try await waitUntilRestingAtTheEnd("The newest answer is in view")
     }
 
-    func testEveryFailedRefreshShowsAndSpeaksItsNote() async throws {
+    /// Shows a long answer whose refresh failed, with the note at the end in view.
+    private func showAFailedRefresh() async throws -> (model: ChatViewModel, scroll: UIScrollView) {
         let turn = [
             ChatMessage(id: "q", role: "user", content: "When?", citations: nil),
             ChatMessage(id: "a", role: "assistant", content: longAnswer("Long") + "\n" + longAnswer("Longer"), citations: nil),
@@ -150,7 +151,11 @@ final class ChatScreenTests: XCTestCase {
         model.input = "When?"
         await model.send()
         try await waitUntil("The first note is spoken") { !announcements.isEmpty }
-        let scroll = try await waitUntilRestingAtTheEnd("The first note is in view")
+        return (model, try await waitUntilRestingAtTheEnd("The first note is in view"))
+    }
+
+    func testEveryFailedRefreshShowsAndSpeaksItsNote() async throws {
+        let (model, scroll) = try await showAFailedRefresh()
         XCTAssertEqual(announcements, [RefreshFailedNote.message])
 
         // Reading the start of the answer when the next refresh fails.
@@ -160,6 +165,35 @@ final class ChatScreenTests: XCTestCase {
         try await waitUntil("The second note is spoken") { announcements.count > 1 }
         _ = try await waitUntilRestingAtTheEnd("The second note is in view")
         XCTAssertEqual(announcements, [RefreshFailedNote.message, RefreshFailedNote.message])
+    }
+
+    /// Takes space from the chat as the keyboard does. A simulator shows a real
+    /// one or not, depending on its settings, and at no fixed moment (#198).
+    /// This is taller, so it takes space even above a real one.
+    private func raiseAKeyboard(over scroll: UIScrollView, line: UInt = #line) async throws {
+        let before = scroll.bounds.height
+        window?.rootViewController?.additionalSafeAreaInsets.bottom = 400
+        try await waitUntil("The keyboard takes space", line: line) { scroll.bounds.height < before - 50 }
+    }
+
+    func testAKeyboardThatComesUpLateDoesNotCoverTheNote() async throws {
+        let (_, scroll) = try await showAFailedRefresh()
+        try await raiseAKeyboard(over: scroll)
+        _ = try await waitUntilRestingAtTheEnd("The note is still in view")
+    }
+
+    func testAKeyboardDoesNotMoveAReaderWhoScrolledAway() async throws {
+        let (_, scroll) = try await showAFailedRefresh()
+        // SwiftUI learns from this call that a finger moves the conversation.
+        try XCTUnwrap(scroll.delegate).scrollViewWillBeginDragging?(scroll)
+        let start = -scroll.adjustedContentInset.top
+        scroll.setContentOffset(CGPoint(x: 0, y: start), animated: false)
+        try await raiseAKeyboard(over: scroll)
+        // As long as the other test needs to see the chat at rest.
+        let refreshes = ScreenRefreshes()
+        defer { refreshes.stop() }
+        for _ in 0..<30 { await refreshes.next() }
+        XCTAssertEqual(scroll.contentOffset.y, start, accuracy: 1)
     }
 
     /// Every answer is laid out at once, so drawing them all again for each

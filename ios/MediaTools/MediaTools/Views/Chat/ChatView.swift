@@ -6,6 +6,8 @@ struct ChatView: View {
 
     private let announce: (String) -> Void
     @State private var model: ChatViewModel
+    /// Whether the end was the last thing scrolled to, and not by hand.
+    @State private var keepsEndInView = false
     @State private var reportTarget: AIContentReportTarget?
 
     init(itemType: String, itemId: String, onCitationTap: ((Citation) -> Void)? = nil) {
@@ -60,7 +62,7 @@ struct ChatView: View {
 
                         if model.refreshFailed {
                             RefreshFailedNote { await model.load() }
-                                .id("refresh-failed")
+                                .id(Self.refreshFailedID)
                         }
                     }
                     .readingMeasure()
@@ -68,15 +70,23 @@ struct ChatView: View {
                     .padding(.vertical)
                 }
                 .onChange(of: model.messages.count) {
-                    withMotion(Theme.quick) {
-                        proxy.scrollTo(model.messages.last?.stableId, anchor: .bottom)
-                    }
+                    scroll(proxy, to: model.messages.last?.stableId)
                 }
                 // Earlier answers just left the screen, so the reason must be on it.
                 // A count, because a second failure in a row hides answers again.
                 .onChange(of: model.failedRefreshes) {
-                    withMotion(Theme.quick) { proxy.scrollTo("refresh-failed", anchor: .bottom) }
+                    scroll(proxy, to: Self.refreshFailedID)
                     announce(RefreshFailedNote.message)
+                }
+                // The keyboard can come up during or after a scroll to the end and
+                // cover what it just showed. SwiftUI leaves the offset alone then,
+                // even with a default scroll anchor or a scroll position (#198).
+                .onScrollGeometryChange(for: CGFloat.self) { $0.containerSize.height } action: { _, _ in
+                    guard keepsEndInView else { return }
+                    scroll(proxy, to: model.refreshFailed ? Self.refreshFailedID : model.messages.last?.stableId)
+                }
+                .onScrollPhaseChange { _, phase in
+                    if phase == .interacting { keepsEndInView = false }
                 }
             }
 
@@ -97,6 +107,13 @@ struct ChatView: View {
         } message: {
             Text(model.error ?? "Please try again.")
         }
+    }
+
+    private static let refreshFailedID = "refresh-failed"
+
+    private func scroll(_ proxy: ScrollViewProxy, to id: String?) {
+        keepsEndInView = true
+        withMotion(Theme.quick) { proxy.scrollTo(id, anchor: .bottom) }
     }
 
     private func openCitation(_ citation: Citation) {
