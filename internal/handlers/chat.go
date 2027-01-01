@@ -257,6 +257,62 @@ func (h *Handler) saveChatTurn(c *gin.Context, session *models.TranscriptChatSes
 	})
 }
 
+// chatEvidenceBudget is how many bytes of passages one question may send,
+// counting the ID, title and times around each. It holds a 48,000-character
+// recording even when its passages average only 40 characters. That is about
+// 90,000 tokens: it fits the 128,000-token models a caller can still choose,
+// and stays below the 272,000 tokens where GPT-6 prices double.
+const chatEvidenceBudget = 240_000
+
+// followUpQuestions is how many earlier questions help choose passages, so
+// "and who pays for it?" still looks for what "it" was.
+const followUpQuestions = 3
+
+// chatPassages returns every passage of an item. An item from before passages
+// were stored gets them now.
+func (h *Handler) chatPassages(ctx context.Context, itemType, itemID, title, text string) ([]summary.EvidenceSegment, error) {
+	passages, err := h.DB.ListMediaSegments(ctx, itemType, itemID)
+	if err != nil {
+		return nil, err
+	}
+	if len(passages) == 0 {
+		legacy := evidenceservice.ChunkText(text, 1_200)
+		if err := h.DB.EnsureLegacyMediaSegments(ctx, itemType, itemID, text, legacy, nil); err != nil {
+			log.Printf("Legacy evidence backfill failed (%s:%s): %v", itemType, itemID, err)
+			return nil, nil
+		}
+		if passages, err = h.DB.ListMediaSegments(ctx, itemType, itemID); err != nil {
+			return nil, err
+		}
+	}
+	return evidenceservice.ToSummarySegments(passages, title), nil
+}
+
+// chooseEvidence returns all passages of one item if they fit the budget, and
+// otherwise the ones that suit the conversation best. The last message of the
+// history is the question being asked.
+func (h *Handler) chooseEvidence(ctx context.Context, passages []summary.EvidenceSegment, history []summary.ChatMessage, budget int) ([]summary.EvidenceSegment, error) {
+	if evidenceservice.Size(passages) <= budget {
+		return passages, nil
+	}
+	questions := []string{}
+	for i := len(history) - 1; i >= 0 && len(questions) <= followUpQuestions; i-- {
+		if history[i].Role == "user" {
+			questions = append(questions, history[i].Content)
+		}
+	}
+	terms := evidenceservice.QuestionTerms(questions)
+	words := make([][]string, len(terms))
+	for i, term := range terms {
+		words[i] = term.Forms
+	}
+	matches, err := h.DB.MatchMediaSegments(ctx, passages[0].ItemType, passages[0].ItemID, words)
+	if err != nil {
+		return nil, err
+	}
+	return evidenceservice.Select(passages, terms, matches, budget), nil
+}
+
 func (h *Handler) postChatResponse(c *gin.Context, target *chatTarget, req models.CreateChatMessageRequest) {
 	req.Model = strings.TrimSpace(req.Model)
 
@@ -324,30 +380,16 @@ func (h *Handler) postChatResponse(c *gin.Context, target *chatTarget, req model
 		Content: req.Message,
 	})
 
-	segments, err := h.DB.SearchMediaSegments(
-		c.Request.Context(),
-		target.ItemType,
-		target.ItemID,
-		req.Message,
-		15,
-	)
+	segments, err := h.chatPassages(c.Request.Context(), target.ItemType, target.ItemID, target.Title, target.Text)
+	if err == nil {
+		segments, err = h.chooseEvidence(c.Request.Context(), segments, chatHistory, chatEvidenceBudget)
+	}
 	if err != nil {
+		log.Printf("Chat evidence load failed (%s:%s): %v", target.ItemType, target.ItemID, err)
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
 			Error: "database_error", Message: "Failed to retrieve source evidence", Code: http.StatusInternalServerError,
 		})
 		return
-	}
-	if len(segments) == 0 {
-		legacy := evidenceservice.ChunkText(target.Text, 1_200)
-		if len(legacy) > 0 {
-			if err := h.DB.EnsureLegacyMediaSegments(c.Request.Context(), target.ItemType, target.ItemID, target.Text, legacy, nil); err != nil {
-				log.Printf("Legacy evidence backfill failed (%s:%s): %v", target.ItemType, target.ItemID, err)
-			} else {
-				segments, _ = h.DB.SearchMediaSegments(
-					c.Request.Context(), target.ItemType, target.ItemID, req.Message, 15,
-				)
-			}
-		}
 	}
 	if len(segments) == 0 {
 		c.JSON(http.StatusConflict, models.ErrorResponse{
@@ -359,7 +401,7 @@ func (h *Handler) postChatResponse(c *gin.Context, target *chatTarget, req model
 	answer, err := h.Summarizer.ChatEvidence(
 		dispatchContext,
 		target.ContextLabel,
-		evidenceservice.ToSummarySegments(segments, target.Title),
+		segments,
 		chatHistory,
 		req.Model,
 	)

@@ -337,28 +337,24 @@ func (h *Handler) PostCollectionChat(c *gin.Context) {
 	}
 	chatHistory = append(chatHistory, summary.ChatMessage{Role: "user", Content: req.Message})
 
-	evidenceSegments := make([]summary.EvidenceSegment, 0, min(30, len(contents)*6))
-	for _, content := range contents {
-		segments, searchErr := h.DB.SearchMediaSegments(
-			c.Request.Context(), content.ItemType, content.ItemID, req.Message, 6,
-		)
-		if searchErr != nil {
-			log.Printf("Collection evidence search failed (%s:%s): %v", content.ItemType, content.ItemID, searchErr)
-			continue
+	// Every item gets an equal part of the budget, and what a short item
+	// leaves over goes to the longer ones.
+	passages := make([][]summary.EvidenceSegment, len(contents))
+	sizes := make([]int, len(contents))
+	for i, content := range contents {
+		passages[i], err = h.chatPassages(c.Request.Context(), content.ItemType, content.ItemID, content.Title, content.Text)
+		if err != nil {
+			log.Printf("Collection evidence load failed (%s:%s): %v", content.ItemType, content.ItemID, err)
 		}
-		if len(segments) == 0 {
-			legacy := evidenceservice.ChunkText(content.Text, 1_200)
-			if len(legacy) > 0 && h.DB.EnsureLegacyMediaSegments(c.Request.Context(), content.ItemType, content.ItemID, content.Text, legacy, nil) == nil {
-				segments, _ = h.DB.SearchMediaSegments(
-					c.Request.Context(), content.ItemType, content.ItemID, req.Message, 6,
-				)
-			}
+		sizes[i] = evidenceservice.Size(passages[i])
+	}
+	var evidenceSegments []summary.EvidenceSegment
+	for i, budget := range shareBudget(sizes, chatEvidenceBudget) {
+		chosen, err := h.chooseEvidence(c.Request.Context(), passages[i], chatHistory, budget)
+		if err != nil {
+			log.Printf("Collection evidence search failed (%s:%s): %v", contents[i].ItemType, contents[i].ItemID, err)
 		}
-		evidenceSegments = append(evidenceSegments, evidenceservice.ToSummarySegments(segments, content.Title)...)
-		if len(evidenceSegments) >= 30 {
-			evidenceSegments = evidenceSegments[:30]
-			break
-		}
+		evidenceSegments = append(evidenceSegments, chosen...)
 	}
 	if len(evidenceSegments) == 0 {
 		c.JSON(http.StatusConflict, models.ErrorResponse{
@@ -407,34 +403,11 @@ func buildCollectionContext(contents []database.CollectionItemContent, maxBytes 
 		return truncateUTF8(strings.Join(headers, ""), maxBytes)
 	}
 
-	budget := maxBytes - headerBytes
-	allocations := make([]int, len(contents))
-	share := budget / len(contents)
-	used := 0
+	sizes := make([]int, len(contents))
 	for i, item := range contents {
-		allocations[i] = min(len(item.Text), share)
-		used += allocations[i]
+		sizes[i] = len(item.Text)
 	}
-	for remaining := budget - used; remaining > 0; {
-		active := 0
-		for i, item := range contents {
-			if allocations[i] < len(item.Text) {
-				active++
-			}
-		}
-		if active == 0 {
-			break
-		}
-		extra := max(1, remaining/active)
-		for i, item := range contents {
-			if allocations[i] >= len(item.Text) || remaining == 0 {
-				continue
-			}
-			add := min(extra, len(item.Text)-allocations[i], remaining)
-			allocations[i] += add
-			remaining -= add
-		}
-	}
+	allocations := shareBudget(sizes, maxBytes-headerBytes)
 
 	var combined strings.Builder
 	combined.Grow(maxBytes)
@@ -444,6 +417,30 @@ func buildCollectionContext(contents []database.CollectionItemContent, maxBytes 
 		combined.WriteString("\n\n")
 	}
 	return combined.String()
+}
+
+// shareBudget gives every item an equal part of the budget, then hands what
+// short items do not need to the longer ones.
+func shareBudget(sizes []int, budget int) []int {
+	allocations := make([]int, len(sizes))
+	for remaining := budget; remaining > 0; {
+		active := 0
+		for i, size := range sizes {
+			if allocations[i] < size {
+				active++
+			}
+		}
+		if active == 0 {
+			break
+		}
+		extra := max(1, remaining/active)
+		for i, size := range sizes {
+			add := min(extra, size-allocations[i], remaining)
+			allocations[i] += add
+			remaining -= add
+		}
+	}
+	return allocations
 }
 
 func truncateUTF8(value string, maxBytes int) string {

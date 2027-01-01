@@ -256,7 +256,7 @@ Requested style: %s
 	return &citedPartial{Output: output, Model: completion.Model, Prompt: prompt}, nil
 }
 
-// ChatEvidence answers against a small retrieved evidence set and returns only
+// ChatEvidence answers against the evidence chosen for a question and returns only
 // citations that the server can resolve.
 func (s *Service) ChatEvidence(
 	ctx context.Context,
@@ -766,26 +766,38 @@ func formatEvidence(segments []EvidenceSegment) string {
 	var builder strings.Builder
 	builder.WriteString("<SOURCE_EVIDENCE>\n")
 	for _, segment := range segments {
-		builder.WriteString("<SEGMENT id=\"")
-		builder.WriteString(segment.ID)
-		builder.WriteString("\"")
-		if segment.ItemTitle != "" {
-			builder.WriteString(" item=\"")
-			builder.WriteString(strings.ReplaceAll(segment.ItemTitle, `"`, `'`))
-			builder.WriteString("\"")
-		}
-		if segment.StartMS != nil {
-			builder.WriteString(fmt.Sprintf(" start_ms=\"%d\" end_ms=\"%d\"", *segment.StartMS, valueOr(segment.EndMS, *segment.StartMS)))
-		}
-		if segment.PageNumber != nil {
-			builder.WriteString(fmt.Sprintf(" page=\"%d\"", *segment.PageNumber))
-		}
-		builder.WriteString(">\n")
-		builder.WriteString(segment.Text)
-		builder.WriteString("\n</SEGMENT>\n")
+		writeEvidence(&builder, segment)
 	}
 	builder.WriteString("</SOURCE_EVIDENCE>")
 	return builder.String()
+}
+
+func writeEvidence(builder *strings.Builder, segment EvidenceSegment) {
+	builder.WriteString("<SEGMENT id=\"")
+	builder.WriteString(segment.ID)
+	builder.WriteString("\"")
+	if segment.ItemTitle != "" {
+		builder.WriteString(" item=\"")
+		builder.WriteString(strings.ReplaceAll(segment.ItemTitle, `"`, `'`))
+		builder.WriteString("\"")
+	}
+	if segment.StartMS != nil {
+		fmt.Fprintf(builder, " start_ms=\"%d\" end_ms=\"%d\"", *segment.StartMS, valueOr(segment.EndMS, *segment.StartMS))
+	}
+	if segment.PageNumber != nil {
+		fmt.Fprintf(builder, " page=\"%d\"", *segment.PageNumber)
+	}
+	builder.WriteString(">\n")
+	builder.WriteString(segment.Text)
+	builder.WriteString("\n</SEGMENT>\n")
+}
+
+// EvidenceBytes is the room one passage takes in the prompt. The ID, title and
+// times of a short passage are several times longer than its words.
+func EvidenceBytes(segment EvidenceSegment) int {
+	var builder strings.Builder
+	writeEvidence(&builder, segment)
+	return builder.Len()
 }
 
 func splitEvidenceBatches(segments []EvidenceSegment, budget int) [][]EvidenceSegment {
