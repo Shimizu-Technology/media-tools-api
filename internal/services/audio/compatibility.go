@@ -1,11 +1,9 @@
 package audio
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"io"
 	"reflect"
 	"slices"
 )
@@ -33,8 +31,8 @@ type Preprocessing struct {
 // Fingerprint names everything that produced a speech result. Paid work is
 // reused only when every field equals the current attempt's.
 //
-// A field added here joins the comparison by itself, because sameFingerprint
-// compares the whole JSON form instead of naming fields one by one.
+// A field added here joins the comparison by itself, because DecodeCheckpoint
+// compares the whole value instead of naming fields one by one.
 type Fingerprint struct {
 	Version        int           `json:"version"`
 	Source         string        `json:"source"` // SHA-256 of the original recording.
@@ -140,36 +138,28 @@ func EncodeCheckpoint(f Fingerprint, contentHash string, result *TranscriptionRe
 // includes unreadable rows: a redo costs one request, while a wrong reuse puts
 // another model's words or timings into the transcript unnoticed.
 func DecodeCheckpoint(raw []byte, want Fingerprint, contentHash string) (*TranscriptionResult, bool) {
-	// An unfamiliar field was written by a version that knew about something
-	// this one cannot compare.
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	var saved struct {
-		checkpoint
-		Fingerprint json.RawMessage `json:"fingerprint"` // Raw, because sameFingerprint needs to see what is missing.
-	}
-	if dec.Decode(&saved) != nil {
+	var saved checkpoint
+	if json.Unmarshal(raw, &saved) != nil || !readsBackUnchanged(raw, saved) {
 		return nil, false
 	}
-	if _, err := dec.Token(); err != io.EOF {
-		return nil, false
-	}
-	if !want.Complete() || contentHash == "" || !sameFingerprint(saved.Fingerprint, want) ||
+	if !want.Complete() || contentHash == "" || saved.Fingerprint != want ||
 		saved.ContentHash != contentHash || saved.Result == nil || !want.AcceptsModel(saved.Result.Model) {
 		return nil, false
 	}
 	return saved.Result, true
 }
 
-// sameFingerprint compares the saved JSON itself. Decoding into a struct first
-// would turn a missing or null field into that type's zero value, and zero is a
-// real setting for overlap_seconds.
-func sameFingerprint(raw json.RawMessage, want Fingerprint) bool {
-	encoded, err := json.Marshal(want)
+// readsBackUnchanged reports whether writing the decoded row again gives the
+// JSON that was read. Decoding fills a missing or null field with that type's
+// zero value, and zero means something here: no overlap, silence, or the start
+// of the chunk. A row we wrote has every field and no unfamiliar ones, so any
+// difference means it was damaged or came from another version.
+func readsBackUnchanged(raw []byte, decoded checkpoint) bool {
+	encoded, err := json.Marshal(decoded)
 	if err != nil {
 		return false
 	}
-	var saved, expected any
-	return json.Unmarshal(raw, &saved) == nil && json.Unmarshal(encoded, &expected) == nil &&
-		reflect.DeepEqual(saved, expected)
+	var before, after any
+	return json.Unmarshal(raw, &before) == nil && json.Unmarshal(encoded, &after) == nil &&
+		reflect.DeepEqual(before, after)
 }

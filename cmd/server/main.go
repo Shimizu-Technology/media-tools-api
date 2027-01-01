@@ -99,24 +99,8 @@ func main() {
 	}
 	ytDlpCookiesConfigured := cookiesPath != ""
 
-	audioTranscriber := audio.NewTranscriberWithOptions(cfg.OpenAIAPIKey, audio.TranscriberOptions{
-		Model:    cfg.OpenAITranscriptionModel,
-		Language: cfg.OpenAITranscriptionLanguage,
-		Prompt:   cfg.OpenAITranscriptionPrompt,
-	})
+	audioTranscriber := newAudioTranscriber(cfg)
 	if audioTranscriber.IsConfigured() {
-		modelHint := strings.TrimSpace(cfg.OpenAITranscriptionModel)
-		if modelHint == "" {
-			modelHint = "whisper-1"
-		}
-		languageHint := strings.TrimSpace(cfg.OpenAITranscriptionLanguage)
-		switch {
-		case languageHint == "":
-			languageHint = "en"
-		case strings.EqualFold(languageHint, "auto") || strings.EqualFold(languageHint, "detect"):
-			languageHint = "auto-detect"
-		}
-		log.Printf("✅ Audio transcription enabled (model=%s, language=%s)", modelHint, languageHint)
 		// Enable Whisper as fallback for YouTube transcripts when subtitles fail
 		whisperAdapter := audio.NewWhisperAdapter(audioTranscriber)
 		extractor.SetWhisperFallback(whisperAdapter)

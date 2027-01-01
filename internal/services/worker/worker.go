@@ -1807,6 +1807,10 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 
 	var transcriptionParts []string
 	chunkSeconds := 0
+	// How long the audio really is, for bounding citations. Some headers only
+	// estimate it, and raw .aac has none, so prefer the length of the copy we
+	// prepare below: ffmpeg decoded all of the source to make it.
+	audioDuration := sourceDuration
 	// If duration probing fails, prefer safe chunking. Splitting a short file into
 	// one part costs little, while silently reverting to a single Whisper request
 	// can recreate the long-silence hallucination this path is meant to contain.
@@ -1860,6 +1864,11 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 			bytesToMB(fileInfo.Size()),
 			bytesToMB(compressedInfo.Size()),
 		)
+		if preparedDuration, err := probeMediaDuration(ctx, compressedPath); err == nil {
+			audioDuration = preparedDuration
+		} else {
+			log.Printf("⚠️  Audio job %s could not measure its prepared audio; citations use the source's reported length: %v", at.ID, err)
+		}
 
 		if compressedInfo.Size() > whisperTargetBytes || shouldChunkForRecovery {
 			segmentSeconds := whisperInitialSegmentSeconds
@@ -1965,14 +1974,15 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 		transcriptText = cleanedText
 		language = result.Language
 		duration = result.Duration
-		// Headers can understate a recording's length. The provider decoded all
-		// of it, so the longer of the two cannot cut off real citations.
-		transcriptionSegments = audio.CapSegments(cleanedSegments, max(sourceDuration, result.Duration))
+		// A source sent as it is still has only its reported length. The
+		// provider decoded all of it, so the longer of the two cannot cut off
+		// real citations.
+		transcriptionSegments = audio.CapSegments(cleanedSegments, max(audioDuration, result.Duration))
 	} else {
 		currentStage = "provider"
 		languageCounts := map[string]int{}
 		chunkResults, chunkStats, chunkErr := p.transcribeChunksWithLeaseAndTimings(
-			dispatchCtx, lease, at.ID, payload.OriginalName, transcriptionParts, fingerprint, sourceDuration,
+			dispatchCtx, lease, at.ID, payload.OriginalName, transcriptionParts, fingerprint, audioDuration,
 		)
 		if chunkStats.checkpointObserved {
 			stages.Checkpoint = diagnostics.ObservedDuration(chunkStats.checkpointDuration)
@@ -2369,17 +2379,17 @@ func (p *Pool) transcribeChunksWithLeaseAndTimings(
 	audioID, originalName string,
 	paths []string,
 	fingerprint audio.Fingerprint,
-	sourceDuration float64,
+	audioDuration float64,
 ) ([]chunkTranscription, chunkTimingStats, error) {
 	if len(paths) == 0 {
 		return nil, chunkTimingStats{}, nil
 	}
-	if sourceDuration < fingerprint.Preprocessing.ChunkStart(len(paths)-1)-1 {
+	if audioDuration < fingerprint.Preprocessing.ChunkStart(len(paths)-1)-1 {
 		// The recording cannot end before its last chunk starts, so this length
 		// is wrong or unknown. Chunk lengths still bound the times. The second
 		// of slack is for encoder padding, which can add a tiny extra chunk
 		// right where the recording ends.
-		sourceDuration = 0
+		audioDuration = 0
 	}
 	concurrency := min(max(1, p.chunkConcurrency), len(paths))
 	chunkCtx, cancel := context.WithCancel(ctx)
@@ -2469,8 +2479,8 @@ func (p *Pool) transcribeChunksWithLeaseAndTimings(
 				chunkStart := fingerprint.Preprocessing.ChunkStart(index)
 				// The audio we sent sets the limit, whatever the provider says.
 				chunkLimit := chunkStart + float64(fingerprint.Preprocessing.ChunkSeconds)
-				if sourceDuration > 0 {
-					chunkLimit = max(chunkStart, min(chunkLimit, sourceDuration))
+				if audioDuration > 0 {
+					chunkLimit = max(chunkStart, min(chunkLimit, audioDuration))
 				}
 				chunkEnd := chunkLimit
 				if result.Duration > 0 {
@@ -2643,10 +2653,13 @@ func isRetryableError(err error) bool {
 // transcribeFileWithRetry calls the Whisper API with exponential backoff retry.
 // Only retries transient failures (5xx, timeouts, network errors).
 // Non-retryable errors (400, 401) fail immediately.
+// An answer without a transcription gets one more try. It is not counted as
+// transient, because that would also restart the whole job.
 // maxAttempts is the total number of attempts (e.g., 4 = 1 initial + 3 retries).
 // Backoff: 1s, 4s, 16s (exponential with base 4).
 func (p *Pool) transcribeFileWithRetry(ctx context.Context, path, originalName string, maxAttempts int, observe func(time.Duration)) (*audio.TranscriptionResult, error) {
 	var lastErr error
+	retriedEmptyAnswer := false
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
 			backoff := time.Duration(1<<(2*uint(attempt-1))) * time.Second // 1s, 4s, 16s
@@ -2680,6 +2693,11 @@ func (p *Pool) transcribeFileWithRetry(ctx context.Context, path, originalName s
 		}
 		lastErr = err
 		log.Printf("⚠️  Whisper attempt %d/%d failed for %s: %v", attempt+1, maxAttempts, "[recording]", err)
+
+		if errors.Is(err, audio.ErrNoTranscription) && !retriedEmptyAnswer {
+			retriedEmptyAnswer = true
+			continue
+		}
 
 		// Don't retry non-transient errors (4xx, bad format, etc). For some minutes after
 		// credits are added, OpenAI still refuses an occasional request for having none,

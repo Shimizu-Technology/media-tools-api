@@ -20,8 +20,9 @@ words or times into the transcript without anyone noticing.
 | Alignment | `provider-segments` (the speech model times its own words) |
 | Preprocessing | codec, bitrate, sample rate, channels, chunk seconds, overlap seconds |
 
-The chunk's own SHA-256 must match too. The saved fingerprint is compared as
-JSON, so a field that is missing or `null` never counts as zero.
+The chunk's own SHA-256 must match too. A saved row must also read back exactly
+as we would write it, so a field that is missing or `null` never counts as zero,
+and a damaged result such as `{}` never counts as silence.
 
 ## Which model ran
 
@@ -45,7 +46,8 @@ Every name on a list must be the same model. List `""` only when the requested
 model is itself a pinned version. Changing a list redoes the saved chunks of
 recordings in progress. An answer from a model that is not accepted is used for
 that attempt but not saved. The setting is in code only, so changing
-`OPENAI_TRANSCRIPTION_MODEL` alone gives a route that does not resume.
+`OPENAI_TRANSCRIPTION_MODEL` alone gives a route that does not resume. The
+server logs a warning at startup when that is the case.
 
 ## Storage and mixed versions
 
@@ -70,12 +72,15 @@ Every answer goes through `audio.NormalizeResult`, for recordings and for
 captionless videos:
 
 - A 200 answer needs a `text` field, or at least one segment or word with text
-  in it. Anything else, such as `{}` or `{"status":"queued"}`, is an error. It
-  is not saved, and the chunk fails like any other.
+  in it. Anything else, such as `{}` or `{"status":"queued"}`, is an error and
+  is not saved. For recordings the worker asks once more, within the same charge
+  to the account. A second such answer fails the chunk like any other error.
 - Times are seconds from the start of the audio that was sent.
   `ShiftSegments` moves them onto the source timeline once, after loading.
   For recordings, `CapSegments` then ends each citation no later than its chunk
-  and the recording.
+  and the recording. The recording's length is measured on the MP3 we prepared,
+  because a source can report less than it holds: raw `.aac` only has an
+  estimate. The reported length is used when there is no prepared copy to measure.
 - `duration` is optional. Without it, a chunk ends at its known length or at the
   end of the recording, whichever comes first.
 - A missing language, speaker or confidence value stays missing.

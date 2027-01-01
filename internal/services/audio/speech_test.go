@@ -322,6 +322,10 @@ func TestOverlapBoundaryCases(t *testing.T) {
 			timedChunk(0, 0, 2, word("we", 7, 7.3), word("approved", 8, 8.5), word("the", 8.6, 8.9), word("bud", 9.6, 10)),
 			timedChunk(1, 8, 2, word("proved", 8.1, 8.5), word("the", 8.6, 8.9), word("budget", 9.6, 10.2), word("today", 10.4, 10.8)),
 		}, "we approved the budget today"},
+		{"passage ends in a timed dash", []SpeechChunk{
+			timedChunk(0, 0, 2, word("we", 7, 7.3), word("agreed", 8, 8.4), word("—", 8.4, 8.8), word("bud", 9.6, 10)),
+			timedChunk(1, 8, 2, word("agreed", 8, 8.4), word("—", 8.4, 8.8), word("budget", 9.6, 10.2), word("today", 10.4, 10.8)),
+		}, "we agreed — budget today"},
 		{"spelled differently in the middle", []SpeechChunk{
 			timedChunk(0, 0, 2, word("in", 7, 7.3), word("Hagatna", 9.05, 9.5)),
 			timedChunk(1, 8, 2, word("Hagåtña", 8.95, 9.5), word("village", 10.1, 10.5)),

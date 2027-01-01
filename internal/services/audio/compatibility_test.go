@@ -58,7 +58,7 @@ func TestCheckpointReuseRequiresEveryFieldToMatch(t *testing.T) {
 			}
 			if changed == base {
 				// Overlap is already zero, which is a known value. A missing
-				// overlap is not: see TestMissingFingerprintFieldIsNotZero.
+				// overlap is not: see TestMissingCheckpointFieldIsNotZero.
 				continue
 			}
 			if changed.CheckpointKey("chunk") == base.CheckpointKey("chunk") {
@@ -85,37 +85,49 @@ func TestCheckpointReuseRequiresEveryFieldToMatch(t *testing.T) {
 }
 
 // A field that is absent or null is unknown, even where Go's zero value happens
-// to be today's setting. Only the serialized form can show the difference.
-func TestMissingFingerprintFieldIsNotZero(t *testing.T) {
+// to mean something, such as no overlap or silence. Only the serialized form can
+// show the difference.
+func TestMissingCheckpointFieldIsNotZero(t *testing.T) {
 	want := testFingerprint(TranscriberOptions{})
-	raw, err := EncodeCheckpoint(want, "chunk", &TranscriptionResult{Text: "words", Duration: 60})
+	raw, err := EncodeCheckpoint(want, "chunk", &TranscriptionResult{
+		Text: "words", Language: "en", Duration: 60, Segments: []TranscriptionSegment{{Text: "words", Start: 1, End: 2, AvgLogprob: -0.2}},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	var fields func(prefix []string, object map[string]any) [][]string
-	fields = func(prefix []string, object map[string]any) [][]string {
+	// descend steps into an object or a list whose only item is "0".
+	descend := func(parent any, name string) any {
+		if list, ok := parent.([]any); ok {
+			return list[0]
+		}
+		return parent.(map[string]any)[name]
+	}
+	var fields func(prefix []string, parent any) [][]string
+	fields = func(prefix []string, parent any) [][]string {
 		var paths [][]string
-		for name, value := range object {
-			path := append(append([]string(nil), prefix...), name)
-			paths = append(paths, path)
-			if nested, ok := value.(map[string]any); ok {
-				paths = append(paths, fields(path, nested)...)
+		switch value := parent.(type) {
+		case map[string]any:
+			for name, child := range value {
+				path := append(append([]string(nil), prefix...), name)
+				paths = append(append(paths, path), fields(path, child)...)
 			}
+		case []any:
+			paths = fields(append(append([]string(nil), prefix...), "0"), value[0])
 		}
 		return paths
 	}
 	// edit returns the checkpoint with one change at a path in its JSON.
 	edit := func(path []string, change func(parent map[string]any, name string)) []byte {
 		t.Helper()
-		var row map[string]any
+		var row any
 		if err := json.Unmarshal(raw, &row); err != nil {
 			t.Fatal(err)
 		}
-		parent := row["fingerprint"].(map[string]any)
+		parent := row
 		for _, name := range path[:len(path)-1] {
-			parent = parent[name].(map[string]any)
+			parent = descend(parent, name)
 		}
-		change(parent, path[len(path)-1])
+		change(parent.(map[string]any), path[len(path)-1])
 		edited, err := json.Marshal(row)
 		if err != nil {
 			t.Fatal(err)
@@ -123,26 +135,37 @@ func TestMissingFingerprintFieldIsNotZero(t *testing.T) {
 		return edited
 	}
 
-	var row struct {
-		Fingerprint map[string]any `json:"fingerprint"`
-	}
+	var row any
 	if err := json.Unmarshal(raw, &row); err != nil {
 		t.Fatal(err)
 	}
-	paths := fields(nil, row.Fingerprint)
-	if len(paths) != 17 { // 16 values and the preprocessing object itself.
-		t.Fatalf("visited %d fields, want 17: %v", len(paths), paths)
+	paths := fields(nil, row)
+	// 3 parts of the row, 17 in the fingerprint, 4 in the result, 6 in its passage.
+	if len(paths) != 30 {
+		t.Fatalf("visited %d fields, want 30: %v", len(paths), paths)
 	}
 	for _, path := range paths {
 		if _, ok := DecodeCheckpoint(edit(path, func(parent map[string]any, name string) { parent[name] = parent[name] }), want, "chunk"); !ok {
 			t.Fatalf("%v: an unchanged checkpoint was redone", path)
 		}
-		if _, ok := DecodeCheckpoint(edit(path, func(parent map[string]any, name string) { delete(parent, name) }), want, "chunk"); ok {
+		// A result without passages is a shape we write ourselves.
+		optional := path[len(path)-1] == "segments"
+		if _, ok := DecodeCheckpoint(edit(path, func(parent map[string]any, name string) { delete(parent, name) }), want, "chunk"); ok && !optional {
 			t.Errorf("%v is missing, but the result was reused", path)
 		}
 		if _, ok := DecodeCheckpoint(edit(path, func(parent map[string]any, name string) { parent[name] = nil }), want, "chunk"); ok {
 			t.Errorf("%v is null, but the result was reused", path)
 		}
+	}
+	if _, ok := DecodeCheckpoint(edit([]string{"result"}, func(row map[string]any, name string) { row[name] = map[string]any{} }), want, "chunk"); ok {
+		t.Error("an empty result was reused as silence")
+	}
+	silence, err := EncodeCheckpoint(want, "chunk", &TranscriptionResult{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := DecodeCheckpoint(silence, want, "chunk"); !ok || got.Text != "" {
+		t.Errorf("saved silence was redone: %+v", got)
 	}
 }
 

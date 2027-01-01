@@ -230,8 +230,9 @@ func TestAnswerFromAnUnknownModelIsNotResumed(t *testing.T) {
 	}
 }
 
-// A 200 that holds no transcription fails its chunk. Saving it would turn a
-// provider hiccup into silence that every retry repeats.
+// A 200 that holds no transcription is asked for once more, then fails its
+// chunk. Saving it would turn a provider hiccup into silence that every retry
+// repeats.
 func TestEmptyAnswerFailsTheChunkAndIsNotSaved(t *testing.T) {
 	db := backfillDB(t)
 	ctx := context.Background()
@@ -259,8 +260,8 @@ func TestEmptyAnswerFailsTheChunkAndIsNotSaved(t *testing.T) {
 			return 200, speechAnswer("We can begin.")
 		}
 		results, stats, err := attempt()
-		if err == nil || results != nil || isRetryableError(err) || stats.checkpointWrites != 1-i || stats.checkpointHits != i {
-			t.Fatalf("%s: results=%+v stats=%+v err=%v, want only chunk one saved", body, results, stats, err)
+		if err == nil || results != nil || isRetryableError(err) || stats.checkpointWrites != 1-i || stats.checkpointHits != i || stats.providerCalls != 3-i {
+			t.Fatalf("%s: results=%+v stats=%+v err=%v, want only chunk one saved and chunk two asked for twice", body, results, stats, err)
 		}
 	}
 	// The provider did transcribe this one and heard nothing. It left out the
@@ -340,7 +341,12 @@ func TestOlderWorkerCheckpointIsRedoneAndLeftAlone(t *testing.T) {
 	}
 
 	// A row under our own key that cannot be verified is redone and repaired.
-	for _, body := range []string{legacy, `{}`, `{"fingerprint":{"version":99},"result":{"text":"From a newer worker."}}`} {
+	damaged, err := audio.EncodeCheckpoint(fingerprint, hash, &audio.TranscriptionResult{Text: "lost", Duration: 60})
+	if err != nil {
+		t.Fatal(err)
+	}
+	damaged = bytes.Replace(damaged, []byte(`"text":"lost"`), []byte(`"text":null`), 1)
+	for _, body := range []string{legacy, `{}`, string(damaged), `{"fingerprint":{"version":99},"result":{"text":"From a newer worker."}}`} {
 		save(key, body)
 		run(1, 0)
 		run(0, 1)

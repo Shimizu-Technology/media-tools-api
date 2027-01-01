@@ -483,8 +483,10 @@ func keepHead(chunk SpeechChunk, tokens []speechToken, keep int) SpeechChunk {
 		segment.Text = strings.TrimSpace(segment.Text[:next.from])
 		end := last.end
 		if last.measured {
-			end = segment.Words[last.word].End
+			// Punctuation the provider timed by itself, such as a dash, is no
+			// token of its own, so it can follow the last one that stays.
 			segment.Words = segment.Words[:next.word:next.word]
+			end = max(segment.Words[last.word].End, segment.Words[next.word-1].End)
 		} else {
 			// The word times never lined up with the text, so nothing says
 			// which of them belong to the part that stays.

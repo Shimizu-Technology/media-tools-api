@@ -108,9 +108,9 @@ type whisperResponse struct {
 	Model    string                 `json:"model"`
 }
 
-// errNoTranscription means the provider answered 200 without a transcription,
+// ErrNoTranscription means the provider answered 200 without a transcription,
 // for example {} or a job status.
-var errNoTranscription = errors.New("the speech provider's answer held no transcription")
+var ErrNoTranscription = errors.New("the speech provider's answer held no transcription")
 
 // transcribed reports whether the answer is a transcription at all. Silence is
 // one: the provider says so with an empty text. Leaving text out says nothing.
@@ -223,6 +223,13 @@ func (t *Transcriber) IsConfigured() bool {
 	return t != nil && t.apiKey != ""
 }
 
+// ResumesChunks reports whether finished chunks are saved for a later attempt.
+// A route without accepted model names saves none, because nothing can show
+// which model answered.
+func (t *Transcriber) ResumesChunks() bool {
+	return t != nil && len(t.acceptedModels) > 0
+}
+
 func (t *Transcriber) CheckAvailability() error {
 	if !t.IsConfigured() {
 		return &modelpolicy.Unavailable{Operation: modelpolicy.Speech}
@@ -314,7 +321,7 @@ func (t *Transcriber) TranscribeMeasured(ctx context.Context, audioData io.Reade
 		return nil, fmt.Errorf("failed to parse Whisper response: %w", err)
 	}
 	if !whisperResp.transcribed() {
-		return nil, errNoTranscription
+		return nil, ErrNoTranscription
 	}
 	var text string
 	if whisperResp.Text != nil {
