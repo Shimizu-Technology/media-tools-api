@@ -249,6 +249,20 @@ final class ChatSourceChangedTests: XCTestCase {
         XCTAssertTrue(chat.messages.isEmpty)
     }
 
+    /// A replaced recording keeps its conversation (#194). Recorded turns carry
+    /// no `source_untracked`, and only the turn asked since is shown.
+    func testAReplacedRecordingShowsOnlyTheAnswersAskedSince() async throws {
+        let body = #"""
+        {"messages":[{"id":"3","role":"user","content":"When?","citations":[]},{"id":"4","role":"assistant","content":"Friday","citations":[]}],
+         "superseded_messages":[{"id":"1","role":"user","content":"When?","citations":[]},{"id":"2","role":"assistant","content":"Monday","citations":[]}]}
+        """#
+        let response = try APIClient.makeDecoder().decode(ChatResponse.self, from: Data(body.utf8))
+        let chat = ChatViewModel(loadHistory: { response }, ask: { _ in response })
+        await chat.load()
+        XCTAssertEqual(chat.messages.map(\.content), ["When?", "Friday"])
+        XCTAssertTrue(chat.hasSupersededMessages)
+    }
+
     func testNothingIsAnnouncedWhenEveryAnswerIsCurrent() async throws {
         for body in [#"{"messages":[]}"#, #"{"messages":[],"superseded_messages":[]}"#] {
             let response = try APIClient.makeDecoder().decode(ChatResponse.self, from: Data(body.utf8))

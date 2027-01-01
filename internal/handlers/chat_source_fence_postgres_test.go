@@ -211,13 +211,10 @@ func TestChatRefusesAnswerWhenTranscriptIsReplacedMidAnswer(t *testing.T) {
 				t.Fatalf("late answer: %d %s", code, body)
 			}
 			_, saved, _, body := call(http.MethodGet, path, "")
-			// The item's conversation is deleted with the old transcript, and
-			// the collection's is kept and set aside.
-			setAside := 0
-			if kind == "collection" {
-				setAside = 2
-			}
-			if len(saved.Messages) != 0 || len(saved.SupersededMessages) != setAside || strings.Contains(body, "take two") {
+			// The earlier turn is kept and set aside, and the refused one is
+			// not saved.
+			if len(saved.Messages) != 0 || len(saved.SupersededMessages) != 2 ||
+				saved.SupersededMessages[0].Content != "When do we ship, take one?" || strings.Contains(body, "take two") {
 				t.Fatalf("conversation after replacement: %s", body)
 			}
 
@@ -230,7 +227,7 @@ func TestChatRefusesAnswerWhenTranscriptIsReplacedMidAnswer(t *testing.T) {
 				t.Fatalf("new question was sent with replaced context: %s", last)
 			}
 			_, saved, _, body = call(http.MethodGet, path, "")
-			if len(saved.Messages) != 2 || len(saved.SupersededMessages) != setAside {
+			if len(saved.Messages) != 2 || len(saved.SupersededMessages) != 2 {
 				t.Fatalf("conversation after asking again: %s", body)
 			}
 
@@ -309,11 +306,7 @@ func TestChatRefusesAnswerWhenTranscriptIsReplacedMidAnswer(t *testing.T) {
 			}
 			prompts = nil
 			code, failure, body := askAcross(t, path, "When do we ship?", func() {
-				// What a replacement commits to the recording. A full one also
-				// deletes the item's conversation, and the lock holds that.
-				_, err := db.ExecContext(ctx, `UPDATE audio_transcriptions SET transcript_text='We ship on Friday. Ana owns the launch.',
-					original_name='Friday launch', source_revision=source_revision+1 WHERE id=$1`, audioID)
-				must(err)
+				must(replace(audioID, "We ship on Friday. Ana owns the launch."))
 			})
 			refused(t, path, code, failure, body)
 			if len(prompts) != 0 {

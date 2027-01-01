@@ -295,10 +295,14 @@ func (db *DB) LoadChatConversation(ctx context.Context, session *models.Transcri
 // aside a correct answer, which costs one more question. Showing a wrong one
 // as current would cost more.
 //
-// Older servers delete this conversation when its transcript is replaced, so
-// at revision 0 what is left is current, even if the passages were filled in
-// later. At revision 1 the passages are newer than the answer, or missing,
-// only if an older server replaced the transcript.
+// Only servers from before #151 could replace a transcript without reaching
+// revision 2, and they deleted this conversation when they did. So at revision
+// 0 what is left is current, even if the passages were filled in later. At
+// revision 1 the passages are newer than the answer, or missing, only if such
+// a server replaced the transcript.
+//
+// The rollback cleanup in docs/PROCESSING_LEASE_FENCING.md repeats this rule
+// in SQL. It then sets every revision to 0, because all it leaves is current.
 func (s chatSourceState) unrecordedItemAnswerIsStale(moment time.Time) bool {
 	return s.Revision >= 2 ||
 		(s.Revision == 1 && (s.PublishedAt == nil || moment.Before(*s.PublishedAt)))
@@ -355,10 +359,10 @@ const chatSessionBusyRetries = 11
 // ErrChatItemDeleted or ErrChatSourceChanged.
 //
 // Lock order: recordings by ID, then the conversation, and it never waits for
-// the conversation. Publication and item deletion lock a recording and then
-// delete its conversation, while account deletion locks them the other way
-// round. No single order suits both, so this gives up its locks and starts
-// again instead of waiting for the second one.
+// the conversation. Deleting an item locks a recording and then deletes its
+// conversation, as publishing did on servers from before #194. Account deletion
+// locks them the other way round. No single order suits both, so this gives up
+// its locks and starts again instead of waiting for the second one.
 func (db *DB) SaveChatTurn(ctx context.Context, sources ChatSources, question, answer *models.TranscriptChatMessage) error {
 	for attempt := 0; ; attempt++ {
 		err := db.trySaveChatTurn(ctx, sources, question, answer)
