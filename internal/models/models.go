@@ -92,6 +92,10 @@ type TranscriptChatMessage struct {
 	ModelUsed string          `json:"model_used,omitempty" db:"model_used"`
 	Citations json.RawMessage `json:"citations" db:"citations"`
 	CreatedAt time.Time       `json:"created_at" db:"created_at"`
+	// SourceUntracked is set only in SupersededMessages: nothing records which
+	// transcripts this collection message used, so a client must not say that
+	// one of them changed. It is worked out on read and never stored.
+	SourceUntracked bool `json:"source_untracked,omitempty" db:"-"`
 }
 
 // MediaSegment is a source-backed passage from a video, recording, or PDF.
@@ -172,6 +176,11 @@ type CreateChatMessageRequest struct {
 type ChatResponse struct {
 	Session  TranscriptChatSession   `json:"session"`
 	Messages []TranscriptChatMessage `json:"messages"`
+	// SupersededMessages rest on a transcript that has since been replaced or
+	// deleted, or that was never recorded (SourceUntracked).
+	// They are separate so a client that predates the field shows only
+	// answers that match the current transcript.
+	SupersededMessages []TranscriptChatMessage `json:"superseded_messages,omitempty"`
 }
 
 // AIContentReport is an account-scoped moderation record for a selected AI

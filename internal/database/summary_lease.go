@@ -14,8 +14,9 @@ type SummaryLease struct {
 
 // Lock the queue row before the resource, in the same order as terminal
 // failure. A separate ownership read would race a replacement claim.
-// Never hold either row while waiting on a provider.
-func (db *DB) writeSummary(ctx context.Context, lease SummaryLease, kind, id string, requireChange bool, query string, args ...any) error {
+// Never hold either row while waiting on a provider. A non-nil revision also
+// requires the recording to still have the transcript the result came from.
+func (db *DB) writeSummary(ctx context.Context, lease SummaryLease, kind, id string, revision *int64, requireChange bool, query string, args ...any) error {
 	tx, err := db.BeginTxx(ctx, nil)
 	if err != nil {
 		return err
@@ -26,6 +27,11 @@ func (db *DB) writeSummary(ctx context.Context, lease SummaryLease, kind, id str
 			return ErrSummaryLeaseLost
 		}
 		return err
+	}
+	if revision != nil {
+		if err := requireAudioRevisionTx(ctx, tx, id, *revision); err != nil {
+			return err
+		}
 	}
 	result, err := tx.ExecContext(ctx, query, args...)
 	if err != nil {
@@ -51,21 +57,23 @@ func (db *DB) writeSummary(ctx context.Context, lease SummaryLease, kind, id str
 }
 
 func (db *DB) StartSummary(ctx context.Context, lease SummaryLease, id string) error {
-	return db.writeSummary(ctx, lease, "summary_generation", id, true, `UPDATE summaries SET status='processing',error_message=''
+	return db.writeSummary(ctx, lease, "summary_generation", id, nil, true, `UPDATE summaries SET status='processing',error_message=''
         WHERE id=$1 AND status IN ('pending','processing')`, id)
 }
 
 func (db *DB) StartAudioSummary(ctx context.Context, lease SummaryLease, id string) error {
-	return db.writeSummary(ctx, lease, "audio_summary", id, true, `UPDATE audio_transcriptions SET summary_status='processing',summary_error_message=''
+	return db.writeSummary(ctx, lease, "audio_summary", id, nil, true, `UPDATE audio_transcriptions SET summary_status='processing',summary_error_message=''
         WHERE id=$1 AND status='completed' AND summary_status<>'completed'`, id)
 }
 
 func (db *DB) SkipAudioSummary(ctx context.Context, lease SummaryLease, id, reason string) error {
-	return db.writeSummary(ctx, lease, "audio_summary", id, false, `UPDATE audio_transcriptions SET summary_status='skipped',summary_error_message=$2
+	return db.writeSummary(ctx, lease, "audio_summary", id, nil, false, `UPDATE audio_transcriptions SET summary_status='skipped',summary_error_message=$2
         WHERE id=$1 AND summary_status IN ('pending','processing')`, id, reason)
 }
 
-func (db *DB) SaveGeneratedAudioTitle(ctx context.Context, lease SummaryLease, id, source, title string) error {
-	return db.writeSummary(ctx, lease, "audio_summary", id, false, `UPDATE audio_transcriptions SET original_name=$3
+// SaveGeneratedAudioTitle renames a recording from its placeholder source to a
+// title generated from transcript revision. A rename by a person always wins.
+func (db *DB) SaveGeneratedAudioTitle(ctx context.Context, lease SummaryLease, id string, revision int64, source, title string) error {
+	return db.writeSummary(ctx, lease, "audio_summary", id, &revision, false, `UPDATE audio_transcriptions SET original_name=$3
         WHERE id=$1 AND original_name=$2 AND NOT title_manually_set`, id, source, title)
 }

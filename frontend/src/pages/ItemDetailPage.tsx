@@ -185,9 +185,9 @@ function ItemDetail({ itemType, itemId }: { itemType?: string; itemId?: string }
   const hasRetainedTranscript = Boolean(audio?.transcript_text?.trim());
   const canRead = complete || hasRetainedTranscript;
   const canAsk = type === 'audio' ? canAskAboutAudio(audio) : complete;
-  // Keep segments and conversation mounted (with any unsent draft intact)
-  // while a retry runs or if a replacement is rejected. Only reload once an
-  // accepted replacement advances source_revision.
+  // Segments and the conversation stay as they are while a retry runs or if a
+  // replacement is rejected. They reload once an accepted replacement
+  // advances source_revision.
   const contentKey = type === 'audio' ? `${type}:${itemId}:${audio?.source_revision ?? 0}` : `${type}:${itemId}:${complete}`;
 
   useEffect(() => {
@@ -597,7 +597,7 @@ function ItemDetail({ itemType, itemId }: { itemType?: string; itemId?: string }
           <aside className="hidden xl:block" aria-labelledby="ask-heading">
             <div className="sticky top-8 flex h-[calc(100dvh-4rem)] flex-col rounded-lg bg-surface p-4">
               <h2 id="ask-heading" className="mb-3 text-heading">{canAsk ? 'Ask' : 'Conversation'}</h2>
-              <ChatPanel key={contentKey} itemId={item.id} itemType={type} placeholder={askPlaceholder} onCitationClick={openCitation} fill readOnly={!canAsk} />
+              <ChatPanel sourceVersion={contentKey} onSourceChanged={() => void load()} itemId={item.id} itemType={type} placeholder={askPlaceholder} onCitationClick={openCitation} fill readOnly={!canAsk} />
             </div>
           </aside>
           {/* Otherwise one button at the thumb opens it. */}
@@ -607,7 +607,7 @@ function ItemDetail({ itemType, itemId }: { itemType?: string; itemId?: string }
             </button>
           </div>
           <Dialog open={dialog === 'ask'} onClose={() => setActiveDialog(null)} title={canAsk ? 'Ask' : 'Conversation'} size="lg">
-            <div className="flex h-[min(70dvh,640px)] flex-col"><ChatPanel key={contentKey} itemId={item.id} itemType={type} placeholder={askPlaceholder} onCitationClick={(citation) => { setActiveDialog(null); openCitation(citation); }} autoFocus fill readOnly={!canAsk} /></div>
+            <div className="flex h-[min(70dvh,640px)] flex-col"><ChatPanel sourceVersion={contentKey} onSourceChanged={() => void load()} itemId={item.id} itemType={type} placeholder={askPlaceholder} onCitationClick={(citation) => { setActiveDialog(null); openCitation(citation); }} autoFocus fill readOnly={!canAsk} /></div>
           </Dialog>
         </>
       )}

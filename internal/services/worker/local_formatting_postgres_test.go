@@ -246,7 +246,7 @@ func TestLocalFormattingManualAutomaticLegacyAndRetryAtAICap(t *testing.T) {
 
 	// Verify 061 lease fencing still blocks stale formatting writes.
 	staleLease := database.JobLease{JobID: uuid.NewString(), Owner: "stale-worker", Token: uuid.NewString()}
-	if err := db.CompleteAudioTranscriptFormattingWithLease(ctx, staleLease, autoID, spoken, transcriptformat.Model, transcriptformat.Version); !errors.Is(err, database.ErrJobLeaseLost) {
+	if err := db.CompleteAudioTranscriptFormattingWithLease(ctx, staleLease, autoID, 0, spoken, transcriptformat.Model, transcriptformat.Version); !errors.Is(err, database.ErrJobLeaseLost) {
 		t.Fatalf("stale lease completion error = %v, want ErrJobLeaseLost", err)
 	}
 }
@@ -783,14 +783,14 @@ func TestLocalFormattingAtomicSuccessFailureImmediateRetryAndStaleWorker(t *test
 	}
 	leaseB := database.JobLease{JobID: workerA.ID, Owner: workerBOwner, Token: workerBToken}
 
-	if err := db.CompleteAudioTranscriptFormattingWithLease(ctx, leaseA, staleID, rawWords, "stale", "stale"); !errors.Is(err, database.ErrJobLeaseLost) {
+	if err := db.CompleteAudioTranscriptFormattingWithLease(ctx, leaseA, staleID, 0, rawWords, "stale", "stale"); !errors.Is(err, database.ErrJobLeaseLost) {
 		t.Fatalf("stale workerA complete = %v, want ErrJobLeaseLost", err)
 	}
 	if err := db.FailAudioTranscriptFormattingWithLease(ctx, leaseA, staleID, "stale failure"); !errors.Is(err, database.ErrJobLeaseLost) {
 		t.Fatalf("stale workerA fail = %v, want ErrJobLeaseLost", err)
 	}
 	// WorkerB succeeds atomically.
-	if err := db.CompleteAudioTranscriptFormattingWithLease(ctx, leaseB, staleID, rawWords, transcriptformat.Model, transcriptformat.Version); err != nil {
+	if err := db.CompleteAudioTranscriptFormattingWithLease(ctx, leaseB, staleID, 0, rawWords, transcriptformat.Model, transcriptformat.Version); err != nil {
 		t.Fatalf("active workerB complete: %v", err)
 	}
 	afterB, err := db.GetAudioTranscription(ctx, staleID)
@@ -912,7 +912,7 @@ func TestLocalFormattingBoundedPGRetryOnDeadlockAndSerialization(t *testing.T) {
 		{
 			name: "save-complete-40P01",
 			configure: func(p *Pool) {
-				p.completeAudioFormatting = func(context.Context, database.JobLease, string, string, string, string) error {
+				p.completeAudioFormatting = func(context.Context, database.JobLease, string, int64, string, string, string) error {
 					return deadlockErr
 				}
 			},
@@ -954,7 +954,7 @@ func TestLocalFormattingBoundedPGRetryOnDeadlockAndSerialization(t *testing.T) {
 	// retaining raw words and safe error message.
 	exhaustPool := NewPool(1, 10, db, nil, nil)
 	defer exhaustPool.cancel()
-	exhaustPool.completeAudioFormatting = func(context.Context, database.JobLease, string, string, string, string) error {
+	exhaustPool.completeAudioFormatting = func(context.Context, database.JobLease, string, int64, string, string, string) error {
 		return serialErr
 	}
 	exhaustAudioID, exhaustClaimed := newClaimed(t, exhaustPool, 5, 5)

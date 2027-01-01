@@ -119,7 +119,11 @@ describe('SummarySection and ChatPanel availability states (UX-02, UX-05)', () =
 
   it('requires a successful history retry before sending a draft', async () => {
     apiMocks.getChat.mockRejectedValueOnce(new Error('Offline'))
-      .mockResolvedValueOnce({ messages: [{ id: 'prior', role: 'user', content: 'First question' }] });
+      .mockResolvedValueOnce({ messages: [{ id: 'prior', role: 'user', content: 'First question' }] })
+      // Read again once the question is saved.
+      .mockResolvedValueOnce({ messages: [
+        { id: 'prior', role: 'user', content: 'First question' }, { id: 'new', role: 'user', content: 'New question' },
+      ] });
     apiMocks.sendChatMessage.mockResolvedValueOnce({ messages: [{ id: 'new', role: 'user', content: 'New question' }] });
     sessionStorage.setItem('media-tools:chat-draft:user-1:audio:pending', 'New question');
     await dom.render(createElement(MemoryRouter, null,

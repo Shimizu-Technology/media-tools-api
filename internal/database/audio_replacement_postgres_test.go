@@ -68,7 +68,7 @@ func runAudioReplacementCoverageSuite(t *testing.T, db *DB) {
 
 		session, err := db.GetOrCreateChatSession(ctx, "audio", audioID, &userID, nil)
 		must(err)
-		err = db.CreateChatMessage(ctx, &models.TranscriptChatMessage{
+		err = insertChatMessage(ctx, db, &models.TranscriptChatMessage{
 			SessionID: session.ID,
 			Role:      "user",
 			Content:   chatQuestion,

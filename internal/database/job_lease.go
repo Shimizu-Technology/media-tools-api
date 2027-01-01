@@ -245,11 +245,9 @@ type AudioCompletionOutcome struct {
 // schedules derivative jobs, and marks the durable background_jobs row
 // completed in a single transaction.
 //
-// Boundary with #151: this path enforces replacement acceptance, atomic
-// publication, stale derivative invalidation on accepted cutover, and
-// completion notice guards. Racing in-flight downstream answers (summaries,
-// titles, formatting, item/collection chat) against changed evidence is
-// handled separately in #151.
+// Results already in flight when this commits are refused when they try to
+// save (#151). Summaries, titles and layouts check source_revision through
+// requireAudioRevisionTx, and item and collection answers do in SaveChatTurn.
 func (db *DB) CompleteAudioTranscriptionWithSegmentsWithLease(
 	ctx context.Context,
 	lease JobLease,
@@ -293,9 +291,10 @@ func (db *DB) CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome(
 		WordCount      int             `db:"word_count"`
 		QualityWarning string          `db:"quality_warning"`
 		OmittedRanges  json.RawMessage `db:"omitted_ranges"`
+		SourceRevision int64           `db:"source_revision"`
 	}
 	err = tx.GetContext(ctx, &prior, `
-		SELECT transcript_text, word_count,
+		SELECT transcript_text, word_count, source_revision,
 			COALESCE(quality_warning, '') AS quality_warning,
 			COALESCE(omitted_ranges, '[]'::jsonb) AS omitted_ranges
 		FROM audio_transcriptions
@@ -356,6 +355,13 @@ func (db *DB) CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome(
 		return AudioCompletionOutcome{}, err
 	}
 
+	// Count a transcript from before revisions were tracked. Then revision 1
+	// always means a first result and 2 or more always means a replacement,
+	// which is how an item answer without a recorded revision is judged.
+	revisionStep := 1
+	if prior.SourceRevision == 0 && strings.TrimSpace(prior.TranscriptText) != "" {
+		revisionStep = 2
+	}
 	result, err := tx.ExecContext(ctx, `
 		UPDATE audio_transcriptions
 		SET duration = $2, language = $3, transcript_text = $4, word_count = $5,
@@ -373,7 +379,8 @@ func (db *DB) CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome(
 			summary_status = 'none',
 			summary_evidence = '{}'::jsonb,
 			summary_error_message = '',
-			source_revision = source_revision + 1
+			original_name = `+placeholderForGeneratedTitle+`,
+			source_revision = source_revision + $18::bigint
 		WHERE id = $1 AND status IN ('pending', 'processing')`,
 		audio.ID,
 		audio.Duration,
@@ -392,6 +399,7 @@ func (db *DB) CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome(
 		audio.FormattingModel,
 		audio.FormattingVersion,
 		audio.FormattingError,
+		revisionStep,
 	)
 	if err != nil {
 		// A lease that expired while revocation retried trips the 061
@@ -424,6 +432,10 @@ func (db *DB) CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome(
 			return AudioCompletionOutcome{}, fmt.Errorf("queue transcript formatting: %w", err)
 		}
 	}
+	// Delete the item's conversation while servers from before #151 can still be
+	// running. They would show an answer from the replaced transcript as current
+	// and send it to the model. LoadChatConversation can already set such answers
+	// aside, so a later release can keep them once every reader does.
 	if _, err := tx.ExecContext(ctx, `DELETE FROM transcript_chat_sessions WHERE item_type='audio' AND item_id=$1`, audio.ID); err != nil {
 		return AudioCompletionOutcome{}, err
 	}
@@ -464,6 +476,25 @@ func (db *DB) CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome(
 	}
 	return AudioCompletionOutcome{Published: true, Audio: &committed}, nil
 }
+
+// placeholderForGeneratedTitle puts a recording back to the name it had before
+// an automatic title, because that title describes the transcript being
+// replaced. A name a person chose (title_manually_set) is never touched, and
+// PostgreSQL reads that flag from the locked row, so a rename that commits
+// while publication waits still wins.
+//
+// The automatic title job keeps the name it started from in its payload, and
+// nothing else changes an unflagged name. So if the two differ, the current
+// name is a generated one. The oldest job has the original name, because a
+// later job can start from an earlier automatic title.
+const placeholderForGeneratedTitle = `CASE WHEN title_manually_set THEN original_name
+		ELSE COALESCE((
+			SELECT j.payload->>'title_source' FROM background_jobs j
+			WHERE j.job_type = 'audio_summary' AND j.resource_id = audio_transcriptions.id
+			  AND COALESCE(j.payload->>'title_source', '') <> ''
+			ORDER BY j.created_at, j.id LIMIT 1
+		), original_name)
+	END`
 
 // settleFormattingAfterFailedAttempt ends a layout that was waiting when the
 // attempt began. The formatter only works on completed recordings, so after a
@@ -630,7 +661,10 @@ func (db *DB) StartAudioTranscriptFormattingWithLease(ctx context.Context, lease
 	return rows > 0, nil
 }
 
-func (db *DB) CompleteAudioTranscriptFormattingWithLease(ctx context.Context, lease JobLease, audioID, text, model, version string) error {
+// CompleteAudioTranscriptFormattingWithLease saves a layout of transcript
+// revision. A layout repeats every spoken word, so one made from a replaced
+// transcript would show the old words as if they were current.
+func (db *DB) CompleteAudioTranscriptFormattingWithLease(ctx context.Context, lease JobLease, audioID string, revision int64, text, model, version string) error {
 	if strings.TrimSpace(text) == "" {
 		return fmt.Errorf("formatted transcript output is empty")
 	}
@@ -641,6 +675,9 @@ func (db *DB) CompleteAudioTranscriptFormattingWithLease(ctx context.Context, le
 	defer tx.Rollback()
 	lease.Token, err = lockJobLeaseTx(ctx, tx, lease, "audio_transcript_formatting", audioID)
 	if err != nil {
+		return err
+	}
+	if err := requireAudioRevisionTx(ctx, tx, audioID, revision); err != nil {
 		return err
 	}
 	result, err := tx.ExecContext(ctx, `

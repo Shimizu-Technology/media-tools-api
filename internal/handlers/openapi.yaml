@@ -176,7 +176,7 @@ components:
         summary_error_message: {type: string}
         user_id: {type: string, format: uuid}
         api_key_id: {type: string, format: uuid}
-        source_revision: {type: integer, minimum: 1, description: Increases each time a verified transcript is published. A rejected or failed retry keeps the earlier revision and its words. Omitted (zero) before the first transcript and for recordings published before revisions were tracked, so check transcript_text rather than this field to tell whether a transcript exists.}
+        source_revision: {type: integer, minimum: 1, description: Increases each time a verified transcript is published. A rejected or failed retry keeps the earlier revision and its words. Values of 2 or more mean an earlier transcript was replaced. Omitted (zero) before the first transcript and for recordings published before revisions were tracked, so check transcript_text rather than this field to tell whether a transcript exists.}
         created_at: {type: string, format: date-time}
     BackfillPreview:
       type: object
@@ -340,6 +340,9 @@ components:
         created_at:
           type: string
           format: date-time
+        source_untracked:
+          type: boolean
+          description: Optional. True only in superseded_messages of a collection, when the server has no record of which transcripts the message used. Its recordings may or may not have changed.
 
     ChatResponse:
       type: object
@@ -348,6 +351,12 @@ components:
           $ref: "#/components/schemas/ChatSession"
         messages:
           type: array
+          description: Messages the server counts as current. Each recorded turn here matches the transcript revision of every recording it used. In the chat of a single recording this can include a turn saved before the server recorded revisions, if it has no sign that the recording was replaced since. In a collection it never does.
+          items:
+            $ref: "#/components/schemas/ChatMessage"
+        superseded_messages:
+          type: array
+          description: Optional. The turns the server identified as outdated. Returned only when reading a conversation and omitted when there are none. In a collection, these are the turns that used a recording which has since been replaced or deleted, and every turn with no record of the transcripts it used (source_untracked). A collection turn that is not listed here therefore matched the current transcripts when the conversation was read. In the chat of a single recording, publishing a replacement deletes the earlier conversation, so this is normally omitted. Any earlier turn that remains is listed once the server can tell that its transcript was replaced. Do not present these answers as current. Their citations are empty because the cited passages may no longer exist, and they are never sent to the model as context. Ask the question again to use the current transcript.
           items:
             $ref: "#/components/schemas/ChatMessage"
 
@@ -1378,7 +1387,7 @@ paths:
         "404":
           description: Audio transcription not found
         "409":
-          description: Audio transcription not ready
+          description: Audio transcription not ready (transcription_not_ready), or a verified retry replaced the transcript while the question was being answered (source_changed). Nothing is saved for source_changed, so send the same question again.
 
   /pdf/extractions/{id}/chat:
     get:
@@ -2380,11 +2389,18 @@ paths:
     get:
       tags: [Collections]
       summary: Get collection chat history
-      responses: {"200": {description: Chat history}}
+      responses:
+        "200":
+          description: Chat history. The turns the server identified as outdated are in superseded_messages. That covers every turn that used a recording which was since replaced or deleted, and every turn with no record of the transcripts it used.
+          content: {application/json: {schema: {$ref: "#/components/schemas/ChatResponse"}}}
     post:
       tags: [Collections]
       summary: Chat across collection items
-      responses: {"200": {description: Chat response}}
+      responses:
+        "200":
+          description: User + assistant messages
+          content: {application/json: {schema: {$ref: "#/components/schemas/ChatResponse"}}}
+        "409": {description: "The collection has nothing to answer from (no_content or no_evidence), or a recording was replaced or deleted while the question was being answered (source_changed). Nothing is saved for source_changed, so send the same question again."}
   /library/items:
     get:
       tags: [Library]

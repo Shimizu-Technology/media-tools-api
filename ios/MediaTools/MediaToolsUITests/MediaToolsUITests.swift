@@ -1626,6 +1626,34 @@ final class MediaToolsUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["What was decided?"].exists)
     }
 
+    /// The second long answer used to freeze the app until it was force-quit.
+    func testTwoLongAnswersLeaveTheChatResponsive() {
+        let app = XCUIApplication()
+        app.launchArguments = signedInFixture + [
+            "-ui-test-ai-consent", "-ui-test-notification-route",
+            "-ui-test-reset-recordings", "-ui-test-long-chat",
+        ]
+        app.launch()
+        let ask = app.buttons["detail.ask"]
+        XCTAssertTrue(ask.waitForExistence(timeout: 10))
+        ask.tap()
+        let input = app.textFields.firstMatch
+        XCTAssertTrue(input.waitForExistence(timeout: 10))
+        for number in 1...2 {
+            input.tap()
+            input.typeText("Question \(number)")
+            app.buttons["chat.send"].tap()
+            let answer = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Answer \(number),")).firstMatch
+            XCTAssertTrue(answer.waitForExistence(timeout: 10))
+            XCTAssertTrue(input.wait(for: \.isEnabled, toEqual: true, timeout: 5))
+            // The end of the newest answer sits just above the composer.
+            XCTAssertLessThan(answer.frame.maxY, input.frame.minY + 1)
+            XCTAssertGreaterThan(answer.frame.maxY, input.frame.minY - 120)
+        }
+        app.buttons["Done"].tap()
+        XCTAssertTrue(ask.waitForExistence(timeout: 5))
+    }
+
     func testFailedChatSendGivesTheMessageBack() {
         let app = XCUIApplication()
         app.launchArguments = signedInFixture + [

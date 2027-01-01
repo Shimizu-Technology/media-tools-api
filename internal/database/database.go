@@ -352,7 +352,7 @@ func (db *DB) UpdateSummary(ctx context.Context, s *models.Summary, lease Summar
 	if len(s.Evidence) == 0 {
 		s.Evidence = []byte(`{}`)
 	}
-	return db.writeSummary(ctx, lease, "summary_generation", s.ID, true, `
+	return db.writeSummary(ctx, lease, "summary_generation", s.ID, nil, true, `
 		UPDATE summaries
 		SET model_used = $2, prompt_used = $3, summary_text = $4,
 			key_points = $5, evidence = $6, length = $7, style = $8, content_type = $9,
@@ -520,11 +520,19 @@ func (db *DB) DeleteChatSessionForActor(ctx context.Context, itemType, itemID st
 	return nil
 }
 
+// normalizeChatMessageLimit is the number of messages a query will really
+// return at most. LoadChatConversation needs the same number to tell whether
+// history was cut off.
+func normalizeChatMessageLimit(limit int) int {
+	if limit <= 0 || limit > 200 {
+		return 50
+	}
+	return limit
+}
+
 // ListChatMessages returns chat messages for a session.
 func (db *DB) ListChatMessages(ctx context.Context, sessionID string, limit int) ([]models.TranscriptChatMessage, error) {
-	if limit <= 0 || limit > 200 {
-		limit = 50
-	}
+	limit = normalizeChatMessageLimit(limit)
 	var messages []models.TranscriptChatMessage
 	err := db.SelectContext(ctx, &messages,
 		`SELECT * FROM (
@@ -540,27 +548,6 @@ func (db *DB) ListChatMessages(ctx context.Context, sessionID string, limit int)
 		return nil, fmt.Errorf("failed to list chat messages: %w", err)
 	}
 	return messages, nil
-}
-
-// CreateChatMessage inserts a chat message.
-func (db *DB) CreateChatMessage(ctx context.Context, msg *models.TranscriptChatMessage) error {
-	if len(msg.Citations) == 0 {
-		msg.Citations = []byte(`[]`)
-	}
-	query := `
-		INSERT INTO transcript_chat_messages (session_id, role, content, model_used, citations)
-		VALUES ($1, $2, $3, $4, $5)
-		RETURNING id, created_at`
-	if err := db.QueryRowContext(ctx, query,
-		msg.SessionID, msg.Role, msg.Content, msg.ModelUsed, msg.Citations,
-	).Scan(&msg.ID, &msg.CreatedAt); err != nil {
-		return fmt.Errorf("failed to create chat message: %w", err)
-	}
-
-	_, _ = db.ExecContext(ctx,
-		`UPDATE transcript_chat_sessions SET updated_at = NOW() WHERE id = $1`,
-		msg.SessionID)
-	return nil
 }
 
 // --- API Key Operations ---
@@ -1052,6 +1039,8 @@ func (db *DB) ListRecoverableAudioTranscriptions(ctx context.Context, limit int)
 }
 
 // UpdateAudioSummary updates the summary fields of an audio transcription (MTA-22).
+// at must be the row the summary was generated from: its SourceRevision is what
+// keeps a summary of a replaced transcript from being saved.
 func (db *DB) UpdateAudioSummary(ctx context.Context, at *models.AudioTranscription, lease SummaryLease) error {
 	if len(at.SummaryEvidence) == 0 {
 		at.SummaryEvidence = []byte(`{}`)
@@ -1063,7 +1052,7 @@ func (db *DB) UpdateAudioSummary(ctx context.Context, at *models.AudioTranscript
 			summary_status = $9, summary_evidence = $10, summary_error_message = $11
 		WHERE id = $1 AND summary_status='processing'`
 
-	return db.writeSummary(ctx, lease, "audio_summary", at.ID, true, query,
+	return db.writeSummary(ctx, lease, "audio_summary", at.ID, &at.SourceRevision, true, query,
 		at.ID, at.ContentType, at.SummaryText, at.KeyPoints,
 		at.ActionItems, at.Decisions, at.SummaryModel, at.SummaryLength,
 		at.SummaryStatus, at.SummaryEvidence, at.SummaryErrorMessage,

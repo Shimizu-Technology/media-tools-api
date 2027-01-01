@@ -1,25 +1,34 @@
 import SwiftUI
 
 struct ChatView: View {
-    let itemType: String
-    let itemId: String
     let onCitationTap: ((Citation) -> Void)?
     @Environment(\.openURL) private var openURL
-    @Environment(AIProcessingConsentManager.self) private var aiProcessingConsent
 
-    @State private var messages: [ChatMessage] = []
-    @State private var input = ""
-    @State private var isSending = false
-    @State private var error: String?
+    private let announce: (String) -> Void
+    @State private var model: ChatViewModel
     @State private var reportTarget: AIContentReportTarget?
-    @FocusState private var inputFocused: Bool
-
-    private let service = MediaToolsService.shared
 
     init(itemType: String, itemId: String, onCitationTap: ((Citation) -> Void)? = nil) {
-        self.itemType = itemType
-        self.itemId = itemId
+        let service = MediaToolsService.shared
+        self.init(
+            model: ChatViewModel(
+                loadHistory: { try await service.getChatHistory(itemType: itemType, itemId: itemId) },
+                ask: { try await service.chat(itemType: itemType, itemId: itemId, message: $0) }
+            ),
+            onCitationTap: onCitationTap
+        )
+    }
+
+    init(
+        model: ChatViewModel,
+        onCitationTap: ((Citation) -> Void)? = nil,
+        announce: @escaping (String) -> Void = {
+            UIAccessibility.post(notification: .announcement, argument: $0)
+        }
+    ) {
         self.onCitationTap = onCitationTap
+        self.announce = announce
+        _model = State(initialValue: model)
     }
 
     var body: some View {
@@ -27,8 +36,15 @@ struct ChatView: View {
             // Messages
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(spacing: 16) {
-                        ForEach(messages, id: \.stableId) { message in
+                    // Not lazy: with long answers, LazyVStack never finished its
+                    // layout after the second one and froze the app. The server
+                    // sends at most 100 messages.
+                    VStack(spacing: 16) {
+                        if model.hasSupersededMessages {
+                            SupersededAnswersNote()
+                        }
+
+                        ForEach(model.messages, id: \.stableId) { message in
                             ChatBubble(
                                 message: message,
                                 onCitationTap: openCitation,
@@ -37,114 +53,50 @@ struct ChatView: View {
                                 .id(message.stableId)
                         }
 
-                        if isSending {
-                            ProgressNote(text: "Thinking…")
+                        if model.isSending {
+                            ProgressNote(text: model.isCheckingEarlierAnswers ? "Checking earlier answers…" : "Thinking…")
                                 .id("loading")
+                        }
+
+                        if model.refreshFailed {
+                            RefreshFailedNote { await model.load() }
+                                .id("refresh-failed")
                         }
                     }
                     .readingMeasure()
                     .pageMargin()
                     .padding(.vertical)
                 }
-                .onChange(of: messages.count) {
+                .onChange(of: model.messages.count) {
                     withMotion(Theme.quick) {
-                        proxy.scrollTo(messages.last?.stableId, anchor: .bottom)
+                        proxy.scrollTo(model.messages.last?.stableId, anchor: .bottom)
                     }
+                }
+                // Earlier answers just left the screen, so the reason must be on it.
+                // A count, because a second failure in a row hides answers again.
+                .onChange(of: model.failedRefreshes) {
+                    withMotion(Theme.quick) { proxy.scrollTo("refresh-failed", anchor: .bottom) }
+                    announce(RefreshFailedNote.message)
                 }
             }
 
             Hairline()
 
-            // Input bar
-            HStack(alignment: .bottom, spacing: 8) {
-                TextField("Ask about this", text: $input, axis: .vertical)
-                    .lineLimit(1...4)
-                    .focused($inputFocused)
-                    // Leave the composer available for restoring a failed question.
-                    .disabled(isSending)
-                    .submitLabel(.send)
-                    .onSubmit { Task { await send() } }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .frame(minHeight: 44)
-                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 22, style: .continuous)
-                            .stroke(Theme.fieldBorder, lineWidth: 1)
-                    }
-
-                Button {
-                    Task { await send() }
-                } label: {
-                    Image(systemName: "arrow.up")
-                        .font(.subheadline.weight(.semibold))
-                        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
-                        .foregroundStyle(Theme.onAccent)
-                        .frame(width: 44, height: 44)
-                        .background(Theme.accentFill, in: Circle())
-                        .opacity(input.isEmpty || isSending ? 0.45 : 1)
-                }
-                .buttonStyle(PressFeedbackButtonStyle())
-                .disabled(input.isEmpty || isSending)
-                .accessibilityLabel("Send")
-                .accessibilityIdentifier("chat.send")
-            }
-            .pageMargin()
-            .padding(.vertical, 8)
-            .barBackground()
+            ChatComposer(model: model)
         }
         .background(Theme.background)
-        .task { await loadHistory() }
-        .onAppear { inputFocused = true }
+        .task { await model.load() }
         .sheet(item: $reportTarget) { target in
             AIContentReportSheet(target: target)
         }
         .alert("Couldn't send message", isPresented: Binding(
-            get: { error != nil },
-            set: { if !$0 { error = nil } }
+            get: { model.error != nil },
+            set: { if !$0 { model.error = nil } }
         )) {
-            Button("OK", role: .cancel) { error = nil }
+            Button("OK", role: .cancel) { model.error = nil }
         } message: {
-            Text(error ?? "Please try again.")
+            Text(model.error ?? "Please try again.")
         }
-    }
-
-    private func loadHistory() async {
-        do {
-            let response = try await service.getChatHistory(itemType: itemType, itemId: itemId)
-            messages = response.messages
-        } catch {
-            // No history yet, that's fine
-        }
-    }
-
-    private func send() async {
-        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        guard await aiProcessingConsent.requestPermission() else { return }
-        guard !isSending, input.trimmingCharacters(in: .whitespacesAndNewlines) == text else { return }
-
-        let tempId = UUID().uuidString
-        messages.append(ChatMessage(id: tempId, role: "user", content: text, citations: nil))
-        input = ""
-        isSending = true
-        Haptics.light()
-
-        do {
-            let response = try await service.chat(itemType: itemType, itemId: itemId, message: text)
-            // Remove the optimistic user message, then append the real pair
-            messages.removeAll { $0.id == tempId }
-            messages.append(contentsOf: response.messages)
-        } catch {
-            // Hand the message back so a failed send never loses what was typed.
-            messages.removeAll { $0.id == tempId }
-            if input.isEmpty {
-                input = text
-            }
-            self.error = error.localizedDescription
-        }
-
-        isSending = false
     }
 
     private func openCitation(_ citation: Citation) {
@@ -175,6 +127,108 @@ struct ChatView: View {
               let messageID = message.id
         else { return }
         reportTarget = AIContentReportTarget(targetType: .chatMessage, targetId: messageID)
+    }
+}
+
+// MARK: - Composer
+
+/// A view of its own, so that typing redraws only this bar. The conversation is
+/// laid out whole, and drawing it again for each letter would slow typing down.
+private struct ChatComposer: View {
+    @Bindable var model: ChatViewModel
+    @Environment(AIProcessingConsentManager.self) private var aiProcessingConsent
+    @FocusState private var inputFocused: Bool
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            TextField("Ask about this", text: $model.input, axis: .vertical)
+                .lineLimit(1...4)
+                .focused($inputFocused)
+                // Leave the composer available for restoring a failed question.
+                .disabled(model.isSending)
+                .submitLabel(.send)
+                .onSubmit { Task { await send() } }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .frame(minHeight: 44)
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .stroke(Theme.fieldBorder, lineWidth: 1)
+                }
+
+            Button {
+                Task { await send() }
+            } label: {
+                Image(systemName: "arrow.up")
+                    .font(.subheadline.weight(.semibold))
+                    .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+                    .foregroundStyle(Theme.onAccent)
+                    .frame(width: 44, height: 44)
+                    .background(Theme.accentFill, in: Circle())
+                    .opacity(model.input.isEmpty || model.isSending ? 0.45 : 1)
+            }
+            .buttonStyle(PressFeedbackButtonStyle())
+            .disabled(model.input.isEmpty || model.isSending)
+            .accessibilityLabel("Send")
+            .accessibilityIdentifier("chat.send")
+        }
+        .pageMargin()
+        .padding(.vertical, 8)
+        .barBackground()
+        .onAppear { inputFocused = true }
+    }
+
+    private func send() async {
+        let text = model.question
+        guard !text.isEmpty else { return }
+        guard await aiProcessingConsent.requestPermission() else { return }
+        // The composer stays editable while consent is being asked for.
+        guard !model.isSending, model.question == text else { return }
+        Haptics.light()
+        await model.send()
+    }
+}
+
+// MARK: - Notes
+
+/// Explains why an old conversation can look empty.
+struct SupersededAnswersNote: View {
+    var body: some View {
+        Text("Earlier answers may be out of date, so they aren’t shown here. Ask again, or read them on the web.")
+            .font(.footnote)
+            .foregroundStyle(Theme.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityIdentifier("chat.superseded")
+    }
+}
+
+struct RefreshFailedNote: View {
+    static let message = "Couldn’t refresh the conversation. Earlier answers aren’t shown until it loads."
+
+    let onRetry: () async -> Void
+    @State private var isRetrying = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            InlineError(Self.message)
+            Button {
+                isRetrying = true
+                Task {
+                    await onRetry()
+                    isRetrying = false
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    if isRetrying { ProgressView() }
+                    Text(isRetrying ? "Refreshing…" : "Try again")
+                }
+            }
+            .buttonStyle(QuietButtonStyle())
+            .disabled(isRetrying)
+            .accessibilityIdentifier("chat.refresh")
+        }
     }
 }
 

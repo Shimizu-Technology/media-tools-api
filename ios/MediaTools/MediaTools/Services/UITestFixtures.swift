@@ -418,6 +418,8 @@ final class UITestAPIProtocol: URLProtocol {
             respond(transcript(status: "pending"))
         } else if path.hasSuffix("/transcripts/ui-test-transcript") {
             respond(transcript(status: "failed"))
+        } else if path.hasSuffix("/chat"), Self.hasLongChat {
+            respondWithLongChat()
         } else if path.hasSuffix("/chat"), request.httpMethod == "GET" {
             respond(["messages": []])
         } else if path.hasSuffix("/chat"), request.httpMethod == "POST",
@@ -427,6 +429,30 @@ final class UITestAPIProtocol: URLProtocol {
         } else {
             fail()
         }
+    }
+
+    /// `-ui-test-long-chat` answers every question at length and remembers it.
+    private static var hasLongChat: Bool {
+        ProcessInfo.processInfo.arguments.contains("-ui-test-long-chat")
+    }
+    private nonisolated(unsafe) static var longChat: [[String: Any]] = []
+
+    private func respondWithLongChat() {
+        guard request.httpMethod == "POST" else {
+            return respond(["messages": Self.lock.withLock { Self.longChat }])
+        }
+        let turn: [[String: Any]] = Self.lock.withLock {
+            let number = Self.longChat.count / 2 + 1
+            let answer = (1...14).map { "Answer \(number), point \($0): the team agreed to ship on Friday." }
+            let turn: [[String: Any]] = [
+                ["id": "ui-test-q\(number)", "role": "user", "content": "Question \(number)"],
+                ["id": "ui-test-a\(number)", "role": "assistant", "content": answer.joined(separator: "\n"), "citations": []],
+            ]
+            Self.longChat += turn
+            return turn
+        }
+        // Long enough for "Thinking…" to be laid out first, as with a real answer.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.respond(["messages": turn]) }
     }
 
     // MARK: - Realistic content
