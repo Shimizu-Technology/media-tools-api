@@ -13,7 +13,7 @@ export function PrivacyPage() {
         Privacy Policy
       </h1>
       <p className="mb-10 mt-2 text-callout text-text-secondary">
-        Last updated: August 22, 2026
+        Last updated: January 2, 2027
       </p>
 
       <div className="space-y-9 text-body leading-7 text-text [&_a]:text-accent-text [&_a]:underline">
@@ -68,7 +68,7 @@ export function PrivacyPage() {
 
         <PrivacySection title="How We Use Your Information">
           <ul className="list-disc pl-5 space-y-2">
-            <li>To transcribe your audio and video content using OpenAI Whisper</li>
+            <li>To transcribe your audio and video content using OpenAI’s speech-to-text service</li>
             <li>To generate AI-powered summaries and enable AI chat about your content</li>
             <li>To store and organize your media library and collections</li>
             <li>To authenticate your account and protect your data</li>
@@ -141,7 +141,7 @@ export function PrivacyPage() {
               </a>
             </li>
             <li>
-              <strong style={{ color: 'var(--color-text)' }}>OpenAI (Whisper)</strong> —
+              <strong style={{ color: 'var(--color-text)' }}>OpenAI (speech-to-text)</strong> —
               Audio transcription and fallback text processing.{' '}
               <a href="https://openai.com/enterprise-privacy/" className="underline" style={{ color: 'var(--color-accent-text)' }}>
                 API privacy details
