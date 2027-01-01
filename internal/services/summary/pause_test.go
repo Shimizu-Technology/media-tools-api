@@ -113,7 +113,7 @@ func TestEachPausedProviderLeavesTheOtherWorking(t *testing.T) {
 			accounts.mu.Lock()
 			accounts.answer = `{"answer":"Yes.","citations":["segment-1"]}`
 			accounts.mu.Unlock()
-			_, err := service.ChatEvidence(ctx, "recording", evidence, []ChatMessage{{Role: "user", Content: "Is it?"}}, "")
+			_, err := service.ChatEvidence(ctx, "recording", evidence, false, []ChatMessage{{Role: "user", Content: "Is it?"}}, "")
 			accounts.mu.Lock()
 			accounts.answer = validCitedSummaryJSON()
 			accounts.mu.Unlock()
