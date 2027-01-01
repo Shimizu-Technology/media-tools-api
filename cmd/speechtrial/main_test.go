@@ -23,11 +23,13 @@ import (
 
 // fakeOpenAI stands in for the network. It never opens a connection.
 type fakeOpenAI struct {
-	mu     sync.Mutex
-	status int // Answer the first request with this error.
-	sent   map[string]int
-	names  string                         // One piece of the first recording claims to come from this model.
-	first  func() (*http.Response, error) // Replaces the first answer.
+	mu      sync.Mutex
+	status  int // Answer the first request with this error.
+	sent    map[string]int
+	names   string                         // One answer claims to come from this model.
+	namedBy string                         // It answers a request for this model.
+	adds    map[string]string              // Extra words in every answer, by model.
+	first   func() (*http.Response, error) // Replaces the first answer.
 }
 
 const secretMessage = "Incorrect API key provided: sk-secret"
@@ -37,8 +39,10 @@ func (f *fakeOpenAI) RoundTrip(r *http.Request) (*http.Response, error) {
 	model := "whisper-1"
 	answer := `{"text":"hafa adai","language":"english","segments":[{"start":0,"end":2,"text":"hafa adai"}]}`
 	if bytes.Contains(body, []byte("gpt-transcribe")) {
-		model, answer = "gpt-transcribe", `{"text":"hafa adai"}`
+		// OpenAI's own example reports token usage, which has no price.
+		model, answer = "gpt-transcribe", `{"text":"hafa adai","usage":{"type":"tokens","input_tokens":14,"output_tokens":45,"total_tokens":59}}`
 	}
+	answer = strings.ReplaceAll(answer, "hafa adai", "hafa adai"+f.adds[model])
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.sent[model]++
@@ -46,9 +50,9 @@ func (f *fakeOpenAI) RoundTrip(r *http.Request) (*http.Response, error) {
 		f.first = nil
 		return first()
 	}
-	if f.names != "" && model == "gpt-transcribe" {
+	if f.names != "" {
 		name := model
-		if f.sent[model] == 5 { // Never the first piece, whose name is right.
+		if model == f.namedBy && (model == "whisper-1" || f.sent[model] == 5) { // Not the first piece, whose name is right.
 			name = f.names
 		}
 		answer = fmt.Sprintf(`{"text":"hafa adai","model":%q}`, name)
@@ -182,11 +186,7 @@ func (trial *trial) wantReport(pass bool, lines ...string) {
 
 func (trial *trial) ledger() benchmark.Snapshot {
 	trial.t.Helper()
-	m, err := benchmark.LoadManifest(filepath.Join(trial.pack, planFile), trial.pin, time.Now())
-	if err != nil {
-		trial.t.Fatal(err)
-	}
-	ledger, err := openLedger(m)
+	ledger, err := openLedger()
 	if err != nil {
 		trial.t.Fatal(err)
 	}
@@ -286,7 +286,7 @@ func TestACopiedPackSharesTheCap(t *testing.T) {
 	}
 }
 
-func TestOneApprovalHasOneBudget(t *testing.T) {
+func TestStep1HasOneBudget(t *testing.T) {
 	trial := newTrial(t).mustPlan("0.04")
 	first := trial.pin
 	if _, err := trial.run(); err != nil {
@@ -294,15 +294,15 @@ func TestOneApprovalHasOneBudget(t *testing.T) {
 	}
 	spent := trial.ledger().CommittedMicro
 
-	// A new plan starts over. It continues with what is left, even when the
-	// approval is typed a little differently.
+	// A new plan starts over, but it continues with what is left, whatever
+	// approval text is typed.
 	replan := func() {
 		t.Helper()
 		if err := os.RemoveAll(filepath.Join(trial.pack, "recorded")); err != nil {
 			t.Fatal(err)
 		}
 		time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second))) // Plans are ordered by the second.
-		trial.approval = "  The OWNER said  yes "
+		trial.approval += "."
 		trial.mustPlan("0.04")
 	}
 	replan()
@@ -318,7 +318,17 @@ func TestOneApprovalHasOneBudget(t *testing.T) {
 		t.Errorf("third plan: sent %v, error %v; want the shared cap to stop it", trial.fake.sent, err)
 	}
 
-	// Nor can a higher cap be planned under the same approval.
+	// The text is still on record.
+	home, err := homeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	journal, err := os.ReadFile(filepath.Join(home, ".media-tools-speech-trial", "speech-step1.ledger.jsonl"))
+	if err != nil || !bytes.Contains(journal, []byte(`"the owner said yes."`)) {
+		t.Errorf("the spending record does not hold the approval text, %v", err)
+	}
+
+	// Nor can a higher cap be planned.
 	trial.mustPlan("2")
 	if _, err := trial.run(); !errors.Is(err, benchmark.ErrCapMismatch) || len(trial.fake.sent) != 0 {
 		t.Errorf("higher cap: sent %v, error %v", trial.fake.sent, err)
@@ -401,23 +411,68 @@ func TestStep1AllowsOnlyTheGeneratedRecordingsAndTwoDollars(t *testing.T) {
 	trial.mustPlan("2")
 }
 
-func TestAnotherModelFailsTheReport(t *testing.T) {
+func TestAnotherModelStopsTheRun(t *testing.T) {
+	for model, want := range map[string]string{"whisper-1": "map[whisper-1:1]", "gpt-transcribe": `^map\[gpt-transcribe:[5-7] whisper-1:1\]$`} {
+		t.Run(model, func(t *testing.T) {
+			trial := newTrial(t).mustPlan("1")
+			trial.fake.names, trial.fake.namedBy = "sk-secret-model", model
+			out, err := trial.run()
+			// Up to two other pieces may have been sent at the same time.
+			if sent := fmt.Sprint(trial.fake.sent); err == nil || !strings.Contains(err.Error(), "another model") ||
+				sent != want && !regexp.MustCompile(want).MatchString(sent) {
+				t.Fatalf("sent %v, error %v; want a stop", trial.fake.sent, err)
+			}
+			if status := trial.ledger(); model == "whisper-1" &&
+				(len(status.Reservations) != 1 || status.Reservations[0].State != benchmark.StateAmbiguous || status.CommittedMicro != 12_000) {
+				t.Errorf("ledger = %+v, want the full reservation of the one request kept", status)
+			}
+			trial.wantReport(false, model+" A1 repeat 1 has no completed answer")
+			report, _ := trial.report()
+			saved := out + err.Error() + report
+			home, _ := homeDir()
+			for _, dir := range []string{trial.pack, home} {
+				if err := filepath.WalkDir(dir, func(path string, entry os.DirEntry, err error) error {
+					if err != nil || entry.IsDir() {
+						return err
+					}
+					raw, err := os.ReadFile(path)
+					saved += string(raw)
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if strings.Contains(saved, "sk-secret") {
+				t.Error("the other model's name was printed or saved")
+			}
+		})
+	}
+}
+
+func TestSeriousErrorsFailOnlyTheNewModel(t *testing.T) {
+	for model, pass := range map[string]bool{"whisper-1": true, "gpt-transcribe": false} {
+		t.Run(model, func(t *testing.T) {
+			trial := newTrial(t).mustPlan("1")
+			trial.fake.adds = map[string]string{model: " 500"}
+			if _, err := trial.run(); err != nil {
+				t.Fatal(err)
+			}
+			lines := []string{model + ` A1 repeat 1: fabricated figure`, `whisper-1 +2 completed`, `gpt-transcribe +2 completed`}
+			if !pass {
+				lines = append(lines, `gpt-transcribe has \d+ problems, listed above`)
+			}
+			trial.wantReport(pass, lines...)
+		})
+	}
+}
+
+func TestAModelWithoutResultsFailsTheReport(t *testing.T) {
 	trial := newTrial(t).mustPlan("1")
-	trial.fake.names = "sk-secret-model"
 	if _, err := trial.run(); err != nil {
 		t.Fatal(err)
 	}
-	trial.wantReport(false, "gpt-transcribe A1 repeat 1 came from another model")
-	if got, err := trial.report(); strings.Contains(got+err.Error(), "sk-secret") {
-		t.Errorf("the report repeats the provider's name: %s %v", got, err)
-	}
-
-	// Without any scored result there is nothing to compare.
-	files, _ := filepath.Glob(filepath.Join(trial.pack, "recorded", "whisper-1", "*", "*.json"))
-	for _, file := range files {
-		if err := os.Remove(file); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.RemoveAll(filepath.Join(trial.pack, "recorded", "whisper-1")); err != nil {
+		t.Fatal(err)
 	}
 	trial.wantReport(false, "whisper-1 has no scored results")
 }
@@ -534,7 +589,7 @@ func TestOnlyFinishedAnswersOfThisPlanCount(t *testing.T) {
 	if _, err := trial.run(); err != nil || trial.fake.sent["whisper-1"] != 2 || trial.fake.sent["gpt-transcribe"] < 6 {
 		t.Errorf("new plan: sent %v, error %v; want everything again", trial.fake.sent, err)
 	}
-	trial.wantReport(false, "reference for A1 was not checked by a person")
+	trial.wantReport(false, "reference for A1 was not checked by a person", `whisper-1 +2 completed.* words 100\.0`, `gpt-transcribe +2 completed.* words 50\.0`)
 	trial.pin = old
 	trial.wantReport(false, "plan does not match")
 }

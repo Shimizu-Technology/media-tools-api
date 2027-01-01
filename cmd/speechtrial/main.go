@@ -9,15 +9,16 @@
 // pin, the minutes and the cost.
 //
 // run sends audio to OpenAI and costs money. It uses the key in
-// OPENAI_TRIAL_API_KEY, or with --use-app-key the one in OPENAI_API_KEY. The
-// spending record belongs to the approval and is always in the same place, so
-// neither running again nor a new plan starts a new cap.
+// OPENAI_TRIAL_API_KEY, or with --use-app-key the one in OPENAI_API_KEY. Step 1
+// has one spending record, always in the same place. Running again, a new plan
+// or another approval text never starts a new cap.
 //
 // report sends nothing. It scores the recorded answers, and fails unless every
-// recording has a complete answer and a reference that a person checked.
+// recording has a complete answer and a reference that a person checked, and the
+// scorer finds no serious error in an answer of gpt-transcribe.
 //
-// This is step 1 only: the nine generated recordings, for at most $2 under one
-// approval, over all plans. Real recordings need their own change to this code.
+// This is step 1 only: the nine generated recordings, for at most $2 in total,
+// over all plans. Real recordings need their own change to this code.
 // Run it on macOS from the top of the repository, because plan and run generate
 // the recordings again to check that the pack holds nothing else.
 package main
@@ -62,12 +63,17 @@ const (
 	whisperWhole     = 90 // The worker sends anything shorter in one request.
 	sampleRate       = 16000
 
+	step1Name        = "speech-step1" // Names the spending record. Never change it.
 	step1CapMicroUSD = 2_000_000
 	generatorScript  = "tools/generate-speech156-fixtures.py"
 )
 
 // List prices in millionths of a dollar per minute, read on January 1, 2027.
 // https://developers.openai.com/api/docs/pricing
+// OpenAI's example answer for gpt-transcribe reports usage in tokens, but the
+// only price it has is per minute. So token usage in an answer is normal, and we
+// do not price it.
+// https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create
 var prices = map[string]int64{"whisper-1": 6000, audio.GPTTranscribe: 4500}
 
 func main() {
@@ -85,7 +91,7 @@ func command(ctx context.Context, args []string, out io.Writer) error {
 	}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	pack := flags.String("pack", "", "directory with manifest.json, samples and references")
-	approval := flags.String("approval-ref", "", "where the owner approved this trial")
+	approval := flags.String("approval-ref", "", "where the owner approved this trial, kept as a note")
 	capUSD := flags.Float64("cap-usd", 0, "hard cap for the whole trial")
 	repeats := flags.Int("repeats", 3, "times each recording is sent to each model")
 	pin := flags.String("pin", "", "the pin that plan printed")
@@ -126,6 +132,9 @@ func chooseKey(useAppKey bool) (string, error) {
 }
 
 func plan(ctx context.Context, pack, approval string, capUSD float64, repeats int, out io.Writer) error {
+	if strings.TrimSpace(approval) == "" {
+		return errors.New("--approval-ref must say where the owner approved this trial")
+	}
 	raw, err := os.ReadFile(filepath.Join(pack, "manifest.json"))
 	if err != nil {
 		return err
@@ -135,10 +144,10 @@ func plan(ctx context.Context, pack, approval string, capUSD float64, repeats in
 		return err
 	}
 	now := time.Now().UTC()
-	// The approval names the spending record, so case and spacing must not
-	// matter. The time makes each plan newer than the one it replaces.
-	m.ApprovalRef = strings.Join(strings.Fields(strings.ToLower(approval)), " ")
-	m.TrialID, m.Revision = trialID(m.ApprovalRef), int(now.Unix())
+	// The text is only a note. If it named the spending record, a typing error
+	// would start a second cap. The time makes each plan newer than the last one.
+	m.TrialID, m.ApprovalRef, m.ApprovalNote = step1Name, step1Name, strings.TrimSpace(approval)
+	m.Revision = int(now.Unix())
 	m.Evidence, m.Mode, m.ExpiresAt = benchmark.EvidenceLive, benchmark.ModeLive, now.Add(7*24*time.Hour).Truncate(time.Second)
 	m.Repeats, m.MaxAttempts = repeats, attempts
 	m.Budget = benchmark.Budget{CapMicroUSD: micro(capUSD), Currency: "USD", LeaseSeconds: 600}
@@ -208,15 +217,11 @@ func plan(ctx context.Context, pack, approval string, capUSD float64, repeats in
 	}
 	fmt.Fprintf(out, "pin %s\n%d recordings, %.1f minutes to each model over %d repeats, about $%.2f in total, cap $%.2f\n",
 		benchmark.DigestBytes(encoded), len(m.Samples), minutes, repeats, cost, capUSD)
-	fmt.Fprintln(out, "The cap covers everything sent under this approval, also by earlier plans.")
+	fmt.Fprintln(out, "The cap covers everything sent for step 1, also by earlier plans.")
 	if unchecked > 0 {
 		fmt.Fprintf(out, "%d references are not checked by a person, so the report cannot pass. Check them, then plan again.\n", unchecked)
 	}
 	return nil
-}
-
-func trialID(approval string) string {
-	return "speech-step1-" + benchmark.DigestBytes([]byte(approval))[:16]
 }
 
 // generatePack writes the nine recordings of step 1. Tests replace it.
@@ -296,9 +301,9 @@ var homeDir = func() (string, error) {
 	return current.HomeDir, nil
 }
 
-// openLedger finds the spending record. Its name comes from the approval, so all
-// plans under one approval share one cap.
-func openLedger(m *benchmark.Manifest) (*benchmark.Ledger, error) {
+// openLedger finds the spending record. Its name is fixed, so all plans share one
+// cap, whatever a plan says about itself.
+func openLedger() (*benchmark.Ledger, error) {
 	home, err := homeDir()
 	if err != nil {
 		return nil, err
@@ -307,7 +312,7 @@ func openLedger(m *benchmark.Manifest) (*benchmark.Ledger, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	return benchmark.OpenLedger(dir, m.TrialID, benchmark.SystemClock{})
+	return benchmark.OpenLedger(dir, step1Name, benchmark.SystemClock{})
 }
 
 // statedBalance is the balance the operator read from the dashboard, less what
@@ -378,7 +383,7 @@ func run(ctx context.Context, pack, pin string, useAppKey bool, balance int64, n
 	if err != nil {
 		return err
 	}
-	ledger, err := openLedger(m)
+	ledger, err := openLedger()
 	if err != nil {
 		return err
 	}
@@ -588,16 +593,11 @@ func transcribe(ctx context.Context, gate *benchmark.Gate, candidate *benchmark.
 		return nil, err
 	}
 	var asked atomic.Int64
-	var otherModel atomic.Pointer[string]
 	result, gaps, err := audio.TranscribePieces(ctx, pieces, pieceConcurrency, func(ctx context.Context, piece audio.Piece) (*audio.TranscriptionResult, error) {
-		result, err := send(ctx, gate, transcriber, uploads[piece.Path], price, benchmark.DispatchRequest{
+		return send(ctx, gate, transcriber, uploads[piece.Path], price, benchmark.DispatchRequest{
 			Candidate: candidate.ID, Step: stepName, Sample: sample.Code,
 			OpID: fmt.Sprintf("%s.%s.r%d.n%d.%d", candidate.ID, sample.Code, repeat, status.Records, asked.Add(1)),
 		})
-		if err == nil && result.Model != "" && result.Model != candidate.Model {
-			otherModel.Store(&result.Model)
-		}
-		return result, err
 	})
 	if err != nil {
 		return nil, err
@@ -606,10 +606,6 @@ func transcribe(ctx context.Context, gate *benchmark.Gate, candidate *benchmark.
 	output := &benchmark.AttemptOutput{
 		Status: benchmark.AttemptCompleted, ElapsedMs: &elapsed, CostMicroUSD: &cost,
 		ActualModel: result.Model, ActualVersion: result.Model, // Blank if the answers do not say.
-	}
-	if other := otherModel.Load(); other != nil {
-		// One piece from another model is enough to make the result worthless.
-		output.ActualModel, output.ActualVersion = *other, *other
 	}
 	for _, segment := range result.Segments {
 		output.Segments = append(output.Segments, benchmark.Segment{Start: segment.Start, End: segment.End, Text: segment.Text})
@@ -628,8 +624,12 @@ func send(ctx context.Context, gate *benchmark.Gate, transcriber *audio.Transcri
 		_, err := gate.Execute(ctx, request, func(ctx context.Context) (benchmark.Outcome, error) {
 			var err error
 			result, err = transcriber.Transcribe(ctx, bytes.NewReader(u.data), "audio"+filepath.Ext(u.Path))
+			if err == nil && result.Model != "" && result.Model != request.Candidate {
+				err = audio.ErrOtherModel // The server refuses this only for gpt-transcribe.
+			}
 			// An error answer is counted as if it was billed. With no answer at
-			// all the gate keeps the full reservation and allows no retry.
+			// all, or one from a model with an unknown price, the gate keeps the
+			// full reservation and allows no retry.
 			var answered *audio.WhisperAPIError
 			return benchmark.Outcome{ActualMicro: requestCost(u.seconds, price), CostKnown: err == nil || errors.As(err, &answered)}, hideAnswer(err)
 		})
@@ -684,6 +684,8 @@ func hideAnswer(err error) error {
 	switch {
 	case err == nil, errors.Is(err, benchmark.ErrNotSent), modelpolicy.Refused(err):
 		return err // Nothing was sent, so there is nothing to repeat.
+	case errors.Is(err, audio.ErrOtherModel):
+		return audio.ErrOtherModel // Our own words, without the name.
 	case errors.As(err, &refused):
 		kind, code := refused.TypeAndCode()
 		for _, name := range []*string{&kind, &code} {
@@ -710,7 +712,7 @@ func report(ctx context.Context, pack, pin string, out io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("the plan does not match: %w", err)
 	}
-	ledger, err := openLedger(m)
+	ledger, err := openLedger()
 	if err != nil {
 		return err
 	}
@@ -766,11 +768,7 @@ func report(ctx context.Context, pack, pin string, out io.Writer) error {
 				continue // Listed as missing already.
 			}
 			if run.Score == nil || run.ElapsedSec == nil || run.CostMicro == nil {
-				problem := "could not be scored"
-				if run.ActualModel != "" && run.ActualModel != candidate.Model {
-					problem = "came from another model than the one we asked for"
-				}
-				missing = append(missing, fmt.Sprintf("%s %s repeat %d %s", run.Candidate, run.Sample, run.Repeat, problem))
+				missing = append(missing, fmt.Sprintf("%s %s repeat %d could not be scored", run.Candidate, run.Sample, run.Repeat))
 				continue
 			}
 			completed++
@@ -789,6 +787,10 @@ func report(ctx context.Context, pack, pin string, out io.Writer) error {
 				problems++
 				fmt.Fprintf(out, "  %s %s repeat %d: %s\n", run.Candidate, run.Sample, run.Repeat, problem)
 			}
+		}
+		// whisper-1 is the baseline, so its problems are only printed.
+		if problems > 0 && candidate.Model == audio.GPTTranscribe {
+			missing = append(missing, fmt.Sprintf("%s has %d problems, listed above", candidate.ID, problems))
 		}
 		if completed == 0 {
 			missing = append(missing, candidate.ID+" has no scored results")
@@ -817,7 +819,7 @@ func report(ctx context.Context, pack, pin string, out io.Writer) error {
 		fmt.Fprintf(out, "%-15s $%.4f charged to the cap, of which $%.4f for retries and for answers that were not kept\n",
 			"", float64(charged)/1e6, float64(charged-cost)/1e6)
 	}
-	fmt.Fprintf(out, "Total under this approval, over all plans: $%.4f of $%.2f at list prices.\n", float64(status.CommittedMicro)/1e6, float64(status.CapMicro)/1e6)
+	fmt.Fprintf(out, "Total for step 1, over all plans: $%.4f of $%.2f at list prices.\n", float64(status.CommittedMicro)/1e6, float64(status.CapMicro)/1e6)
 	if appKey {
 		fmt.Fprintln(out, "This trial used the app's own key. The total in the OpenAI dashboard also includes the app's other usage, so it cannot confirm this cost.")
 	} else {

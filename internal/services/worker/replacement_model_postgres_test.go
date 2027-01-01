@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -12,8 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Shimizu-Technology/media-tools-api/internal/database"
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/audio"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/diagnostics"
 )
 
 // A recording that whisper-1 had half finished is retried after the switch, and
@@ -71,13 +74,7 @@ func TestSwitchingModelsMidRecordingNeverMixesTheirWork(t *testing.T) {
 		}
 		return got, fake.calls() - before
 	}
-	retry := func() {
-		t.Helper()
-		item := &models.AudioTranscription{ID: id, Status: "pending", ProcessingStage: "queued"}
-		if _, prepared, err := db.PrepareAudioRetranscriptionForActor(ctx, item, &user, nil); err != nil || !prepared {
-			t.Fatalf("prepare retry: prepared=%v err=%v", prepared, err)
-		}
-	}
+	retry := func() { retryRecording(t, db, user, id) }
 	refuseAfter := func(finished int, answer func(int) string) func(int) (int, string) {
 		return func(call int) (int, string) {
 			if call > finished {
@@ -178,6 +175,60 @@ func TestReplacementNeverHidesMissingOrInventedWords(t *testing.T) {
 	}
 	if len(gaps) != 2 || gaps[0].Kind != audio.SpeechUncertain || gaps[1].Kind != audio.SpeechUncertain || gaps[0].End-gaps[0].Start > audio.MaxPieceSeconds {
 		t.Fatalf("gaps = %s, want the blank piece and the invented one", got.OmittedRanges)
+	}
+}
+
+// retryRecording is what the retry button does.
+func retryRecording(t *testing.T, db *database.DB, userID, audioID string) {
+	t.Helper()
+	item := &models.AudioTranscription{ID: audioID, Status: "pending", ProcessingStage: "queued"}
+	if _, prepared, err := db.PrepareAudioRetranscriptionForActor(t.Context(), item, &userID, nil); err != nil || !prepared {
+		t.Fatalf("prepare retry: prepared=%v err=%v", prepared, err)
+	}
+}
+
+func TestRetryAsksAgainAboutABlankPiece(t *testing.T) {
+	db := backfillDB(t)
+	source := filepath.Join(t.TempDir(), "memo.mp3")
+	generateAudio(t.Context(), t, source, "sine=frequency=330:sample_rate=16000:duration=8", "-b:a", "64k")
+	user, id := ownedAudio(t.Context(), t, db, "memo.mp3")
+	fake := useFakeSpeech(t, func(call int, _ *http.Request, _ []byte) (int, string) {
+		if call <= 2 {
+			return 200, `{"text":""}`
+		}
+		return 200, `{"text":"Call the office tomorrow."}`
+	})
+	opts := audio.TranscriberOptions{Model: audio.GPTTranscribe}
+	// "failed" also means that the job is not queued again by itself.
+	if got := runRecordingWith(t, db, id, source, opts, nil); got.Status != "failed" || fake.calls() != 2 {
+		t.Fatalf("blank: status=%q after %d requests, want 2 and a stop", got.Status, fake.calls())
+	}
+	retryRecording(t, db, user, id)
+	if got := runRecordingWith(t, db, id, source, opts, nil); got.TranscriptText != "Call the office tomorrow." || fake.calls() != 3 {
+		t.Fatalf("retry: status=%q text=%q after %d requests", got.Status, got.TranscriptText, fake.calls())
+	}
+}
+
+func TestAnotherModelFailsTheRecordingInPlainWords(t *testing.T) {
+	db := backfillDB(t)
+	source := filepath.Join(t.TempDir(), "memo.mp3")
+	generateAudio(t.Context(), t, source, "sine=frequency=330:sample_rate=16000:duration=8", "-b:a", "64k")
+	_, id := ownedAudio(t.Context(), t, db, "memo.mp3")
+	fake := useFakeSpeech(t, func(int, *http.Request, []byte) (int, string) {
+		return 200, `{"text":"Call the office tomorrow.","model":"sk-secret"}`
+	})
+	got := runRecordingWith(t, db, id, source, audio.TranscriberOptions{Model: audio.GPTTranscribe}, nil)
+	if got.Status != "failed" || got.ErrorMessage != otherModelMessage || got.TranscriptText != "" || fake.calls() != 1 {
+		t.Fatalf("status=%q message=%q text=%q after %d requests", got.Status, got.ErrorMessage, got.TranscriptText, fake.calls())
+	}
+
+	// Another piece's passing error must not restart the job.
+	err := chunkFailure([]chunkTranscription{{Err: &audio.WhisperAPIError{StatusCode: 503}}, {Err: fmt.Errorf("piece 2: %w", audio.ErrOtherModel)}})
+	if !errors.Is(err, audio.ErrOtherModel) || isRetryableError(err) || publicVideoFailureMessage(err) != videoOtherModelMessage {
+		t.Errorf("err = %v, video message %q", err, publicVideoFailureMessage(err))
+	}
+	if _, category := classifyAudioTimingError(err, "provider"); category != diagnostics.ErrorModelUnavailable {
+		t.Errorf("category = %s", category)
 	}
 }
 

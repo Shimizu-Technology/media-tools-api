@@ -430,12 +430,10 @@ func (t *Transcriber) transcribeInPieces(ctx context.Context, audioData io.Reade
 	if err != nil {
 		return nil, err
 	}
-	// A video that is silent from start to end gets an empty transcript, as with
-	// whisper-1. With any sound, an empty transcript would hide that words may be
-	// missing.
-	if slices.ContainsFunc(pieces, func(piece Piece) bool { return piece.Sound == SoundHeard }) {
-		showGaps(result, gaps)
-	}
+	// A silent video without words has no gaps and gets an empty transcript, as
+	// with whisper-1. Words that we left out always show, because "silent" is our
+	// own measurement and can be wrong for very quiet speech.
+	showGaps(result, gaps)
 	return result, nil
 }
 

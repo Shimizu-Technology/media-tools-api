@@ -224,11 +224,12 @@ func TestVideoShowsWhereWordsMayBeMissing(t *testing.T) {
 	if got, calls := video(func(int) string { return "" }); got != "0-15 "+unclearAudio+"|38-52 "+unclearAudio || calls != 6 {
 		t.Errorf("no words: %q after %d requests, want 6", got, calls)
 	}
-	// A silent video stays empty, as with whisper-1.
+	// A silent video stays empty, as with whisper-1. But if words came back, we
+	// may have missed very quiet speech, so leaving them out must show.
 	path = toneRecording(t, 20, "1")
-	for _, answer := range []string{"", "Thank you for watching."} {
-		if got, _ := video(func(int) string { return answer }); got != "" {
-			t.Errorf("silent video: %q", got)
+	for answer, want := range map[string]string{"": "", "Thank you for watching.": "0-20 " + unclearAudio} {
+		if got, _ := video(func(int) string { return answer }); got != want {
+			t.Errorf("silent video that answers %q: %q, want %q", answer, got, want)
 		}
 	}
 }
@@ -354,6 +355,30 @@ func TestReplacementModelRequestAnswerAndFingerprint(t *testing.T) {
 	const wantKey = "speech-v1:7b22852e86e5b2ae87f9dee35708595ce819592e54f67c9250b83b28f379e9f1:chunk"
 	if got := whisper.CheckpointKey("chunk"); got != wantKey {
 		t.Fatalf("whisper-1 checkpoint key = %s, want %s", got, wantKey)
+	}
+}
+
+// Only gpt-transcribe refuses such an answer. whisper-1 works as before.
+func TestAnswerFromAnotherModelIsRefused(t *testing.T) {
+	for _, model := range []string{GPTTranscribe, "whisper-1"} {
+		calls := 0
+		transcriber := NewTranscriberWithOptions("synthetic-key", TranscriberOptions{Model: model})
+		transcriber.Policy = modelpolicy.Policy{Now: func() time.Time { return time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC) }}
+		transcriber.httpClient = &http.Client{Transport: fakeTranscriptionTransport(func(r *http.Request) (*http.Response, error) {
+			calls++
+			_, _ = io.Copy(io.Discard, r.Body)
+			return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"text":"Words.","model":"sk-secret"}`))}, nil
+		})}
+		_, err := transcriber.Transcribe(t.Context(), strings.NewReader("synthetic"), "a.wav")
+		if model == "whisper-1" {
+			if err != nil {
+				t.Errorf("whisper-1: %v", err)
+			}
+			continue
+		}
+		if !errors.Is(err, ErrOtherModel) || passing(err) || strings.Contains(err.Error(), "sk-secret") || calls != 1 {
+			t.Errorf("%d requests, err = %v", calls, err)
+		}
 	}
 }
 

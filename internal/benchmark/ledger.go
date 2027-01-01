@@ -585,7 +585,7 @@ func (l *Ledger) RegisterManifest(ctx context.Context, m *Manifest) (err error) 
 		case m.Revision == st.manifestRev:
 			return nil
 		}
-		return t.append(record{Type: recManifest, ManifestRev: m.Revision, ManifestDigest: m.Digest})
+		return t.append(record{Type: recManifest, ManifestRev: m.Revision, ManifestDigest: m.Digest, Reason: m.ApprovalNote})
 	})
 }
 
