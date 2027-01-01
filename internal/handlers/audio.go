@@ -82,7 +82,7 @@ const maxAudioSize = 2 << 30
 // Leave room for them while still bounding the complete request body.
 const maxAudioRequestSize = maxAudioSize + (1 << 20)
 
-// A presigned URL is intentionally short-lived, but iOS may finish a background
+// A presigned URL lasts hours, not days, but iOS may finish a background
 // transfer while the app remains suspended. Keep the authenticated completion
 // session long enough for the app to be relaunched and finalize that accepted
 // object without uploading the recording a second time.
@@ -377,7 +377,7 @@ func (h *Handler) PresignAudioUpload(c *gin.Context) {
 		"object_key":            objectKey,
 		"stored_name":           storedFilename,
 		"upload_id":             session.ID,
-		"expires_in":            "60m",
+		"expires_in":            fmt.Sprintf("%dm", int(h.AudioStorage.UploadURLExpiry().Minutes())),
 		"completion_expires_in": "7d",
 	})
 }

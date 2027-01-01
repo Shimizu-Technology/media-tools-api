@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
@@ -335,4 +337,25 @@ func TestWakeAfterAudioPublicationDoesNotResurrectDeletedFormattingJob(t *testin
 	if got := enqueueCalls.Load(); got != 0 {
 		t.Fatalf("post-publication wake re-enqueued %d job(s) after deletion, want 0", got)
 	}
+}
+
+// A claimed job renews its own lease, so nothing else would end a transfer that
+// stops delivering bytes. The fake clock makes the wait instant.
+func TestStalledSourceDownloadEndsAndIsRetried(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		workspace := newAudioAttemptWorkspace(t.TempDir(), "audio-stalled-download")
+		defer workspace.Cleanup()
+		stalled := func(ctx context.Context, _, _ string) error {
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("save output file: %w", ctx.Err())
+			case <-time.After(24 * time.Hour):
+				return errors.New("the worker was held for a day")
+			}
+		}
+		_, err := workspace.downloadSource(context.Background(), "recording.m4a", "audio/key", stalled)
+		if !errors.Is(err, context.DeadlineExceeded) || !isRetryableError(err) {
+			t.Fatalf("stalled download error = %v, want a retryable deadline", err)
+		}
+	})
 }
