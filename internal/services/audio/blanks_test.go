@@ -158,10 +158,30 @@ func TestTextBetweenKeepsPunctuationWithItsWords(t *testing.T) {
 		"We go to Hagåtña today. Bring $500, please. It’s on Monday.": "Bring $500, please.",
 		"to HAGÅTÑA, today? “Yes,” they said – it's on Monday":        "“Yes,” they said",
 		"to Hagåtña today it's on Monday":                             "",
+		"to Hagåtña today. -5 degrees. It's on Monday.":               "-5 degrees.",
+		"to Hagåtña today, .5 miles - it's on Monday":                 ".5 miles",
+		"to Hagåtña today-5 people. It's on Monday.":                  "5 people.",
+		"to Hagåtña today - 5 people. It's on Monday.":                "5 people.",
 	} {
 		if got := textBetween(&TranscriptionResult{Text: answer}, before, after); got != want {
 			t.Errorf("%q gave %q, want %q", answer, got, want)
 		}
+	}
+}
+
+// The answer may write one "yeah yeah yeah" as "yes", and then the other one looks
+// like the only place where the neighbour begins.
+func TestANeighbourThatRepeatsItselfIsNotUsed(t *testing.T) {
+	pieces := split(t, 39)
+	before, after := "one two three four", "Yeah, yeah, yeah. I agree. Yeah, yeah, yeah."
+	answers := []*TranscriptionResult{{Text: before}, {}, {Text: after}}
+	span, left, right := widen(pieces, answers, 1)
+	if !slices.Equal(left, []string{"two", "three", "four"}) || right != nil || span.End != pieces[1].End || span.Start >= pieces[1].Start {
+		t.Errorf("span %.2f-%.2f looks for %q and %q, want only the left side", span.Start, span.End, left, right)
+	}
+	answers[0].Text = after
+	if _, left, right = widen(pieces, answers, 1); left != nil || right != nil {
+		t.Errorf("looks for %q and %q, want no request", left, right)
 	}
 }
 

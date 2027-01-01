@@ -86,6 +86,8 @@ func RecoverBlanks(ctx context.Context, pieces []Piece, answers []*Transcription
 // widen returns the span to send for piece i, and the words of its neighbours
 // that the answer should repeat. Without any, there is nothing to ask. A side
 // without words is not included, because we could not tell its words apart.
+// Nor is a side that says the words we look for twice: the answer may write one
+// of them differently, and then we would find the wrong one.
 func widen(pieces []Piece, answers []*TranscriptionResult, i int) (span Piece, before, after []string) {
 	span = pieces[i]
 	if span.Source == "" || span.Sound != SoundHeard || answers[i] == nil || !isBlank(answers[i]) {
@@ -93,13 +95,13 @@ func widen(pieces []Piece, answers []*TranscriptionResult, i int) (span Piece, b
 	}
 	loudest := 0.0
 	if i > 0 {
-		if words, _ := spokenWords(answers[i-1]); len(words) >= anchorWords {
+		if words, _ := spokenWords(answers[i-1]); len(words) >= anchorWords && isUnique(words, words[len(words)-anchorWords:]) {
 			before = words[len(words)-anchorWords:]
 			span.Start, loudest = pieces[i-1].tailStart, pieces[i-1].level
 		}
 	}
 	if i+1 < len(pieces) {
-		if words, _ := spokenWords(answers[i+1]); len(words) >= anchorWords {
+		if words, _ := spokenWords(answers[i+1]); len(words) >= anchorWords && isUnique(words, words[:anchorWords]) {
 			after = words[:anchorWords]
 			span.End, loudest = pieces[i+1].headEnd, max(loudest, pieces[i+1].level)
 		}
@@ -154,8 +156,28 @@ func textBetween(answer *TranscriptionResult, before, after []string) string {
 		to = places[last][0]
 	}
 	// Punctuation that belongs to the neighbours' words stays with them.
-	text := strings.TrimLeft(answer.Text[from:to], " \t\r\n.,;:!?…%)]}”’\"'-–—")
+	between := answer.Text[from:to]
+	text := strings.TrimLeft(between, " \t\r\n.,;:!?…%)]}”’\"'-–—")
+	// The sign of "-5" and the point of ".5" are part of the number. In "4-5" the
+	// dash follows the neighbour's word, so it is not a sign.
+	cut := between[:len(between)-len(text)]
+	if before == nil {
+		cut = " " + cut
+	}
+	if sign := strings.TrimSpace(numberSign.FindString(cut)); sign != "" && startsWithNumber.MatchString(text) {
+		text = sign + text
+	}
 	return strings.TrimRight(text, " \t\r\n([{“‘$€£¥#-–—")
+}
+
+var (
+	numberSign       = regexp.MustCompile(`\s[-–]?\.?$`)
+	startsWithNumber = regexp.MustCompile(`^[$€£¥]?\d`)
+)
+
+func isUnique(words, wanted []string) bool {
+	_, ok := onlyPlace(words, wanted)
+	return ok
 }
 
 // onlyPlace finds wanted in words, if it is there exactly once.
