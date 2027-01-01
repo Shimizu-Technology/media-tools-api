@@ -614,10 +614,13 @@ func TestVideoSpeechKeepsRepeatedWordsAndCloseCitations(t *testing.T) {
 	}
 }
 
-func TestVideoSpeechDeadlineGrowsWithTheAudio(t *testing.T) {
+type fakePieceSpeech struct{ *fakeVideoSpeech }
+
+func (fakePieceSpeech) TimesByPiece() bool { return true }
+
+func TestOnlyPiecesGetASpeechDeadlineThatGrowsWithTheAudio(t *testing.T) {
 	speech := &fakeVideoSpeech{availability: func() error { return nil }}
 	extractor := fakeVideoExtractor(t, false)
-	extractor.SetWhisperFallback(speech)
 	// Two hours at 64 kbps, as a file without content that takes no disk space.
 	script, err := os.ReadFile(extractor.ytDlpPath)
 	if err != nil {
@@ -627,11 +630,20 @@ func TestVideoSpeechDeadlineGrowsWithTheAudio(t *testing.T) {
 	if err := os.WriteFile(extractor.ytDlpPath, []byte(long), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := extractor.ExtractFromURL(t.Context(), "https://example.invalid/video", "test"); err != nil {
-		t.Fatal(err)
-	}
-	if speech.timeLeft < 64*time.Minute || speech.timeLeft > 65*time.Minute {
-		t.Errorf("two hours of audio got %v, want about 65 minutes", speech.timeLeft)
+	for name, test := range map[string]struct {
+		speech WhisperTranscriber
+		want   time.Duration
+	}{
+		"gpt-transcribe": {fakePieceSpeech{speech}, 65 * time.Minute},
+		"whisper-1":      {speech, 5 * time.Minute}, // The download has used some of it.
+	} {
+		extractor.SetWhisperFallback(test.speech)
+		if _, err := extractor.ExtractFromURL(t.Context(), "https://example.invalid/video", "test"); err != nil {
+			t.Fatal(err)
+		}
+		if speech.timeLeft > test.want || speech.timeLeft < test.want-time.Minute {
+			t.Errorf("%s: two hours of audio got %v, want at most %v", name, speech.timeLeft, test.want)
+		}
 	}
 }
 

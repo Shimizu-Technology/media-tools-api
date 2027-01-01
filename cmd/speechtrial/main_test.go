@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -25,6 +26,8 @@ type fakeOpenAI struct {
 	mu     sync.Mutex
 	status int // Answer the first request with this error.
 	sent   map[string]int
+	names  string                         // One piece of the first recording claims to come from this model.
+	first  func() (*http.Response, error) // Replaces the first answer.
 }
 
 const secretMessage = "Incorrect API key provided: sk-secret"
@@ -39,6 +42,17 @@ func (f *fakeOpenAI) RoundTrip(r *http.Request) (*http.Response, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.sent[model]++
+	if first := f.first; first != nil {
+		f.first = nil
+		return first()
+	}
+	if f.names != "" && model == "gpt-transcribe" {
+		name := model
+		if f.sent[model] == 5 { // Never the first piece, whose name is right.
+			name = f.names
+		}
+		answer = fmt.Sprintf(`{"text":"hafa adai","model":%q}`, name)
+	}
 	status := http.StatusOK
 	if f.status != 0 {
 		status, f.status = f.status, 0
@@ -48,11 +62,13 @@ func (f *fakeOpenAI) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 // trial is a pack with tones of 74 and 10 seconds. Every group needs a held-out
-// recording. The spending record goes to a temporary home directory.
+// recording. These two stand for the nine recordings that the repository
+// generates. The spending record goes to a temporary home directory.
 type trial struct {
-	t         *testing.T
-	pack, pin string
-	fake      *fakeOpenAI
+	t                    *testing.T
+	pack, pin, generated string
+	approval             string
+	fake                 *fakeOpenAI
 }
 
 func newTrial(t *testing.T) *trial {
@@ -60,18 +76,23 @@ func newTrial(t *testing.T) *trial {
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		t.Skip("ffmpeg is not installed")
 	}
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("XDG_CONFIG_HOME", home)
+	home, generated := t.TempDir(), t.TempDir()
+	realHome, realGenerate := homeDir, generatePack
+	t.Cleanup(func() { homeDir, generatePack = realHome, realGenerate })
+	homeDir = func() (string, error) { return home, nil }
+	generatePack = func(_ context.Context, dir string) error { return os.CopyFS(dir, os.DirFS(generated)) }
 	t.Setenv(appKeyVariable, "")
 	t.Setenv(trialKeyVariable, "fake-key-for-tests")
-	trial := &trial{t: t, pack: t.TempDir(), fake: &fakeOpenAI{}}
+	trial := &trial{t: t, pack: t.TempDir(), generated: generated, approval: "the owner said yes", fake: &fakeOpenAI{}}
 	for name, seconds := range map[string]string{"a.wav": "74", "b.wav": "10"} {
 		if out, err := exec.Command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration="+seconds, "-ar", "16000", filepath.Join(trial.pack, name)).CombinedOutput(); err != nil {
 			t.Fatalf("%v: %s", err, out)
 		}
 	}
 	trial.describe(74, true)
+	if err := os.CopyFS(generated, os.DirFS(trial.pack)); err != nil {
+		t.Fatal(err)
+	}
 	return trial
 }
 
@@ -97,8 +118,13 @@ func (trial *trial) describe(firstSeconds int, checked bool) {
 		if err != nil {
 			trial.t.Fatal(err)
 		}
+		reference, _, err := benchmark.DigestFile(filepath.Join(trial.pack, file+".json"))
+		if err != nil {
+			trial.t.Fatal(err)
+		}
 		return fmt.Sprintf(`{"code":%q,"workflow":"memo","cohort":"clear","group":"tone","split":%q,"path":"%s.wav","duration_sec":%d,
-			"sha256":%q,"language":"en","format":"wav","approved":true,"reference":"%s.json"}`, code, split, file, seconds, digest, file)
+			"sha256":%q,"language":"en","format":"wav","approved":true,"reference":"%s.json","reference_sha256":%q}`,
+			code, split, file, seconds, digest, file, reference)
 	}
 	trial.write("manifest.json", fmt.Sprintf(`{"schema":1,"seed":1,"scoring":{"weights":{"words":30,"names_numbers":15,"reliability":20,
 		"speed":15,"speakers":10,"timing":5,"cost":5},"timing_tolerance_sec":2,"speed_targets":[{"minutes":1,"seconds":10}]},
@@ -108,7 +134,7 @@ func (trial *trial) describe(firstSeconds int, checked bool) {
 func (trial *trial) plan(capUSD string) error {
 	trial.t.Helper()
 	var out bytes.Buffer
-	err := command(context.Background(), []string{"plan", "--pack", trial.pack, "--approval-ref", "test", "--cap-usd", capUSD, "--repeats", "1"}, &out)
+	err := command(context.Background(), []string{"plan", "--pack", trial.pack, "--approval-ref", trial.approval, "--cap-usd", capUSD, "--repeats", "1"}, &out)
 	if pin := regexp.MustCompile(`pin (\w{64})`).FindStringSubmatch(out.String()); pin != nil {
 		trial.pin = pin[1]
 	}
@@ -207,7 +233,7 @@ func TestTrialRecordsAndScoresBothModels(t *testing.T) {
 		// The fake says the words once per piece, so the long recording is all wrong.
 		`gpt-transcribe +2 completed, 0 problems  words 50\.0 .* \$0\.004\d per audio minute`,
 		`of which \$0\.0000 for retries`,
-		`Neither model names itself`, `usage of the trial key`,
+		`answers do not name the model`, `usage of the trial key`,
 	)
 
 	if _, err := trial.run(); err != nil || len(trial.fake.sent) != 0 {
@@ -257,6 +283,179 @@ func TestACopiedPackSharesTheCap(t *testing.T) {
 	}
 	if status := trial.ledger(); status.CommittedMicro != 2*spent || status.CapMicro != 60_000 {
 		t.Errorf("committed %d of %d, want both runs, 2 times %d", status.CommittedMicro, status.CapMicro, spent)
+	}
+}
+
+func TestOneApprovalHasOneBudget(t *testing.T) {
+	trial := newTrial(t).mustPlan("0.04")
+	first := trial.pin
+	if _, err := trial.run(); err != nil {
+		t.Fatal(err)
+	}
+	spent := trial.ledger().CommittedMicro
+
+	// A new plan starts over. It continues with what is left, even when the
+	// approval is typed a little differently.
+	replan := func() {
+		t.Helper()
+		if err := os.RemoveAll(filepath.Join(trial.pack, "recorded")); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second))) // Plans are ordered by the second.
+		trial.approval = "  The OWNER said  yes "
+		trial.mustPlan("0.04")
+	}
+	replan()
+	if _, err := trial.run(); err != nil || trial.pin == first {
+		t.Fatalf("second plan: %v", err)
+	}
+	if got := trial.ledger().CommittedMicro; got != 2*spent {
+		t.Errorf("committed %d, want both plans, 2 times %d", got, spent)
+	}
+	trial.wantReport(true, fmt.Sprintf(`over all plans: \$%.4f of \$0\.04`, float64(2*spent)/1e6))
+	replan()
+	if _, err := trial.run(); !errors.Is(err, benchmark.ErrOverCap) || len(trial.fake.sent) != 0 {
+		t.Errorf("third plan: sent %v, error %v; want the shared cap to stop it", trial.fake.sent, err)
+	}
+
+	// Nor can a higher cap be planned under the same approval.
+	trial.mustPlan("2")
+	if _, err := trial.run(); !errors.Is(err, benchmark.ErrCapMismatch) || len(trial.fake.sent) != 0 {
+		t.Errorf("higher cap: sent %v, error %v", trial.fake.sent, err)
+	}
+}
+
+func TestTheSpendingRecordIgnoresTheEnvironment(t *testing.T) {
+	want, err := homeDir()
+	if err != nil || want == "" {
+		t.Fatalf("home = %q, %v", want, err)
+	}
+	for _, name := range []string{"HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "USER"} {
+		t.Setenv(name, t.TempDir())
+	}
+	if got, err := homeDir(); err != nil || got != want {
+		t.Errorf("home moved from %q to %q, %v", want, got, err)
+	}
+}
+
+func TestStep1AllowsOnlyTheGeneratedRecordingsAndTwoDollars(t *testing.T) {
+	tone := func(trial *trial, name, frequency, seconds string) {
+		if out, err := exec.Command("ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency="+frequency+":duration="+seconds, "-ar", "16000",
+			filepath.Join(trial.pack, name)).CombinedOutput(); err != nil {
+			trial.t.Fatalf("%v: %s", err, out)
+		}
+	}
+	replace := func(trial *trial, name, old, text string) {
+		raw, err := os.ReadFile(filepath.Join(trial.pack, name))
+		if err != nil || !bytes.Contains(raw, []byte(old)) {
+			trial.t.Fatalf("%s has no %q, %v", name, old, err)
+		}
+		trial.write(name, strings.Replace(string(raw), old, text, 1))
+	}
+	for name, test := range map[string]struct {
+		capUSD string
+		change func(*trial)
+		want   string
+	}{
+		"cap above $2": {"2.01", func(*trial) {}, "at most $2.00"},
+		"another recording": {"1", func(trial *trial) {
+			tone(trial, "a.wav", "500", "74")
+			trial.describe(74, true)
+		}, "A1 is not the one this repository generates"},
+		"one more recording": {"1", func(trial *trial) {
+			raw, err := os.ReadFile(filepath.Join(trial.pack, "b.json"))
+			if err != nil {
+				trial.t.Fatal(err)
+			}
+			tone(trial, "c.wav", "500", "10")
+			trial.write("c.json", strings.Replace(string(raw), "A2", "A3", 1))
+			replace(trial, "manifest.json", `"samples":[`, `"samples":[{"code":"A3","workflow":"memo","cohort":"clear","group":"tone","split":"dev",
+				"path":"c.wav","duration_sec":10,"language":"en","format":"wav","approved":true,"reference":"c.json"},`)
+		}, "allows only the 2 generated recordings, and this pack has 3"},
+		"another text": {"1", func(trial *trial) { replace(trial, "a.json", "hafa adai", "buenas") }, "does not have the generated text"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			trial := newTrial(t)
+			test.change(trial)
+			if err := trial.plan(test.capUSD); err == nil || !strings.Contains(err.Error(), test.want) || trial.pin != "" {
+				t.Errorf("error = %v, want %q and no plan", err, test.want)
+			}
+		})
+	}
+
+	// A plan written by hand skips those checks, so run repeats them.
+	trial := newTrial(t).mustPlan("2")
+	replace(trial, planFile, `"cap_micro_usd": 2000000`, `"cap_micro_usd": 9000000`)
+	pin, _, err := benchmark.DigestFile(filepath.Join(trial.pack, planFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	trial.pin = pin
+	if _, err := trial.run(); err == nil || !strings.Contains(err.Error(), "at most $2.00") || len(trial.fake.sent) != 0 {
+		t.Errorf("hand-written plan: sent %v, error %v", trial.fake.sent, err)
+	}
+
+	// A reviewer may correct times.
+	trial = newTrial(t)
+	replace(trial, "a.json", `"start":0`, `"start":0.5`)
+	trial.mustPlan("2")
+}
+
+func TestAnotherModelFailsTheReport(t *testing.T) {
+	trial := newTrial(t).mustPlan("1")
+	trial.fake.names = "sk-secret-model"
+	if _, err := trial.run(); err != nil {
+		t.Fatal(err)
+	}
+	trial.wantReport(false, "gpt-transcribe A1 repeat 1 came from another model")
+	if got, err := trial.report(); strings.Contains(got+err.Error(), "sk-secret") {
+		t.Errorf("the report repeats the provider's name: %s %v", got, err)
+	}
+
+	// Without any scored result there is nothing to compare.
+	files, _ := filepath.Glob(filepath.Join(trial.pack, "recorded", "whisper-1", "*", "*.json"))
+	for _, file := range files {
+		if err := os.Remove(file); err != nil {
+			t.Fatal(err)
+		}
+	}
+	trial.wantReport(false, "whisper-1 has no scored results")
+}
+
+func TestErrorsNeverRepeatTheProvider(t *testing.T) {
+	answer := func(status int, body, location string) func() (*http.Response, error) {
+		return func() (*http.Response, error) {
+			log.Printf("Unsolicited response starting with %q", "sk-secret")
+			return &http.Response{StatusCode: status, Header: http.Header{"Location": {location}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+		}
+	}
+	for name, test := range map[string]struct {
+		first func() (*http.Response, error)
+		want  string
+	}{
+		"redirect":       {answer(307, "", "https://sk-secret.example/v1"), "redirects are refused"},
+		"own error name": {answer(400, `{"error":{"type":"sk_secret","code":"sk_secret"}}`, ""), "status 400, code unknown, type unknown"},
+		"odd answer":     {answer(200, `{"text":{"sk-secret":1}}`, ""), "no usable answer"},
+		"odd number":     {answer(200, `{"text":"a","language":5550123}`, ""), "no usable answer"},
+		"odd connection": {func() (*http.Response, error) { return nil, errors.New("malformed response: sk-secret") }, "no usable answer"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			trial := newTrial(t).mustPlan("1")
+			var logs bytes.Buffer
+			original := log.Writer()
+			log.SetOutput(&logs)
+			defer log.SetOutput(original)
+			trial.fake.first = test.first
+			out, err := trial.run()
+			if err == nil || !strings.Contains(err.Error(), test.want) || fmt.Sprint(trial.fake.sent) != "map[whisper-1:1]" {
+				t.Fatalf("sent %v, error %v; want %q after one request", trial.fake.sent, err, test.want)
+			}
+			for _, secret := range []string{"sk-secret", "sk_secret", "5550123"} {
+				if strings.Contains(out+err.Error()+logs.String(), secret) {
+					t.Errorf("printed %q %q %q", out, err, logs.String())
+				}
+			}
+		})
 	}
 }
 
@@ -328,7 +527,7 @@ func TestOnlyFinishedAnswersOfThisPlanCount(t *testing.T) {
 	// A new plan starts over, and an old pin no longer fits.
 	old := trial.pin
 	trial.describe(74, false)
-	trial.mustPlan("2")
+	trial.mustPlan("1")
 	if trial.pin == old {
 		t.Fatal("a different plan has the same pin")
 	}

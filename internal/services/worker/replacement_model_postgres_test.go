@@ -37,6 +37,7 @@ func TestSwitchingModelsMidRecordingNeverMixesTheirWork(t *testing.T) {
 	user, id := ownedAudio(ctx, t, db, "meeting.mp3")
 
 	fake := useFakeSpeech(t, nil)
+	scratch, mostPieces := t.TempDir(), 0
 	attempt := func(model string, answer func(call int) (int, string)) (*models.AudioTranscription, int) {
 		t.Helper()
 		before := fake.calls()
@@ -45,11 +46,13 @@ func TestSwitchingModelsMidRecordingNeverMixesTheirWork(t *testing.T) {
 			if model == audio.GPTTranscribe == strings.Contains(string(upload), "verbose_json") {
 				t.Errorf("%s got the other model's request", model)
 			}
+			pieces, _ := filepath.Glob(filepath.Join(scratch, "*", "*.piece-*"))
+			mostPieces = max(mostPieces, len(pieces))
 			return answer(call - before)
 		}
 		fake.mu.Unlock()
 		pool := speechPool(t, db, audio.TranscriberOptions{Model: model})
-		pool.audioTempRoot = t.TempDir()
+		pool.audioTempRoot = scratch
 		path := filepath.Join(t.TempDir(), "meeting.mp3")
 		if err := os.WriteFile(path, data, 0o600); err != nil {
 			t.Fatal(err)
@@ -108,6 +111,11 @@ func TestSwitchingModelsMidRecordingNeverMixesTheirWork(t *testing.T) {
 	}
 	if calls != 6 {
 		t.Fatalf("the replacement sent %d pieces, want the 6 that were not finished", calls)
+	}
+	// One piece is being sent and the next one is ready. The others are not on
+	// disk, because all of them at once would fill it for a long recording.
+	if mostPieces < 1 || mostPieces > 2 {
+		t.Errorf("%d pieces were on disk at once, want 1 or 2", mostPieces)
 	}
 	if got.EffectiveCoverage().IsPartial {
 		t.Fatalf("a complete recording was marked partial: %s", got.OmittedRanges)

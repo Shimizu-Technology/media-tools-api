@@ -2482,6 +2482,12 @@ func (p *Pool) transcribePieces(
 	chunkCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	cutter, err := audio.NewCutter(chunkCtx, pieces)
+	if err != nil {
+		return nil, chunkTimingStats{}, err
+	}
+	defer cutter.Close()
+
 	results := make([]chunkTranscription, len(pieces))
 	indexes := make(chan int)
 	var completed atomic.Int64
@@ -2556,6 +2562,7 @@ func (p *Pool) transcribePieces(
 						checkpointObserved.Store(true)
 					}
 				}
+				pieces[index].Discard()
 				if err != nil {
 					results[index] = chunkTranscription{Index: index, Err: fmt.Errorf("chunk transcription failed (%d): %w", index+1, err)}
 					cancel()
@@ -2603,6 +2610,13 @@ func (p *Pool) transcribePieces(
 
 sendLoop:
 	for index := range pieces {
+		if err := cutter.Cut(pieces[index]); err != nil {
+			if chunkCtx.Err() == nil {
+				results[index] = chunkTranscription{Index: index, Err: err}
+				cancel()
+			}
+			break
+		}
 		select {
 		case indexes <- index:
 		case <-chunkCtx.Done():

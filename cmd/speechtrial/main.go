@@ -10,12 +10,16 @@
 //
 // run sends audio to OpenAI and costs money. It uses the key in
 // OPENAI_TRIAL_API_KEY, or with --use-app-key the one in OPENAI_API_KEY. The
-// spending record of a plan is always in the same place, so running again never
-// starts a new cap. A new plan does, so also set a hard monthly limit on the key
-// in the OpenAI dashboard.
+// spending record belongs to the approval and is always in the same place, so
+// neither running again nor a new plan starts a new cap.
 //
 // report sends nothing. It scores the recorded answers, and fails unless every
 // recording has a complete answer and a reference that a person checked.
+//
+// This is step 1 only: the nine generated recordings, for at most $2 under one
+// approval, over all plans. Real recordings need their own change to this code.
+// Run it on macOS from the top of the repository, because plan and run generate
+// the recordings again to check that the pack holds nothing else.
 package main
 
 import (
@@ -28,19 +32,23 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
+	"os/user"
 	"path/filepath"
-	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/benchmark"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/audio"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
 )
 
 const (
@@ -53,6 +61,9 @@ const (
 	whisperChunk     = 60
 	whisperWhole     = 90 // The worker sends anything shorter in one request.
 	sampleRate       = 16000
+
+	step1CapMicroUSD = 2_000_000
+	generatorScript  = "tools/generate-speech156-fixtures.py"
 )
 
 // List prices in millionths of a dollar per minute, read on January 1, 2027.
@@ -124,7 +135,10 @@ func plan(ctx context.Context, pack, approval string, capUSD float64, repeats in
 		return err
 	}
 	now := time.Now().UTC()
-	m.TrialID, m.Revision, m.ApprovalRef = "speech-switch-"+now.Format("20060102-150405"), 1, approval
+	// The approval names the spending record, so case and spacing must not
+	// matter. The time makes each plan newer than the one it replaces.
+	m.ApprovalRef = strings.Join(strings.Fields(strings.ToLower(approval)), " ")
+	m.TrialID, m.Revision = trialID(m.ApprovalRef), int(now.Unix())
 	m.Evidence, m.Mode, m.ExpiresAt = benchmark.EvidenceLive, benchmark.ModeLive, now.Add(7*24*time.Hour).Truncate(time.Second)
 	m.Repeats, m.MaxAttempts = repeats, attempts
 	m.Budget = benchmark.Budget{CapMicroUSD: micro(capUSD), Currency: "USD", LeaseSeconds: 600}
@@ -178,6 +192,9 @@ func plan(ctx context.Context, pack, approval string, capUSD float64, repeats in
 	if err := m.Validate(now); err != nil {
 		return err
 	}
+	if err := checkStep1(ctx, &m); err != nil {
+		return err
+	}
 	encoded, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return err
@@ -191,20 +208,102 @@ func plan(ctx context.Context, pack, approval string, capUSD float64, repeats in
 	}
 	fmt.Fprintf(out, "pin %s\n%d recordings, %.1f minutes to each model over %d repeats, about $%.2f in total, cap $%.2f\n",
 		benchmark.DigestBytes(encoded), len(m.Samples), minutes, repeats, cost, capUSD)
+	fmt.Fprintln(out, "The cap covers everything sent under this approval, also by earlier plans.")
 	if unchecked > 0 {
 		fmt.Fprintf(out, "%d references are not checked by a person, so the report cannot pass. Check them, then plan again.\n", unchecked)
 	}
 	return nil
 }
 
-// openLedger finds the spending record by the plan's pin alone. Nobody can
-// choose the place, so nobody can start a second cap for one plan by accident.
+func trialID(approval string) string {
+	return "speech-step1-" + benchmark.DigestBytes([]byte(approval))[:16]
+}
+
+// generatePack writes the nine recordings of step 1. Tests replace it.
+var generatePack = func(ctx context.Context, dir string) error {
+	if message, err := exec.CommandContext(ctx, "python3", "-B", generatorScript, "--out", dir).CombinedOutput(); err != nil {
+		return fmt.Errorf("generate the recordings again, from the top of the repository on macOS: %w (%s)", err, bytes.TrimSpace(message))
+	}
+	return nil
+}
+
+// checkStep1 refuses everything that step 1 was not approved for. What a pack
+// says about itself proves nothing, so the recordings are generated again from
+// the texts in this repository. The same Mac makes identical files every time.
+func checkStep1(ctx context.Context, m *benchmark.Manifest) error {
+	if m.Budget.CapMicroUSD > step1CapMicroUSD {
+		return fmt.Errorf("step 1 is approved for at most $%.2f", step1CapMicroUSD/1e6)
+	}
+	parent, err := os.MkdirTemp("", "speechtrial-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(parent)
+	dir := filepath.Join(parent, "pack")
+	if err := generatePack(ctx, dir); err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
+	if err != nil {
+		return err
+	}
+	var generated benchmark.Manifest
+	if err := json.Unmarshal(raw, &generated); err != nil {
+		return err
+	}
+	generated.Dir = dir
+	if len(m.Samples) != len(generated.Samples) {
+		return fmt.Errorf("step 1 allows only the %d generated recordings, and this pack has %d", len(generated.Samples), len(m.Samples))
+	}
+	for i := range generated.Samples {
+		want := &generated.Samples[i]
+		got, ok := m.Sample(want.Code)
+		if !ok || got.SHA256 != want.SHA256 {
+			return fmt.Errorf("step 1 allows only the generated recordings, and %s is not the one this repository generates on this Mac", want.Code)
+		}
+		wantReference, err := benchmark.LoadReference(&generated, want)
+		if err != nil {
+			return err
+		}
+		gotReference, err := benchmark.LoadReference(m, got)
+		if err != nil {
+			return err
+		}
+		if spoken(wantReference) != spoken(gotReference) {
+			return fmt.Errorf("the reference for %s does not have the generated text, names and numbers. A reviewer may correct only its times", want.Code)
+		}
+	}
+	return nil
+}
+
+// spoken is what a reference says apart from its times.
+func spoken(reference benchmark.Reference) string {
+	var text strings.Builder
+	for _, excerpt := range reference.Excerpts {
+		fmt.Fprintf(&text, "%q %q %t\n", excerpt.Speaker, excerpt.Text, excerpt.Inaudible)
+	}
+	fmt.Fprintf(&text, "%+v %q", reference.Entities, reference.FigureAliases)
+	return text.String()
+}
+
+// homeDir asks the system's user list. $HOME and the like could be changed, and
+// that would start a second cap.
+var homeDir = func() (string, error) {
+	current, err := user.LookupId(strconv.Itoa(os.Getuid()))
+	if err != nil {
+		return "", err
+	}
+	return current.HomeDir, nil
+}
+
+// openLedger finds the spending record. Its name comes from the approval, so all
+// plans under one approval share one cap.
 func openLedger(m *benchmark.Manifest) (*benchmark.Ledger, error) {
-	config, err := os.UserConfigDir()
+	home, err := homeDir()
 	if err != nil {
 		return nil, err
 	}
-	dir := filepath.Join(config, "media-tools-speech-trial", m.Digest)
+	dir := filepath.Join(home, ".media-tools-speech-trial")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
@@ -271,6 +370,9 @@ func run(ctx context.Context, pack, pin string, useAppKey bool, balance int64, n
 	if err != nil {
 		return err
 	}
+	if err := checkStep1(ctx, m); err != nil {
+		return err
+	}
 	codes := m.SampleCodes("all")
 	verified, err := m.VerifySamples(codes)
 	if err != nil {
@@ -290,8 +392,12 @@ func run(ctx context.Context, pack, pin string, useAppKey bool, balance int64, n
 	// The transcriber uses the default transport. Replacing it means nothing in
 	// this process can send a request without a reservation under the cap.
 	original := http.DefaultTransport
-	http.DefaultTransport = &benchmark.GuardedTransport{Base: original, Clock: clock}
+	http.DefaultTransport = &benchmark.GuardedTransport{Base: noRedirects{original}, Clock: clock}
 	defer func() { http.DefaultTransport = original }()
+	// Go's HTTP code can log raw bytes that a server sent at the wrong moment.
+	logs := log.Writer()
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(logs)
 
 	for repeat := 1; repeat <= m.Repeats; repeat++ {
 		for _, code := range codes {
@@ -452,8 +558,17 @@ func transcribe(ctx context.Context, gate *benchmark.Gate, candidate *benchmark.
 	measuring := time.Now()
 	price := *candidate.Steps[0].Pricing.PerAudioMinuteMicroUSD
 	cost, uploads := int64(0), map[string]upload{}
-	for _, piece := range pieces {
+	cutter, err := audio.NewCutter(ctx, pieces)
+	if err != nil {
+		return nil, err
+	}
+	defer cutter.Close()
+	for i, piece := range pieces {
+		pieces[i].Source = "" // It is in memory now, so it is not cut again below.
 		u := upload{Piece: piece}
+		if err := cutter.Cut(piece); err != nil {
+			return nil, err
+		}
 		if u.data, err = os.ReadFile(piece.Path); err != nil {
 			return nil, err
 		}
@@ -473,11 +588,16 @@ func transcribe(ctx context.Context, gate *benchmark.Gate, candidate *benchmark.
 		return nil, err
 	}
 	var asked atomic.Int64
+	var otherModel atomic.Pointer[string]
 	result, gaps, err := audio.TranscribePieces(ctx, pieces, pieceConcurrency, func(ctx context.Context, piece audio.Piece) (*audio.TranscriptionResult, error) {
-		return send(ctx, gate, transcriber, uploads[piece.Path], price, benchmark.DispatchRequest{
+		result, err := send(ctx, gate, transcriber, uploads[piece.Path], price, benchmark.DispatchRequest{
 			Candidate: candidate.ID, Step: stepName, Sample: sample.Code,
 			OpID: fmt.Sprintf("%s.%s.r%d.n%d.%d", candidate.ID, sample.Code, repeat, status.Records, asked.Add(1)),
 		})
+		if err == nil && result.Model != "" && result.Model != candidate.Model {
+			otherModel.Store(&result.Model)
+		}
+		return result, err
 	})
 	if err != nil {
 		return nil, err
@@ -485,7 +605,11 @@ func transcribe(ctx context.Context, gate *benchmark.Gate, candidate *benchmark.
 	elapsed := time.Since(started).Milliseconds()
 	output := &benchmark.AttemptOutput{
 		Status: benchmark.AttemptCompleted, ElapsedMs: &elapsed, CostMicroUSD: &cost,
-		ActualModel: result.Model, ActualVersion: result.Model, // Blank, because the answers do not say.
+		ActualModel: result.Model, ActualVersion: result.Model, // Blank if the answers do not say.
+	}
+	if other := otherModel.Load(); other != nil {
+		// One piece from another model is enough to make the result worthless.
+		output.ActualModel, output.ActualVersion = *other, *other
 	}
 	for _, segment := range result.Segments {
 		output.Segments = append(output.Segments, benchmark.Segment{Start: segment.Start, End: segment.End, Text: segment.Text})
@@ -507,14 +631,14 @@ func send(ctx context.Context, gate *benchmark.Gate, transcriber *audio.Transcri
 			// An error answer is counted as if it was billed. With no answer at
 			// all the gate keeps the full reservation and allows no retry.
 			var answered *audio.WhisperAPIError
-			return benchmark.Outcome{ActualMicro: requestCost(u.seconds, price), CostKnown: err == nil || errors.As(err, &answered)}, err
+			return benchmark.Outcome{ActualMicro: requestCost(u.seconds, price), CostKnown: err == nil || errors.As(err, &answered)}, hideAnswer(err)
 		})
 		var refused *audio.WhisperAPIError
 		if !errors.As(err, &refused) {
 			return result, err
 		}
 		if request.Attempt == attempts || refused.OutOfCredits() || refused.StatusCode != http.StatusTooManyRequests && refused.StatusCode < 500 {
-			return nil, describe(refused)
+			return nil, err
 		}
 		select {
 		case <-time.After(max(refused.RetryAfter, time.Duration(request.Attempt)*time.Second)):
@@ -524,18 +648,56 @@ func send(ctx context.Context, gate *benchmark.Gate, transcriber *audio.Transcri
 	}
 }
 
-var plainName = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
+// noRedirects refuses redirects before Go follows them or repeats their address.
+type noRedirects struct{ base http.RoundTripper }
 
-// describe leaves out the provider's message, which can repeat part of a key or
-// of the request.
-func describe(refused *audio.WhisperAPIError) error {
-	kind, code := refused.TypeAndCode()
-	for _, name := range []*string{&kind, &code} {
-		if !plainName.MatchString(*name) {
-			*name = "unknown"
-		}
+var errRedirect = errors.New("OpenAI answered with a redirect, and redirects are refused")
+
+func (t noRedirects) RoundTrip(r *http.Request) (*http.Response, error) {
+	response, err := t.base.RoundTrip(r)
+	if err == nil && response.StatusCode >= 300 && response.StatusCode < 400 {
+		response.Body.Close()
+		return nil, errRedirect
 	}
-	return fmt.Errorf("OpenAI answered with status %d, code %s, type %s", refused.StatusCode, code, kind)
+	return response, err
+}
+
+// hiddenError prints our own words. The cause stays available to the code.
+type hiddenError struct {
+	text  string
+	cause error
+}
+
+func (e hiddenError) Error() string { return e.text }
+func (e hiddenError) Unwrap() error { return e.cause }
+
+// knownNames are the error names we print. Any other name could be anything.
+var knownNames = []string{
+	"invalid_request_error", "authentication_error", "permission_error", "rate_limit_error", "server_error", "tokens", "requests",
+	"invalid_api_key", "insufficient_quota", "rate_limit_exceeded", "model_not_found", "credit_balance_exhausted",
+	"api_key_spend_limit_exceeded", "project_spend_limit_exceeded",
+}
+
+// hideAnswer replaces every error that could repeat what the provider sent.
+func hideAnswer(err error) error {
+	var refused *audio.WhisperAPIError
+	switch {
+	case err == nil, errors.Is(err, benchmark.ErrNotSent), modelpolicy.Refused(err):
+		return err // Nothing was sent, so there is nothing to repeat.
+	case errors.As(err, &refused):
+		kind, code := refused.TypeAndCode()
+		for _, name := range []*string{&kind, &code} {
+			if !slices.Contains(knownNames, *name) {
+				*name = "unknown"
+			}
+		}
+		return hiddenError{fmt.Sprintf("OpenAI answered with status %d, code %s, type %s", refused.StatusCode, code, kind), err}
+	case errors.Is(err, errRedirect):
+		return hiddenError{errRedirect.Error(), err}
+	case errors.Is(err, context.Canceled):
+		return hiddenError{"stopped", err}
+	}
+	return hiddenError{"no usable answer came from OpenAI: the connection failed, it took too long, or the answer was not readable", err}
 }
 
 // requestCost assumes each request is billed in whole seconds, rounded up.
@@ -591,6 +753,7 @@ func report(ctx context.Context, pack, pin string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	unnamed := false
 	fmt.Fprintln(out, "Words, names and timing are out of 100. Timing counts words placed within the manifest's tolerance.")
 	for _, candidate := range m.Candidates {
 		var seconds, audioHours float64
@@ -599,10 +762,19 @@ func report(ctx context.Context, pack, pin string, out io.Writer) error {
 		completed, problems := 0, 0
 		for _, run := range scored.Runs {
 			sample, _ := m.Sample(run.Sample)
-			if run.Candidate != candidate.ID || finished(m, &candidate, sample, run.Repeat) == nil || run.Score == nil || run.ElapsedSec == nil || run.CostMicro == nil {
+			if run.Candidate != candidate.ID || finished(m, &candidate, sample, run.Repeat) == nil {
+				continue // Listed as missing already.
+			}
+			if run.Score == nil || run.ElapsedSec == nil || run.CostMicro == nil {
+				problem := "could not be scored"
+				if run.ActualModel != "" && run.ActualModel != candidate.Model {
+					problem = "came from another model than the one we asked for"
+				}
+				missing = append(missing, fmt.Sprintf("%s %s repeat %d %s", run.Candidate, run.Sample, run.Repeat, problem))
 				continue
 			}
 			completed++
+			unnamed = unnamed || run.ActualModel == ""
 			// A category is absent when the reference has nothing to check it with.
 			for category, score := range run.Score.Categories {
 				sums[category] += score
@@ -618,6 +790,9 @@ func report(ctx context.Context, pack, pin string, out io.Writer) error {
 				fmt.Fprintf(out, "  %s %s repeat %d: %s\n", run.Candidate, run.Sample, run.Repeat, problem)
 			}
 		}
+		if completed == 0 {
+			missing = append(missing, candidate.ID+" has no scored results")
+		}
 		mean := func(category string) string {
 			if counts[category] == 0 {
 				return "unknown"
@@ -631,7 +806,7 @@ func report(ctx context.Context, pack, pin string, out io.Writer) error {
 
 		charged := int64(0)
 		for _, reservation := range status.Reservations {
-			if strings.HasPrefix(reservation.OpID, candidate.ID+".") {
+			if reservation.ManifestRev == m.Revision && strings.HasPrefix(reservation.OpID, candidate.ID+".") {
 				if reservation.State == benchmark.StateSettled {
 					charged += reservation.ActualMicro
 				} else {
@@ -642,13 +817,15 @@ func report(ctx context.Context, pack, pin string, out io.Writer) error {
 		fmt.Fprintf(out, "%-15s $%.4f charged to the cap, of which $%.4f for retries and for answers that were not kept\n",
 			"", float64(charged)/1e6, float64(charged-cost)/1e6)
 	}
-	fmt.Fprintf(out, "Total $%.4f of $%.2f at list prices.\n", float64(status.CommittedMicro)/1e6, float64(status.CapMicro)/1e6)
+	fmt.Fprintf(out, "Total under this approval, over all plans: $%.4f of $%.2f at list prices.\n", float64(status.CommittedMicro)/1e6, float64(status.CapMicro)/1e6)
 	if appKey {
 		fmt.Fprintln(out, "This trial used the app's own key. The total in the OpenAI dashboard also includes the app's other usage, so it cannot confirm this cost.")
 	} else {
 		fmt.Fprintln(out, "Compare this with the usage of the trial key in the OpenAI dashboard.")
 	}
-	fmt.Fprintln(out, "Neither model names itself in its answers, so this shows which model we asked for, not proof of which one ran. That alone is not a failure.")
+	if unnamed {
+		fmt.Fprintln(out, "OpenAI's answers do not name the model, so this shows which model we asked for, not proof of which one ran. That alone is not a failure.")
+	}
 	if len(missing) > 0 {
 		return errors.New(strings.Join(missing, "\n  "))
 	}

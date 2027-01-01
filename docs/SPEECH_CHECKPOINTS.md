@@ -130,21 +130,25 @@ so a citation can start up to 15 seconds before its words.
 - Silence is reported only when a whole minute of the recording had no words, as
   with 60-second chunks. Ordinary pauses are not gaps.
 - The pieces are WAV, because cutting an MP3 lost about 0.1 seconds at every cut.
-  They take about 2 MB a minute of temporary disk space and upload.
+  They upload about 2 MB a minute. They are written one at a time while ffmpeg
+  waits, and deleted after use, so only the pieces in use are on disk.
 - An hour of audio is about 360 requests, where `whisper-1` needs 60.
 - If speech has no pause for 15 seconds, a cut can split a word between two
   pieces. No sound is lost.
 
 ### Videos without captions
 
-- Videos have no field for gaps, so the transcript shows `[unclear audio]` there.
+- Videos have no field for gaps, so the transcript shows `[unclear audio]` there,
+  also when no words came back at all. A video that is silent from start to end
+  gets an empty transcript, as with `whisper-1`.
 - Passages are joined into citations of up to 15 seconds for this model and 30
   for `whisper-1`. Repeated words stay, because speech does not repeat itself as
   rolling captions do.
-- The download has five minutes. Speech then has its own limit of five minutes
-  plus half the length of the audio, so 65 minutes for a two-hour video. The job
+- With `whisper-1`, the download and the speech share five minutes, as before.
+  With `gpt-transcribe`, speech has its own limit of five minutes plus half the
+  length of the audio, so 65 minutes for a two-hour video. The job
   has no limit of its own, because the worker renews its lease while it runs. So
-  with this model the longest video is the one that downloads in five minutes.
+  with `gpt-transcribe` the longest video is the one that downloads in five minutes.
   `whisper-1` gets the audio in one request of at most 25 MB, about 54 minutes.
 - Finished pieces are not saved. A restart or a retry sends the whole video
   again.

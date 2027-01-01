@@ -218,20 +218,28 @@ the owner has approved it:
 ```bash
 OUT="$(mktemp -d)/speech156-pack"
 python3 tools/generate-speech156-fixtures.py --out "$OUT"
-# Now a person listens to $OUT/samples, corrects $OUT/references/*.json, and sets
-# "checked": true and "checked_by" in each file. plan pins the references.
+# Now a person listens to $OUT/samples, corrects the times in $OUT/references/*.json,
+# and sets "checked": true and "checked_by" in each file. plan pins the references
+# and refuses changed words, names or numbers.
 go run ./cmd/speechtrial plan --pack "$OUT" --approval-ref "<where it was approved>" --cap-usd 2
 # The only step that costs money. It reads the key from OPENAI_TRIAL_API_KEY.
 go run ./cmd/speechtrial run --pack "$OUT" --pin "<pin>" --balance-usd "<balance>" --allow-network
 go run ./cmd/speechtrial report --pack "$OUT" --pin "<pin>"
 ```
 
+- **Step 1 only:** `plan` and `run` refuse a cap above $2 and every recording that
+  this repository did not generate. They prove it by generating all nine again and
+  comparing the files and texts, so run them on the same Mac as the generator, from
+  the top of the repository. That takes about a minute each time. After a macOS,
+  voice or ffmpeg update, generate a new pack. Real recordings (step 2) need their
+  own change to the code.
 - **Cap:** before each request, the cost of the audio in exactly that request is
   reserved, in started minutes. Then its real length is charged at list prices,
   because OpenAI's answers give no price. A request without an answer keeps its
-  full reservation. The spending record is found by the pin alone, in the user's
-  configuration directory, so running again or copying the pack cannot start a
-  second cap. A new plan can, so set a hard limit on the key as well.
+  full reservation. The spending record belongs to the approval reference and is
+  always in `.media-tools-speech-trial` in the user's home directory, whatever the
+  environment says. New plans under the same approval share its $2. Another
+  approval reference starts another record, so always type the real one.
 - **Key:** to use the app's own key from `OPENAI_API_KEY`, add `--use-app-key` to
   `run`. The dashboard total then includes the app's other usage and cannot
   confirm what the trial cost.
@@ -241,10 +249,13 @@ go run ./cmd/speechtrial report --pack "$OUT" --pin "<pin>"
 - **Running again** sends only what has no completed answer for the same plan and
   recording. Everything sent before still counts against the cap.
 - **Report:** it prints `NOT A PASS` and exits with an error when an answer is
-  missing, a reference was not checked by a person, or the plan does not match.
+  missing, a reference was not checked by a person, the plan does not match, a
+  model has no scored results, or an answer names another model than we asked for.
   Otherwise compare its numbers with the agreed pass marks. It also shows the
-  cost of retries. Neither model names itself in its answers. The report says so,
-  but that alone is not a failure.
+  cost of retries. An answer without any model name is mentioned, but that alone
+  is not a failure.
+- **Errors** never repeat what OpenAI sent, apart from the status and error names
+  on a fixed list. Redirects are refused.
 - With piece-level times, perfect text scores about 86 of 100 for timing on the
   generated pack. Read the timing score against that.
 

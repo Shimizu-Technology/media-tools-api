@@ -91,12 +91,29 @@ func toneRecording(t *testing.T, seconds int, pauses string) string {
 	return path
 }
 
-func TestSplitRecordingLosesNoAudioAndKeepsItsTimes(t *testing.T) {
-	path := toneRecording(t, 39, "between(t,11,12)+between(t,24,25)")
+// splitToFiles writes every piece at once, which the server never does.
+func splitToFiles(t *testing.T, path string) []Piece {
+	t.Helper()
 	pieces, err := SplitAtPauses(t.Context(), path)
 	if err != nil {
 		t.Fatal(err)
 	}
+	cutter, err := NewCutter(t.Context(), pieces)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cutter.Close()
+	for _, piece := range pieces {
+		if err := cutter.Cut(piece); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return pieces
+}
+
+func TestSplitRecordingLosesNoAudioAndKeepsItsTimes(t *testing.T) {
+	path := toneRecording(t, 39, "between(t,11,12)+between(t,24,25)")
+	pieces := splitToFiles(t, path)
 	if len(pieces) != 3 {
 		t.Fatalf("pieces = %+v, want 3", pieces)
 	}
@@ -145,9 +162,9 @@ func TestForcedCutsKeepEverySample(t *testing.T) {
 		}
 		return out
 	}
-	pieces, err := SplitAtPauses(t.Context(), path)
-	if err != nil || len(pieces) != 3 {
-		t.Fatalf("pieces = %+v, %v; want 3", pieces, err)
+	pieces := splitToFiles(t, path)
+	if len(pieces) != 3 {
+		t.Fatalf("pieces = %+v, want 3", pieces)
 	}
 	var joined []byte
 	for _, piece := range pieces {
@@ -199,9 +216,53 @@ func TestVideoShowsWhereWordsMayBeMissing(t *testing.T) {
 	if got, _ := video(func(int) string { return "Words." }); strings.Count(got, "Words.") != 2 || strings.Count(got, unclearAudio) != 1 {
 		t.Errorf("invented words: %s", got)
 	}
-	// A video without any words stays empty. Each piece with sound is asked twice.
-	if got, calls := video(func(int) string { return "" }); got != "" || calls != 6 {
+	// Without any words the transcript still shows the parts that have sound.
+	// Each of those is asked twice.
+	if got, calls := video(func(int) string { return "" }); got != "0-15 "+unclearAudio+"|38-52 "+unclearAudio || calls != 6 {
 		t.Errorf("no words: %q after %d requests, want 6", got, calls)
+	}
+	// A silent video stays empty, as with whisper-1.
+	path = toneRecording(t, 20, "1")
+	for _, answer := range []string{"", "Thank you for watching."} {
+		if got, _ := video(func(int) string { return answer }); got != "" {
+			t.Errorf("silent video: %q", got)
+		}
+	}
+}
+
+// Three hours of pieces at once would fill a small server's disk.
+func TestOnlyPiecesInUseAreOnDisk(t *testing.T) {
+	pieces, err := SplitAtPauses(t.Context(), toneRecording(t, 150, "0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	onDisk := func() int {
+		files, _ := filepath.Glob(filepath.Join(filepath.Dir(pieces[0].Source), "*.piece-*"))
+		return len(files)
+	}
+	var mu sync.Mutex
+	most := 0
+	if _, _, err := TranscribePieces(t.Context(), pieces, 2, func(_ context.Context, piece Piece) (*TranscriptionResult, error) {
+		if levels, err := loudness(t.Context(), piece.Path); err != nil || math.Abs(float64(len(levels))*levelSeconds-(piece.End-piece.Start)) > 1e-6 {
+			t.Errorf("piece at %.2f: %d levels, %v", piece.Start, len(levels), err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		most = max(most, onDisk())
+		return &TranscriptionResult{Text: "Words."}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(pieces) < 10 || most > 2 || onDisk() != 0 {
+		t.Errorf("%d pieces: %d files at once and %d in the end, want at most 2 and 0", len(pieces), most, onDisk())
+	}
+
+	// A recording that stops early fails. Its last words must not just vanish.
+	pieces[len(pieces)-1].End += 5
+	if _, _, err := TranscribePieces(t.Context(), pieces, 2, func(context.Context, Piece) (*TranscriptionResult, error) {
+		return &TranscriptionResult{Text: "Words."}, nil
+	}); err == nil {
+		t.Error("a piece without all of its sound was accepted")
 	}
 }
 

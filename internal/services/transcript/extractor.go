@@ -238,7 +238,7 @@ func (e *YtDlpExtractor) extractWithWhisper(ctx context.Context, url, videoID st
 
 	// Download audio using yt-dlp
 	log.Printf("📥 Downloading audio for Whisper transcription...")
-	downloadCtx, cancelDownload := context.WithTimeout(ctx, audioDownloadTimeout)
+	downloadCtx, cancelDownload := context.WithTimeout(ctx, videoAudioTimeout)
 	defer cancelDownload()
 
 	// Build command with base args (includes proxy if configured)
@@ -281,17 +281,22 @@ func (e *YtDlpExtractor) extractWithWhisper(ctx context.Context, url, videoID st
 	}
 	defer audioFile.Close()
 
-	// Speech gets a deadline of its own, so a slow download cannot use it up.
-	info, err := audioFile.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("failed to measure the audio: %w", err)
+	// whisper-1 answers in one request and shares the five minutes with the
+	// download. A model that needs hundreds of pieces gets a deadline of its own.
+	speechCtx := downloadCtx
+	if model, ok := e.whisper.(interface{ TimesByPiece() bool }); ok && model.TimesByPiece() {
+		info, err := audioFile.Stat()
+		if err != nil {
+			return nil, fmt.Errorf("failed to measure the audio: %w", err)
+		}
+		var cancel context.CancelFunc
+		speechCtx, cancel = context.WithTimeout(ctx, speechTimeout(info.Size()))
+		defer cancel()
 	}
-	ctx, cancel := context.WithTimeout(ctx, speechTimeout(info.Size()))
-	defer cancel()
 
 	// Transcribe with Whisper
 	log.Printf("🎤 Transcribing with Whisper...")
-	result, err := e.whisper.TranscribeForYouTube(ctx, audioFile, "audio.mp3")
+	result, err := e.whisper.TranscribeForYouTube(speechCtx, audioFile, "audio.mp3")
 	if err != nil {
 		return nil, fmt.Errorf("Whisper transcription failed: %w", err)
 	}
@@ -337,8 +342,8 @@ func (e *YtDlpExtractor) extractWithWhisper(ctx context.Context, url, videoID st
 }
 
 const (
-	audioDownloadTimeout = 5 * time.Minute
-	audioBytesPerSecond  = 64_000 / 8 // The bitrate we ask yt-dlp for.
+	videoAudioTimeout   = 5 * time.Minute
+	audioBytesPerSecond = 64_000 / 8 // The bitrate we ask yt-dlp for.
 )
 
 // speechTimeout allows five minutes plus half the length of the audio. The size

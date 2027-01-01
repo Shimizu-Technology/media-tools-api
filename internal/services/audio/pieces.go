@@ -52,10 +52,12 @@ const (
 	pieceFFmpegTimeout    = 30 * time.Minute
 )
 
-// Piece is part of a recording in a file of its own. Start and End are seconds
-// in the whole recording.
+// Piece is part of a recording. Start and End are seconds in the whole
+// recording. Path exists only between Cutter.Cut and Discard, unless Source is
+// empty: then it is an ordinary file that needs no cutting.
 type Piece struct {
 	Path       string
+	Source     string
 	Start, End float64
 	Sound      Sound
 }
@@ -101,8 +103,8 @@ func (t *Transcriber) TimesByPiece() bool {
 	return t != nil && t.model == GPTTranscribe
 }
 
-// SplitAtPauses cuts a recording into pieces of 5 to 15 seconds, next to the
-// original file. A recording of 15 seconds or less stays whole.
+// SplitAtPauses plans pieces of 5 to 15 seconds, next to the original file. A
+// Cutter writes them. A recording of 15 seconds or less stays whole.
 func SplitAtPauses(ctx context.Context, path string) ([]Piece, error) {
 	ctx, cancel := context.WithTimeout(ctx, pieceFFmpegTimeout)
 	defer cancel()
@@ -113,7 +115,7 @@ func SplitAtPauses(ctx context.Context, path string) ([]Piece, error) {
 	if len(levels) == 0 {
 		return nil, errors.New("the recording has no audio to split")
 	}
-	pieces, err := splitAt(ctx, path, quietCuts(levels), float64(len(levels))*levelSeconds)
+	pieces := splitAt(path, quietCuts(levels), float64(len(levels))*levelSeconds)
 	for i := range pieces {
 		from, to := int(math.Round(pieces[i].Start/levelSeconds)), int(math.Round(pieces[i].End/levelSeconds))
 		pieces[i].Sound = SoundSilent
@@ -121,55 +123,110 @@ func SplitAtPauses(ctx context.Context, path string) ([]Piece, error) {
 			pieces[i].Sound = SoundHeard
 		}
 	}
-	return pieces, err
+	return pieces, nil
 }
 
-// splitAt cuts a recording at the given times. The pieces are WAV, because an
-// MP3 packet needs the packets before it: cutting between packets lost about
-// 0.1 seconds of every piece. ffmpeg decodes in blocks of 36 ms, so a cut can
-// land that much late, but the next piece starts exactly where it ends.
-func splitAt(ctx context.Context, path string, cuts []float64, duration float64) ([]Piece, error) {
+func splitAt(path string, cuts []float64, duration float64) []Piece {
 	if len(cuts) == 0 {
-		return []Piece{{Path: path, End: duration}}, nil
-	}
-	times := make([]string, len(cuts))
-	for i, cut := range cuts {
-		times[i] = fmt.Sprintf("%.3f", cut)
+		return []Piece{{Path: path, End: duration}}
 	}
 	base := strings.TrimSuffix(path, filepath.Ext(path)) + ".piece-"
-	cmd := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-		"-i", path, "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-bitexact",
-		"-f", "segment", "-segment_format", "wav",
-		"-segment_times", strings.Join(times, ","), "-reset_timestamps", "1", base+"%05d.wav")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("ffmpeg could not split the recording: %w (%s)", err, out)
-	}
 	pieces := make([]Piece, len(cuts)+1)
 	for i := range pieces {
-		pieces[i] = Piece{Path: fmt.Sprintf("%s%05d.wav", base, i), End: duration}
+		pieces[i] = Piece{Path: fmt.Sprintf("%s%05d.wav", base, i), Source: path, End: duration}
 		if i > 0 {
 			pieces[i].Start = cuts[i-1]
 			pieces[i-1].End = cuts[i-1]
 		}
-		// A missing piece would shift or drop speech without anyone noticing.
-		if _, err := os.Stat(pieces[i].Path); err != nil {
-			return nil, fmt.Errorf("ffmpeg did not write piece %d of %d: %w", i+1, len(pieces), err)
-		}
 	}
-	return pieces, nil
+	return pieces
+}
+
+// Cutter writes pieces to disk one at a time, in order, while ffmpeg waits.
+// Three hours as WAV would take 330 MB at once. This way only the pieces in use
+// exist. The pieces are WAV, because an MP3 packet needs the packets before it:
+// cutting between packets lost about 0.1 seconds of every piece.
+type Cutter struct {
+	cancel context.CancelFunc
+	cmd    *exec.Cmd
+	pcm    io.Reader
+}
+
+// NewCutter returns nil for pieces that are files already. A nil Cutter does
+// nothing.
+func NewCutter(ctx context.Context, pieces []Piece) (*Cutter, error) {
+	if len(pieces) == 0 || pieces[0].Source == "" {
+		return nil, nil
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	cmd, pcm, err := decode(ctx, pieces[0].Source)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	return &Cutter{cancel: cancel, cmd: cmd, pcm: pcm}, nil
+}
+
+// Cut writes the next piece. Discard it after use.
+func (c *Cutter) Cut(piece Piece) error {
+	if c == nil {
+		return nil
+	}
+	const header, step = 44, 2 * levelSamples
+	wav := make([]byte, header+step*int(math.Round((piece.End-piece.Start)/levelSeconds)))
+	n, err := io.ReadFull(c.pcm, wav[header:])
+	// The last step of a recording is usually not full. Anything shorter means
+	// that ffmpeg stopped early, and the rest would be lost without a word.
+	if err != nil && (err != io.ErrUnexpectedEOF || len(wav)-header-n >= step) {
+		return fmt.Errorf("the recording ended before the piece at %.2f seconds did: %w", piece.Start, err)
+	}
+	wav = wav[:header+n]
+	copy(wav, "RIFF\x00\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00") // PCM, one channel.
+	binary.LittleEndian.PutUint32(wav[4:], uint32(header-8+n))
+	binary.LittleEndian.PutUint32(wav[24:], 16000)
+	binary.LittleEndian.PutUint32(wav[28:], 32000) // Bytes per second.
+	binary.LittleEndian.PutUint16(wav[32:], 2)     // Bytes per sample.
+	binary.LittleEndian.PutUint16(wav[34:], 16)    // Bits per sample.
+	copy(wav[36:], "data")
+	binary.LittleEndian.PutUint32(wav[40:], uint32(n))
+	return os.WriteFile(piece.Path, wav, 0o600)
+}
+
+// Close stops ffmpeg.
+func (c *Cutter) Close() {
+	if c != nil {
+		c.cancel()
+		_ = c.cmd.Wait() // It reports the kill. Cut has checked that all sound arrived.
+	}
+}
+
+// Discard deletes a piece that Cut wrote.
+func (p Piece) Discard() {
+	if p.Source != "" {
+		_ = os.Remove(p.Path) // The job's own directory is deleted in the end.
+	}
+}
+
+// decode starts ffmpeg and returns the sound as 16-bit samples, 16,000 a second.
+func decode(ctx context.Context, path string) (*exec.Cmd, io.Reader, error) {
+	cmd := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-v", "error", "-i", path,
+		"-map", "0:a:0", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1")
+	pipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, nil, fmt.Errorf("start ffmpeg: %w", err)
+	}
+	return cmd, pipe, nil
 }
 
 // loudness decodes the recording and returns the energy of each 50 ms step.
 // Only the levels stay in memory, about 600 KB for an hour.
 func loudness(ctx context.Context, path string) ([]float64, error) {
-	cmd := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-v", "error", "-i", path,
-		"-map", "0:a:0", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1")
-	pipe, err := cmd.StdoutPipe()
+	cmd, pipe, err := decode(ctx, path)
 	if err != nil {
 		return nil, err
-	}
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("start ffmpeg: %w", err)
 	}
 	var levels []float64
 	reader := bufio.NewReader(pipe)
@@ -262,6 +319,11 @@ type Gap struct {
 func TranscribePieces(ctx context.Context, pieces []Piece, concurrency int, send func(context.Context, Piece) (*TranscriptionResult, error)) (*TranscriptionResult, []Gap, error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
+	cutter, err := NewCutter(ctx, pieces)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer cutter.Close()
 	results := make([]*TranscriptionResult, len(pieces))
 	slots := make(chan struct{}, max(1, concurrency))
 	var wg sync.WaitGroup
@@ -273,10 +335,15 @@ func TranscribePieces(ctx context.Context, pieces []Piece, concurrency int, send
 		if ctx.Err() != nil {
 			break
 		}
+		if err := cutter.Cut(piece); err != nil {
+			cancel(err)
+			break
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			defer func() { <-slots }()
+			defer piece.Discard()
 			result, err := piece.Ask(func() (*TranscriptionResult, error) { return send(ctx, piece) })
 			if err != nil {
 				cancel(err) // Only the first cause is kept, so siblings cannot hide it.
@@ -321,9 +388,6 @@ const unclearAudio = "[unclear audio]"
 
 // showGaps puts a note in the transcript for each gap, in order of time.
 func showGaps(result *TranscriptionResult, gaps []Gap) {
-	if len(result.Segments) == 0 {
-		return // No words at all. An empty transcript already says that.
-	}
 	var notes []TranscriptionSegment
 	for _, gap := range gaps {
 		if last := len(notes) - 1; last >= 0 && notes[last].End == gap.Start {
@@ -365,7 +429,12 @@ func (t *Transcriber) transcribeInPieces(ctx context.Context, audioData io.Reade
 	if err != nil {
 		return nil, err
 	}
-	showGaps(result, gaps)
+	// A video that is silent from start to end gets an empty transcript, as with
+	// whisper-1. With any sound, an empty transcript would hide that words may be
+	// missing.
+	if slices.ContainsFunc(pieces, func(piece Piece) bool { return piece.Sound == SoundHeard }) {
+		showGaps(result, gaps)
+	}
 	return result, nil
 }
 
