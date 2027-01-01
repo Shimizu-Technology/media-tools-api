@@ -1,0 +1,175 @@
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Shimizu-Technology/media-tools-api/internal/models"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/audio"
+)
+
+// A recording that whisper-1 had half finished is retried after the switch, and
+// again after switching back. Each model uses only its own saved work, and the
+// citations cover the whole recording.
+func TestSwitchingModelsMidRecordingNeverMixesTheirWork(t *testing.T) {
+	db := backfillDB(t)
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg required")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	// 129 seconds of tone with a pause every 13 seconds makes 10 pieces. The
+	// whisper-1 route sends the same file as 3 chunks.
+	source := filepath.Join(t.TempDir(), "meeting.mp3")
+	generateAudio(ctx, t, source, "sine=frequency=330:sample_rate=16000:duration=129,volume=0:enable='lt(mod(t,13),0.8)'", "-b:a", "64k")
+	data, err := os.ReadFile(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	user, id := ownedAudio(ctx, t, db, "meeting.mp3")
+
+	fake := useFakeSpeech(t, nil)
+	attempt := func(model string, answer func(call int) (int, string)) (*models.AudioTranscription, int) {
+		t.Helper()
+		before := fake.calls()
+		fake.mu.Lock()
+		fake.answer = func(call int, _ *http.Request, upload []byte) (int, string) {
+			if model == audio.GPTTranscribe == strings.Contains(string(upload), "verbose_json") {
+				t.Errorf("%s got the other model's request", model)
+			}
+			return answer(call - before)
+		}
+		fake.mu.Unlock()
+		pool := speechPool(t, db, audio.TranscriberOptions{Model: model})
+		pool.audioTempRoot = t.TempDir()
+		path := filepath.Join(t.TempDir(), "meeting.mp3")
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		payload, _ := json.Marshal(AudioPayload{AudioID: id, TempFilePath: path, OriginalName: "meeting.mp3"})
+		var job models.BackgroundJob
+		if err := db.GetContext(ctx, &job, `UPDATE background_jobs SET status='running',attempts=1,locked_by=$2,locked_at=NOW(),
+			lease_expires_at=clock_timestamp()+interval '5 minutes',lease_token=gen_random_uuid(),payload=$3::jsonb
+			WHERE resource_id=$1 AND job_type='audio_transcription' AND status='queued' RETURNING *`, id, pool.instanceID, string(payload)); err != nil {
+			t.Fatal(err)
+		}
+		pool.runClaimedJob(0, &job)
+		got, err := db.GetAudioTranscription(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got, fake.calls() - before
+	}
+	retry := func() {
+		t.Helper()
+		item := &models.AudioTranscription{ID: id, Status: "pending", ProcessingStage: "queued"}
+		if _, prepared, err := db.PrepareAudioRetranscriptionForActor(ctx, item, &user, nil); err != nil || !prepared {
+			t.Fatalf("prepare retry: prepared=%v err=%v", prepared, err)
+		}
+	}
+	refuseAfter := func(finished int, answer func(int) string) func(int) (int, string) {
+		return func(call int) (int, string) {
+			if call > finished {
+				return 400, `{"error":{"message":"fixture refusal"}}`
+			}
+			return 200, answer(call)
+		}
+	}
+	whisper := func(call int) string { return speechAnswer(fmt.Sprintf("Old words %d.", call)) }
+	replacement := func(call int) string {
+		return fmt.Sprintf(`{"text":"%s","languages":[{"code":"en"}],"usage":{"type":"duration","seconds":13}}`, distinctWords(call*40, 20))
+	}
+
+	if got, calls := attempt("whisper-1", refuseAfter(2, whisper)); got.Status != "failed" || calls != 3 {
+		t.Fatalf("whisper-1: status=%q calls=%d", got.Status, calls)
+	}
+	retry()
+	if got, calls := attempt(audio.GPTTranscribe, refuseAfter(4, replacement)); got.Status != "failed" || calls != 5 {
+		t.Fatalf("first replacement attempt: status=%q calls=%d, want none of whisper-1's chunks reused", got.Status, calls)
+	}
+	// Switching back resumes whisper-1's own two chunks. It fails again here so
+	// that the recording is still open for the last step.
+	retry()
+	if got, calls := attempt("whisper-1", refuseAfter(0, whisper)); got.Status != "failed" || calls != 1 {
+		t.Fatalf("rollback: status=%q calls=%d, want only the unfinished chunk sent", got.Status, calls)
+	}
+	retry()
+	got, calls := attempt(audio.GPTTranscribe, func(call int) (int, string) { return 200, replacement(call + 4) })
+	if got.Status != "completed" || got.Language != "en" || strings.Contains(got.TranscriptText, "Old words") || got.WordCount != 200 {
+		t.Fatalf("replacement: status=%q language=%q words=%d error=%q", got.Status, got.Language, got.WordCount, got.ErrorMessage)
+	}
+	if calls != 6 {
+		t.Fatalf("the replacement sent %d pieces, want the 6 that were not finished", calls)
+	}
+	if got.EffectiveCoverage().IsPartial {
+		t.Fatalf("a complete recording was marked partial: %s", got.OmittedRanges)
+	}
+
+	var spans []struct {
+		Start int64 `db:"start_ms"`
+		End   int64 `db:"end_ms"`
+	}
+	if err := db.SelectContext(ctx, &spans, `SELECT start_ms,end_ms FROM media_segments WHERE item_id=$1 ORDER BY ordinal`, id); err != nil {
+		t.Fatal(err)
+	}
+	if len(spans) != 10 || spans[0].Start != 0 || spans[9].End < 128_800 || spans[9].End > 129_200 {
+		t.Fatalf("citations = %+v", spans)
+	}
+	for i, span := range spans {
+		if span.End-span.Start > audio.MaxPieceSeconds*1000 || i > 0 && span.Start != spans[i-1].End {
+			t.Errorf("citation %d is %+v after %+v", i, span, spans[max(i-1, 0)])
+		}
+	}
+}
+
+func TestShortRecordingGetsTimesFromTheReplacement(t *testing.T) {
+	db := backfillDB(t)
+	source := filepath.Join(t.TempDir(), "memo.mp3")
+	generateAudio(t.Context(), t, source, "sine=frequency=330:sample_rate=16000:duration=8", "-b:a", "64k")
+	_, id := ownedAudio(t.Context(), t, db, "memo.mp3")
+	useFakeSpeech(t, func(int, *http.Request, []byte) (int, string) {
+		return 200, `{"text":"Call the office tomorrow.","languages":[]}`
+	})
+	got := runRecordingWith(t, db, id, source, audio.TranscriberOptions{Model: audio.GPTTranscribe})
+	var start, end int64
+	if err := db.QueryRowContext(t.Context(), `SELECT start_ms,end_ms FROM media_segments WHERE item_id=$1`, id).Scan(&start, &end); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "completed" || got.TranscriptText != "Call the office tomorrow." || start != 0 || end < 7_900 || end > 8_200 {
+		t.Fatalf("status=%q text=%q citation=%d-%d", got.Status, got.TranscriptText, start, end)
+	}
+}
+
+func TestPieceGapsMatchWhatMinuteChunksReported(t *testing.T) {
+	silence := func(start, end float64) omittedAudioRange {
+		return omittedAudioRange{Start: start, End: end, Kind: audio.SpeechSilence}
+	}
+	uncertain := omittedAudioRange{Start: 70, End: 80, Kind: audio.SpeechUncertain}
+	for _, test := range []struct {
+		name string
+		in   []omittedAudioRange
+		want string
+	}{
+		{"ordinary pauses", []omittedAudioRange{silence(10, 22), silence(100, 115), silence(115, 130)}, ""},
+		{"a silent minute", []omittedAudioRange{silence(50, 65), silence(65, 80), silence(80, 95), silence(95, 110), silence(110, 125)}, "60-120 "},
+		{"a silent ending", []omittedAudioRange{silence(170, 185), silence(185, 200)}, "180-200 "},
+		{"nothing but silence", []omittedAudioRange{silence(0, 15), silence(15, 200)}, "0-200 "},
+		{"uncertain words", []omittedAudioRange{silence(55, 70), uncertain, silence(80, 95)}, "70-80 "},
+	} {
+		var got strings.Builder
+		for _, gap := range pieceGaps(test.in, 200) {
+			fmt.Fprintf(&got, "%.0f-%.0f ", gap.Start, gap.End)
+		}
+		if got.String() != test.want {
+			t.Errorf("%s: gaps = %q, want %q", test.name, got.String(), test.want)
+		}
+	}
+}

@@ -106,6 +106,10 @@ type whisperResponse struct {
 	Segments []TranscriptionSegment `json:"segments"`
 	Words    []TranscriptionWord    `json:"words"`
 	Model    string                 `json:"model"`
+	// gpt-transcribe lists what it detected here instead of in Language.
+	Languages []struct {
+		Code string `json:"code"`
+	} `json:"languages"`
 }
 
 // ErrNoTranscription means the provider answered 200 without a transcription,
@@ -155,6 +159,10 @@ type Transcriber struct {
 	acceptedModels []string
 }
 
+// GPTTranscribe is OpenAI's replacement for whisper-1. It takes different
+// request fields and returns plain text without any times. See pieces.go.
+const GPTTranscribe = "gpt-transcribe"
+
 const (
 	defaultTranscriptionModel    = "whisper-1"
 	defaultTranscriptionLanguage = "en"
@@ -164,6 +172,11 @@ const (
 	transcriptionEndpoint       = "https://api.openai.com/v1/audio/transcriptions"
 	transcriptionTemperature    = "0"
 	transcriptionResponseFormat = "verbose_json"
+
+	// What gpt-transcribe gets instead. We leave its temperature out of the
+	// request, which the fingerprint records by name.
+	gptTranscribeTemperature    = "default"
+	gptTranscribeResponseFormat = "json"
 )
 
 // defaultAcceptedModels holds the single exception to the rule that an answer
@@ -328,11 +341,16 @@ func (t *Transcriber) TranscribeMeasured(ctx context.Context, audioData io.Reade
 		text = *whisperResp.Text
 	}
 
+	language := whisperResp.Language
+	if language == "" && len(whisperResp.Languages) > 0 {
+		language = whisperResp.Languages[0].Code
+	}
+
 	// Recordings and captionless videos both come through here, so they get
 	// the same words and times from the same answer.
 	return NormalizeResult(&TranscriptionResult{
 		Text:     text,
-		Language: whisperResp.Language,
+		Language: language,
 		Duration: whisperResp.Duration,
 		Segments: whisperResp.Segments,
 		Model:    whisperResp.Model,
@@ -357,8 +375,13 @@ func writeTranscriptionMultipart(
 	if err := writer.WriteField("model", model); err != nil {
 		return fmt.Errorf("failed to write model field: %w", err)
 	}
+	// The two models name these fields differently and refuse each other's.
+	languageField, responseFormat := "language", transcriptionResponseFormat
+	if model == GPTTranscribe {
+		languageField, responseFormat = "languages[]", gptTranscribeResponseFormat
+	}
 	if language != "" {
-		if err := writer.WriteField("language", language); err != nil {
+		if err := writer.WriteField(languageField, language); err != nil {
 			return fmt.Errorf("failed to write language field: %w", err)
 		}
 	}
@@ -367,10 +390,12 @@ func writeTranscriptionMultipart(
 			return fmt.Errorf("failed to write prompt field: %w", err)
 		}
 	}
-	if err := writer.WriteField("temperature", transcriptionTemperature); err != nil {
-		return fmt.Errorf("failed to write temperature field: %w", err)
+	if model != GPTTranscribe {
+		if err := writer.WriteField("temperature", transcriptionTemperature); err != nil {
+			return fmt.Errorf("failed to write temperature field: %w", err)
+		}
 	}
-	if err := writer.WriteField("response_format", transcriptionResponseFormat); err != nil {
+	if err := writer.WriteField("response_format", responseFormat); err != nil {
 		return fmt.Errorf("failed to write response_format field: %w", err)
 	}
 	if err := writer.Close(); err != nil {
@@ -424,7 +449,11 @@ type WhisperAdapter struct {
 // TranscribeForYouTube implements the transcript.WhisperTranscriber interface.
 // It transcribes audio and returns a result compatible with the transcript package.
 func (a *WhisperAdapter) TranscribeForYouTube(ctx context.Context, audioData io.Reader, filename string) (*transcript.WhisperResult, error) {
-	result, err := a.Transcriber.Transcribe(ctx, audioData, filename)
+	transcribe := a.Transcriber.Transcribe
+	if a.TimesByPiece() {
+		transcribe = a.transcribeInPieces
+	}
+	result, err := transcribe(ctx, audioData, filename)
 	if err != nil {
 		return nil, err
 	}

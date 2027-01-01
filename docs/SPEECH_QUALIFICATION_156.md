@@ -43,6 +43,13 @@ confirm the settings of the trial account.
 
 ## 2. Local Forced Alignment Status
 
+> **Update:** the server now has another way to time `gpt-transcribe`. It cuts
+> recordings at pauses into pieces of up to 15 seconds and needs no alignment
+> model ([details](SPEECH_CHECKPOINTS.md#times-for-gpt-transcribe)). That route
+> is off by default and has not run against OpenAI. Forced alignment is only
+> needed if the trial shows that these times are too coarse. The rest of this
+> section describes that fallback.
+
 Because `gpt-transcribe` does not return `verbose_json` segment or word
 timestamps, running `gpt-transcribe` alone fails Media Tools playback citation
 requirements. A local forced-alignment stage is therefore required as part of
@@ -201,6 +208,26 @@ stop the replay before scoring.
 ---
 
 ## 4. Open Gates Before Any Live Trial (Phase 2 J1)
+
+`cmd/speechtrial` runs the OpenAI comparison through the server's own code. It
+implements item 2 below. Nothing has been sent with it. After the owner approves
+a trial, the steps are:
+
+```bash
+python3 tools/generate-speech156-fixtures.py --out "$OUT"
+go run ./cmd/speechtrial plan --pack "$OUT" --approval-ref "<where it was approved>" --cap-usd 2
+# Needs OPENAI_TRIAL_API_KEY. This is the only step that costs money.
+go run ./cmd/speechtrial run --pack "$OUT" --pin "<trial.json pin>" --balance-usd <balance> --allow-network
+go run ./cmd/speechtrial report --pack "$OUT" --pin "<score.json pin>"
+```
+
+- Every request reserves its worst-case cost under the cap before it is sent.
+  Costs are list prices times the seconds sent, because OpenAI's answers give no
+  price. The cap covers one plan. Set a hard limit on the trial key as well, and
+  compare the total with that key's usage in the OpenAI dashboard.
+- Correct and check the references before `plan`, which pins them.
+- With piece-level times, perfect text scores about 86 of 100 for timing on the
+  generated pack. Read the timing score against that.
 
 Any live trial requires separate authorization and a new manifest.
 Limit initial trials to **generated fixtures only**. Before dispatch,

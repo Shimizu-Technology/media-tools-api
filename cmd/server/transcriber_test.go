@@ -18,6 +18,7 @@ func TestStartupWarnsOnceWhenChunksCannotResume(t *testing.T) {
 	}{
 		{"default model", "synthetic-key", "", 0},
 		{"whisper-1 by name", "synthetic-key", "whisper-1", 0},
+		{"the replacement", "synthetic-key", "gpt-transcribe", 0},
 		{"another model", "synthetic-key", "fixture-speech", 1},
 		{"transcription disabled", "", "fixture-speech", 0},
 	} {

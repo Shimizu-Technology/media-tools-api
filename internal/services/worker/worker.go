@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -1810,6 +1811,8 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 
 	var transcriptionParts []string
 	chunkSeconds := 0
+	// Set instead of transcriptionParts for a model that returns no times.
+	var pieces []audio.Piece
 	// How long the audio really is, for bounding citations: the length of the
 	// copy we prepare below, since ffmpeg decoded all of the source to make
 	// it. The source's header is never used for this. Some headers only
@@ -1821,7 +1824,8 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 	// one part costs little, while silently reverting to a single Whisper request
 	// can recreate the long-silence hallucination this path is meant to contain.
 	shouldChunkForRecovery := probeErr != nil || sourceDuration >= whisperDurationChunkThresholdSeconds
-	if fileInfo.Size() > whisperTargetBytes || requiresWhisperTranscode(sourcePath) || shouldChunkForRecovery {
+	byPiece := p.audioTranscriber.TimesByPiece()
+	if fileInfo.Size() > whisperTargetBytes || requiresWhisperTranscode(sourcePath) || shouldChunkForRecovery || byPiece {
 		if err := p.audioProgress(ctx, lease, at.ID, "transcoding", 25); err != nil {
 			return err
 		}
@@ -1877,7 +1881,16 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 			log.Printf("⚠️  Audio job %s could not measure its prepared audio; citations are bounded by the provider or chunk lengths: %v", at.ID, err)
 		}
 
-		if compressedInfo.Size() > whisperTargetBytes || shouldChunkForRecovery {
+		if byPiece {
+			if err := p.audioProgress(ctx, lease, at.ID, "chunking", 35); err != nil {
+				return err
+			}
+			if pieces, err = audio.SplitAtPauses(ctx, compressedPath); err != nil {
+				return fmt.Errorf("failed to split compressed audio: %w", err)
+			}
+			chunkSeconds = audio.MaxPieceSeconds
+			log.Printf("🧩 Audio job %s split into %d piece(s) at pauses", at.ID, len(pieces))
+		} else if compressedInfo.Size() > whisperTargetBytes || shouldChunkForRecovery {
 			segmentSeconds := whisperInitialSegmentSeconds
 			if shouldChunkForRecovery {
 				segmentSeconds = whisperRecoverySegmentSeconds
@@ -1935,12 +1948,12 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 
 	// Only chunked work is saved for resuming, so only it needs an identity.
 	var fingerprint audio.Fingerprint
-	if len(transcriptionParts) > 0 {
+	if len(transcriptionParts) > 0 || byPiece {
 		fingerprint = p.chunkFingerprint(ctx, at.ID, sourcePath, chunkSeconds)
 	}
 
 	stages.Preparation = diagnostics.ObservedDuration(time.Since(prepStart))
-	metrics.ChunkCount = diagnostics.IntPtr(len(transcriptionParts))
+	metrics.ChunkCount = diagnostics.IntPtr(len(transcriptionParts) + len(pieces))
 
 	var transcriptText string
 	var language string
@@ -1948,7 +1961,7 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 	var transcriptionSegments []audio.TranscriptionSegment
 	var omittedRanges []omittedAudioRange
 
-	if len(transcriptionParts) == 0 {
+	if len(transcriptionParts) == 0 && !byPiece {
 		currentStage = "provider"
 		stages.Checkpoint = diagnostics.OmittedStage()
 		if err := p.audioProgress(ctx, lease, at.ID, "transcribing", 70); err != nil {
@@ -2004,9 +2017,10 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 		if audioDurationMeasured {
 			chunkDuration = audioDuration
 		}
-		chunkResults, chunkStats, chunkErr := p.transcribeChunksWithLeaseAndTimings(
-			dispatchCtx, lease, at.ID, payload.OriginalName, transcriptionParts, fingerprint, chunkDuration,
-		)
+		if !byPiece {
+			pieces = evenChunks(transcriptionParts, fingerprint.Preprocessing, chunkDuration)
+		}
+		chunkResults, chunkStats, chunkErr := p.transcribePieces(dispatchCtx, lease, at.ID, payload.OriginalName, pieces, fingerprint)
 		if chunkStats.checkpointObserved {
 			stages.Checkpoint = diagnostics.ObservedDuration(chunkStats.checkpointDuration)
 			metrics.CheckpointHits = diagnostics.IntPtr(chunkStats.checkpointHits)
@@ -2040,6 +2054,10 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 			}
 		}
 		transcriptText, transcriptionSegments = stitchChunks(chunkResults, fingerprint.Preprocessing.OverlapSeconds)
+		if byPiece {
+			transcriptText = audio.JoinPieces(transcriptionSegments)
+			omittedRanges = pieceGaps(omittedRanges, pieces[len(pieces)-1].End)
+		}
 		language = pickDominantLanguage(languageCounts)
 		if sourceDuration > 0 {
 			duration = sourceDuration
@@ -2396,29 +2414,73 @@ func (p *Pool) loadChunkCheckpoint(ctx context.Context, audioID, contentHash str
 	return result, nil
 }
 
-func (p *Pool) transcribeChunksWithLeaseAndTimings(
-	ctx context.Context,
-	lease database.JobLease,
-	audioID, originalName string,
-	paths []string,
-	fingerprint audio.Fingerprint,
-	audioDuration float64,
-) ([]chunkTranscription, chunkTimingStats, error) {
-	if len(paths) == 0 {
-		return nil, chunkTimingStats{}, nil
+// pieceGaps decides which wordless pieces count as gaps in the transcript.
+//
+// Every recording has pauses of a few seconds. The 60-second chunks only ever
+// reported a silence that filled one of them, so a silence here has to fill a
+// whole minute too. Otherwise ordinary recordings would be marked partial, and
+// a retry of a complete transcript would be rejected for losing speech.
+// Uncertain words are always reported.
+func pieceGaps(ranges []omittedAudioRange, recordingEnd float64) []omittedAudioRange {
+	var gaps []omittedAudioRange
+	for i := 0; i < len(ranges); i++ {
+		gap := ranges[i]
+		if gap.Kind != audio.SpeechSilence {
+			gaps = append(gaps, gap)
+			continue
+		}
+		for i+1 < len(ranges) && ranges[i+1].Kind == audio.SpeechSilence && ranges[i+1].Start <= gap.End {
+			i++
+			gap.End = ranges[i].End
+		}
+		gap.Start = math.Ceil(gap.Start/whisperRecoverySegmentSeconds) * whisperRecoverySegmentSeconds
+		if gap.End < recordingEnd {
+			gap.End = math.Floor(gap.End/whisperRecoverySegmentSeconds) * whisperRecoverySegmentSeconds
+		}
+		if gap.Start < gap.End {
+			gaps = append(gaps, gap)
+		}
 	}
-	if audioDuration < fingerprint.Preprocessing.ChunkStart(len(paths)-1)-1 {
+	return gaps
+}
+
+// evenChunks places chunks of equal length on the recording's timeline.
+func evenChunks(paths []string, prep audio.Preprocessing, audioDuration float64) []audio.Piece {
+	if audioDuration < prep.ChunkStart(len(paths)-1)-1 {
 		// The recording cannot end before its last chunk starts, so this length
 		// is wrong or unknown. Chunk lengths still bound the times. The second
 		// of slack is for encoder padding, which can add a tiny extra chunk
 		// right where the recording ends.
 		audioDuration = 0
 	}
-	concurrency := min(max(1, p.chunkConcurrency), len(paths))
+	chunks := make([]audio.Piece, len(paths))
+	for index, path := range paths {
+		start := prep.ChunkStart(index)
+		// The audio we sent sets the limit, whatever the provider says.
+		end := start + float64(prep.ChunkSeconds)
+		if audioDuration > 0 {
+			end = max(start, min(end, audioDuration))
+		}
+		chunks[index] = audio.Piece{Path: path, Start: start, End: end}
+	}
+	return chunks
+}
+
+func (p *Pool) transcribePieces(
+	ctx context.Context,
+	lease database.JobLease,
+	audioID, originalName string,
+	pieces []audio.Piece,
+	fingerprint audio.Fingerprint,
+) ([]chunkTranscription, chunkTimingStats, error) {
+	if len(pieces) == 0 {
+		return nil, chunkTimingStats{}, nil
+	}
+	concurrency := min(max(1, p.chunkConcurrency), len(pieces))
 	chunkCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	results := make([]chunkTranscription, len(paths))
+	results := make([]chunkTranscription, len(pieces))
 	indexes := make(chan int)
 	var completed atomic.Int64
 	var providerNanos atomic.Int64
@@ -2434,13 +2496,13 @@ func (p *Pool) transcribeChunksWithLeaseAndTimings(
 		go func() {
 			defer wg.Done()
 			for index := range indexes {
-				partPath := paths[index]
+				partPath := pieces[index].Path
 				partName := fmt.Sprintf("%s.part.%03d%s",
 					strings.TrimSuffix(originalName, filepath.Ext(originalName)),
 					index+1,
 					filepath.Ext(partPath),
 				)
-				log.Printf("📝 Audio job %s sending chunk %d/%d to Whisper", audioID, index+1, len(paths))
+				log.Printf("📝 Audio job %s sending chunk %d/%d to Whisper", audioID, index+1, len(pieces))
 				var result *audio.TranscriptionResult
 				var err error
 				checkpointStart := time.Now()
@@ -2495,15 +2557,13 @@ func (p *Pool) transcribeChunksWithLeaseAndTimings(
 					cancel()
 					continue
 				}
+				chunkStart, chunkLimit := pieces[index].Start, pieces[index].End
+				if p.audioTranscriber.TimesByPiece() {
+					result = audio.SpanWholePiece(result, chunkLimit-chunkStart)
+				}
 				cleanedText, cleanedSegments, removedSegments, kind, qualityErr := assessTranscriptionChunk(result)
 				if removedSegments > 0 {
-					log.Printf("🧹 Audio job %s removed %d repeated Whisper segment(s) from chunk %d/%d", audioID, removedSegments, index+1, len(paths))
-				}
-				chunkStart := fingerprint.Preprocessing.ChunkStart(index)
-				// The audio we sent sets the limit, whatever the provider says.
-				chunkLimit := chunkStart + float64(fingerprint.Preprocessing.ChunkSeconds)
-				if audioDuration > 0 {
-					chunkLimit = max(chunkStart, min(chunkLimit, audioDuration))
+					log.Printf("🧹 Audio job %s removed %d repeated Whisper segment(s) from chunk %d/%d", audioID, removedSegments, index+1, len(pieces))
 				}
 				chunkEnd := chunkLimit
 				if result.Duration > 0 {
@@ -2518,11 +2578,11 @@ func (p *Pool) transcribeChunksWithLeaseAndTimings(
 						Start: chunkStart, End: chunkEnd, Reason: qualityErr.Error(), Kind: kind,
 					}
 					log.Printf("⚠️  Audio job %s omitted chunk %d/%d (%.1fs-%.1fs): %v",
-						audioID, index+1, len(paths), chunkStart, chunkEnd, qualityErr)
+						audioID, index+1, len(pieces), chunkStart, chunkEnd, qualityErr)
 				}
 				results[index] = chunkResult
 				done := completed.Add(1)
-				progress := 40 + int(float64(done)/float64(len(paths))*50)
+				progress := 40 + int(float64(done)/float64(len(pieces))*50)
 				if p.db != nil {
 					if err := p.audioProgress(chunkCtx, lease, audioID, "transcribing", progress); err != nil {
 						results[index] = chunkTranscription{Index: index, Err: err}
@@ -2535,7 +2595,7 @@ func (p *Pool) transcribeChunksWithLeaseAndTimings(
 	}
 
 sendLoop:
-	for index := range paths {
+	for index := range pieces {
 		select {
 		case indexes <- index:
 		case <-chunkCtx.Done():
