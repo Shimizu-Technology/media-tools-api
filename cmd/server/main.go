@@ -17,6 +17,7 @@ import (
 	"github.com/Shimizu-Technology/media-tools-api/internal/router"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/audio"
 	emailservice "github.com/Shimizu-Technology/media-tools-api/internal/services/email"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/providerguard"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/storage"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/summary"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/transcript"
@@ -108,6 +109,13 @@ func main() {
 	} else {
 		log.Println("⚠️  Audio transcription disabled (set OPENAI_API_KEY to enable)")
 	}
+	// One guard for every paid route, so a pause found by one is known to all.
+	providerGuard := providerguard.New(db.ProviderCreditStore(), map[providerguard.Provider]string{
+		providerguard.OpenAI:     cfg.OpenAIAPIKey,
+		providerguard.OpenRouter: cfg.OpenRouterAPIKey,
+	})
+	summarizer.Guard = providerGuard
+	audioTranscriber.Guard = providerGuard
 	transcriptFormatter := transcriptformat.New()
 	log.Printf("✅ Transcript readability formatting enabled (local deterministic, version=%s)", transcriptformat.Version)
 
@@ -229,6 +237,7 @@ func main() {
 		Webhooks:                           webhookService,
 		TranscriptFormatter:                transcriptFormatter,
 		Summarizer:                         summarizer,
+		ProviderGuard:                      providerGuard,
 		JWTSecret:                          cfg.JWTSecret,
 		FirstPartyAuthEnabled:              cfg.FirstPartyAuthEnabled,
 		FirstPartyPasswordAuthEnabled:      cfg.FirstPartyPasswordAuthEnabled,
@@ -286,6 +295,7 @@ func main() {
 	<-recoveryDone
 	wp.Stop()
 	webhookService.Shutdown()
+	providerGuard.Wait()
 	log.Println("✅ Background jobs and webhook deliveries stopped")
 
 	log.Println("👋 Server stopped. Goodbye!")

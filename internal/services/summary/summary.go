@@ -16,12 +16,12 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/providercredits"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/providerguard"
 )
 
 const (
@@ -35,6 +35,7 @@ const (
 // Service handles AI summary generation.
 type Service struct {
 	Policy              modelpolicy.Policy
+	Guard               *providerguard.Guard // Nil sends requests even when credits ran out.
 	apiKey              string
 	model               string
 	chatModel           string
@@ -43,8 +44,6 @@ type Service struct {
 	openAIAPIKey        string
 	openAIFallbackModel string
 	httpClient          *http.Client
-	providerStateMu     sync.RWMutex
-	openRouterRetryAt   time.Time
 }
 
 // WithTitleModel sets the operator-selected title route independently of
@@ -125,7 +124,7 @@ func (s *Service) checkModel(defaultModel, override string) error {
 }
 
 func (s *Service) useDirectRoute() bool {
-	return strings.TrimSpace(s.apiKey) == "" || s.shouldBypassOpenRouter()
+	return strings.TrimSpace(s.apiKey) == ""
 }
 
 func (s *Service) hasCompletionProvider() bool {
@@ -133,59 +132,12 @@ func (s *Service) hasCompletionProvider() bool {
 		(strings.TrimSpace(s.openAIAPIKey) != "" && strings.TrimSpace(s.openAIFallbackModel) != "")
 }
 
-func (s *Service) now() time.Time {
-	if s != nil && s.Policy.Now != nil {
-		return s.Policy.Now()
-	}
-	return time.Now()
-}
-
-func (s *Service) shouldBypassOpenRouter() bool {
-	s.providerStateMu.RLock()
-	retryAt := s.openRouterRetryAt
-	s.providerStateMu.RUnlock()
-	return !retryAt.IsZero() && s.now().Before(retryAt)
-}
-
-func (s *Service) deferOpenRouterAfterPaymentFailure() {
-	s.providerStateMu.Lock()
-	s.openRouterRetryAt = s.now().Add(5 * time.Minute)
-	s.providerStateMu.Unlock()
-}
-
-func (s *Service) resumeOpenRouter() {
-	s.providerStateMu.Lock()
-	s.openRouterRetryAt = time.Time{}
-	s.providerStateMu.Unlock()
-}
-
-// fallbackStillUsable reports whether the fallback answered or failed in a way
-// that should pass, such as a rate limit. A rejected key, exhausted credits or
-// a refused model will fail the next request too.
-func fallbackStillUsable(err error) bool {
-	if err == nil {
-		return true
-	}
-	// A request that was canceled or timed out says nothing about the fallback.
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return false
-	}
-	var transportErr *ProviderTransportError
-	if errors.As(err, &transportErr) {
-		return true
-	}
-	var providerErr *ProviderError
-	if !errors.As(err, &providerErr) || providerErr.OutOfCredits() {
-		return false
-	}
-	return providerErr.StatusCode == http.StatusRequestTimeout ||
-		providerErr.StatusCode == http.StatusTooManyRequests ||
-		providerErr.StatusCode >= http.StatusInternalServerError
-}
-
 func shouldFallbackToOpenAI(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
+	}
+	if providerguard.IsPaused(err) {
+		return true
 	}
 	var transportErr *ProviderTransportError
 	if errors.As(err, &transportErr) {
@@ -355,7 +307,9 @@ type providerErrorBody struct {
 	Type     string            `json:"type"`
 	Code     providerErrorCode `json:"code"`
 	Metadata struct {
-		ErrorType string `json:"error_type"`
+		ErrorType   string `json:"error_type"`
+		LimitSource string `json:"limit_source"`
+		Reason      string `json:"reason"`
 	} `json:"metadata"`
 }
 
@@ -384,6 +338,7 @@ type ProviderError struct {
 	StatusCode int
 	ErrorType  string
 	Code       string // OpenAI's named code. OpenRouter's numeric one is the status.
+	TooCostly  bool   // Credits remain, but not enough for a request this large.
 }
 
 // OutOfCredits reports whether the provider refused because the account has
@@ -392,8 +347,12 @@ func (e *ProviderError) OutOfCredits() bool {
 	return e.StatusCode == http.StatusPaymentRequired || providercredits.Exhausted(e.ErrorType, e.Code)
 }
 
-// IsOutOfCredits finds a ProviderError for exhausted credits anywhere in err.
+// IsOutOfCredits reports whether no provider answered because credits ran out,
+// either now or in an earlier request that paused the account.
 func IsOutOfCredits(err error) bool {
+	if providerguard.IsPaused(err) {
+		return true
+	}
 	var providerErr *ProviderError
 	return errors.As(err, &providerErr) && providerErr.OutOfCredits()
 }
@@ -458,12 +417,12 @@ func PublicErrorMessage(err error) string {
 	if errors.Is(err, context.Canceled) {
 		return "Summary generation was interrupted. Please try again."
 	}
+	if IsOutOfCredits(err) {
+		return "Media Tools has run out of AI credits, so this summary couldn't be made. Your transcript is saved. Once an admin adds credits or raises the limit, you can try again."
+	}
 
 	var providerErr *ProviderError
 	if errors.As(err, &providerErr) {
-		if providerErr.OutOfCredits() {
-			return "Media Tools has run out of AI credits, so this summary couldn't be made. Your transcript is saved. Once credits are added, you can try again."
-		}
 		switch providerErr.StatusCode {
 		case http.StatusUnauthorized, http.StatusForbidden:
 			return "AI summaries are temporarily unavailable because the service configuration needs attention."
@@ -503,12 +462,12 @@ func PublicChatErrorMessage(err error) string {
 	if errors.Is(err, context.Canceled) {
 		return "The AI response was interrupted. Please try again."
 	}
+	if IsOutOfCredits(err) {
+		return "Media Tools has run out of AI credits, so it can't answer questions right now. Your saved work is safe. Once an admin adds credits or raises the limit, ask again."
+	}
 
 	var providerErr *ProviderError
 	if errors.As(err, &providerErr) {
-		if providerErr.OutOfCredits() {
-			return "Media Tools has run out of AI credits, so it can't answer questions right now. Your saved work is safe. Once credits are added, ask again."
-		}
 		switch providerErr.StatusCode {
 		case http.StatusUnauthorized, http.StatusForbidden:
 			return "AI chat is temporarily unavailable because the service configuration needs attention."
@@ -547,6 +506,17 @@ func newProviderError(provider string, status int, body []byte, retryAfter ...st
 	if errorType == "" && code == "" && len(response.Choices) > 0 {
 		errorType, code = response.Choices[0].Error.classification()
 	}
+	// OpenRouter also answers 402 when the account still has credits:
+	// https://openrouter.ai/docs/api_reference/limits#in-flight-spending-budget
+	tooCostly := false
+	if status == http.StatusPaymentRequired && response.Error != nil {
+		if response.Error.Metadata.LimitSource == "openrouter_in_flight_budget" {
+			// Other running requests hold the budget for a moment. That is a
+			// rate limit in all but name, so treat it as one.
+			status = http.StatusTooManyRequests
+		}
+		tooCostly = response.Error.Metadata.Reason == "weight_exceeds_budget"
+	}
 	var delay time.Duration
 	if len(retryAfter) > 0 {
 		if seconds, err := strconv.Atoi(retryAfter[0]); err == nil && seconds > 0 {
@@ -555,7 +525,7 @@ func newProviderError(provider string, status int, body []byte, retryAfter ...st
 			delay = max(0, time.Until(when))
 		}
 	}
-	return &ProviderError{Provider: provider, StatusCode: status, ErrorType: errorType, Code: code, RetryAfter: delay}
+	return &ProviderError{Provider: provider, StatusCode: status, ErrorType: errorType, Code: code, RetryAfter: delay, TooCostly: tooCostly}
 }
 
 // classification returns the type and named code, both empty for a nil error.
