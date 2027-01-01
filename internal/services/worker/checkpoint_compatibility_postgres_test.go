@@ -606,3 +606,39 @@ func TestUnchunkedCitationsStayInsideTheRecording(t *testing.T) {
 		t.Fatalf("citation = %s, want it to end with the recording", times)
 	}
 }
+
+// A file sent as it is has only its reported length, which can understate a
+// VBR file badly. Without a provider duration neither length can be trusted,
+// so citations are left as the provider gave them, as main did, instead of
+// being collapsed onto a length that may be too short.
+func TestUnchunkedCitationsWithoutProviderDurationAreNotCapped(t *testing.T) {
+	db := backfillDB(t)
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		t.Skip("ffprobe required")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	id := pendingAudio(t, db)
+	path := filepath.Join(t.TempDir(), "synthetic.wav")
+	writeSyntheticWAV(t, path) // One second.
+	useFakeSpeech(t, func(int, *http.Request, []byte) (int, string) {
+		return 200, `{"text":"We can begin.","segments":[{"text":"We can begin.","start":0.5,"end":11}]}`
+	})
+	pool := speechPool(t, db, audio.TranscriberOptions{})
+	pool.audioTempRoot = t.TempDir()
+	payload, _ := json.Marshal(AudioPayload{AudioID: id, TempFilePath: path, OriginalName: "Synthetic.wav"})
+	var job models.BackgroundJob
+	if err := db.GetContext(ctx, &job, `UPDATE background_jobs SET status='running',attempts=1,locked_by=$2,locked_at=NOW(),
+		lease_expires_at=clock_timestamp()+interval '5 minutes',lease_token=gen_random_uuid(),payload=$3::jsonb
+		WHERE resource_id=$1 AND job_type='audio_transcription' AND status='queued' RETURNING *`, id, pool.instanceID, string(payload)); err != nil {
+		t.Fatal(err)
+	}
+	pool.runClaimedJob(0, &job)
+	var times string
+	if err := db.GetContext(ctx, &times, `SELECT start_ms||'-'||end_ms FROM media_segments WHERE item_id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	if times != "500-11000" {
+		t.Fatalf("citation = %s, want it left as the provider gave it", times)
+	}
+}

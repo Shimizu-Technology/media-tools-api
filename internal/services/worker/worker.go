@@ -1811,6 +1811,9 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 	// estimate it, and raw .aac has none, so prefer the length of the copy we
 	// prepare below: ffmpeg decoded all of the source to make it.
 	audioDuration := sourceDuration
+	// Set once audioDuration comes from measuring the prepared copy rather
+	// than the source's header, which can understate a VBR file.
+	audioDurationMeasured := false
 	// If duration probing fails, prefer safe chunking. Splitting a short file into
 	// one part costs little, while silently reverting to a single Whisper request
 	// can recreate the long-silence hallucination this path is meant to contain.
@@ -1866,6 +1869,7 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 		)
 		if preparedDuration, err := probeMediaDuration(ctx, compressedPath); err == nil {
 			audioDuration = preparedDuration
+			audioDurationMeasured = true
 		} else {
 			log.Printf("⚠️  Audio job %s could not measure its prepared audio; citations use the source's reported length: %v", at.ID, err)
 		}
@@ -1976,8 +1980,18 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 		duration = result.Duration
 		// A source sent as it is still has only its reported length. The
 		// provider decoded all of it, so the longer of the two cannot cut off
-		// real citations.
-		transcriptionSegments = audio.CapSegments(cleanedSegments, max(audioDuration, result.Duration))
+		// real citations. Without a provider duration, cap only at a length we
+		// measured: an unmeasured header can understate a VBR file badly, so
+		// then the citations stay as the provider gave them (0 means no cap),
+		// as they did before caps existed.
+		capAt := 0.0
+		switch {
+		case result.Duration > 0:
+			capAt = max(audioDuration, result.Duration)
+		case audioDurationMeasured:
+			capAt = audioDuration
+		}
+		transcriptionSegments = audio.CapSegments(cleanedSegments, capAt)
 	} else {
 		currentStage = "provider"
 		languageCounts := map[string]int{}
