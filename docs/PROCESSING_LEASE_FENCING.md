@@ -66,8 +66,9 @@ Migration 061 requires a maintenance window and separate production schema appro
 The previous schema-60 binary declines to start against a newer schema. Never roll back only the binary while version 61 is active.
 
 1. Keep admission closed, stop automatic restarts of version 61, and drain or stop all consumers. Check for in-flight dispatch and reconcile uncertain charges before restarting.
-2. With schema rollback authorization, verify the target database, confirm it is clean at 61 and run `make migrate-down` exactly once from the #178 tree with the approved target configured in `DATABASE_URL`. The schema-60 tree lacks the 061 down migration. Verify the version is clean. This removes the processing triggers, lease tokens, usage reference counts, batch notification claim and source revision counter. Retain the job history, audio, transcripts, and usage totals.
-3. Start the verified pre-upgrade build, confirm readiness and worker inventory, and reopen admission. Never roll back below the #174 cutoff protections.
+2. First run the chat cleanup under [Keeping item conversations](#keeping-item-conversations-194). It needs `source_revision`, which the next step drops, and without it the older build shows out-of-date answers as current and sends them to the model.
+3. With schema rollback authorization, verify the target database, confirm it is clean at 61 and run `make migrate-down` exactly once from the #178 tree with the approved target configured in `DATABASE_URL`. The schema-60 tree lacks the 061 down migration. Verify the version is clean. This removes the processing triggers, lease tokens, usage reference counts, batch notification claim and source revision counter. Retain the job history, audio, transcripts, and usage totals.
+4. Start the verified pre-upgrade build, confirm readiness and worker inventory, and reopen admission. Never roll back below the #174 cutoff protections.
 
 ## Results computed from an earlier transcript (#151)
 
