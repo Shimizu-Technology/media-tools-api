@@ -1046,6 +1046,13 @@ final class RecordingCoordinator {
         try? persistPendingRecordings()
     }
 
+    /// iOS has no transfer left and the server has not said whether the file arrived.
+    /// The message takes the place of a percentage that will not move.
+    func markUploadUnconfirmed(_ recordingID: UUID, message: String) {
+        guard recording(withID: recordingID)?.state == .uploading else { return }
+        updateRecording(recordingID) { $0.lastError = message }
+    }
+
     func markUploadFinalizing(_ recordingID: UUID, message: String? = nil) {
         guard let state = recording(withID: recordingID)?.state,
               state == .uploading || state == .finalizingUpload
