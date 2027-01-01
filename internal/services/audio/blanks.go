@@ -95,15 +95,19 @@ func widen(pieces []Piece, answers []*TranscriptionResult, i int) (span Piece, b
 	}
 	loudest := 0.0
 	if i > 0 {
-		if words, _ := spokenWords(answers[i-1]); len(words) >= anchorWords && isUnique(words, words[len(words)-anchorWords:]) {
-			before = words[len(words)-anchorWords:]
-			span.Start, loudest = pieces[i-1].tailStart, pieces[i-1].level
+		if words, _ := spokenWords(answers[i-1]); len(words) >= anchorWords {
+			loudest = pieces[i-1].level
+			if last := words[len(words)-anchorWords:]; isUnique(words, last) {
+				before, span.Start = last, pieces[i-1].tailStart
+			}
 		}
 	}
 	if i+1 < len(pieces) {
-		if words, _ := spokenWords(answers[i+1]); len(words) >= anchorWords && isUnique(words, words[:anchorWords]) {
-			after = words[:anchorWords]
-			span.End, loudest = pieces[i+1].headEnd, max(loudest, pieces[i+1].level)
+		if words, _ := spokenWords(answers[i+1]); len(words) >= anchorWords {
+			loudest = max(loudest, pieces[i+1].level)
+			if first := words[:anchorWords]; isUnique(words, first) {
+				after, span.End = first, pieces[i+1].headEnd
+			}
 		}
 	}
 	if span.level*quietStretch < loudest {
@@ -155,25 +159,19 @@ func textBetween(answer *TranscriptionResult, before, after []string) string {
 	if after != nil {
 		to = places[last][0]
 	}
-	// Punctuation that belongs to the neighbours' words stays with them.
 	between := answer.Text[from:to]
-	text := strings.TrimLeft(between, " \t\r\n.,;:!?…%)]}”’\"'-–—")
-	// The sign of "-5" and the point of ".5" are part of the number. In "4-5" the
-	// dash follows the neighbour's word, so it is not a sign.
-	cut := between[:len(between)-len(text)]
 	if before == nil {
-		cut = " " + cut
+		between = " " + between // No neighbour's word to take punctuation from.
 	}
-	if sign := strings.TrimSpace(numberSign.FindString(cut)); sign != "" && startsWithNumber.MatchString(text) {
-		text = sign + text
-	}
+	// Punctuation that belongs to the neighbours' words stays with them. What opens
+	// the recovered words is theirs: dropping it could turn "-5" into "5".
+	text := between[len(neighboursPunctuation.FindString(between)):]
 	return strings.TrimRight(text, " \t\r\n([{“‘$€£¥#-–—")
 }
 
-var (
-	numberSign       = regexp.MustCompile(`\s[-–]?\.?$`)
-	startsWithNumber = regexp.MustCompile(`^[$€£¥]?\d`)
-)
+// Marks right after the neighbour's last word, and marks that stand alone, such as
+// the dash in "today - five people".
+var neighboursPunctuation = regexp.MustCompile(`^\p{P}*\s+(?:\p{P}+\s+)*|^\p{P}*`)
 
 func isUnique(words, wanted []string) bool {
 	_, ok := onlyPlace(words, wanted)

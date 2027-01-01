@@ -162,6 +162,9 @@ func TestTextBetweenKeepsPunctuationWithItsWords(t *testing.T) {
 		"to Hagåtña today, .5 miles - it's on Monday":                 ".5 miles",
 		"to Hagåtña today-5 people. It's on Monday.":                  "5 people.",
 		"to Hagåtña today - 5 people. It's on Monday.":                "5 people.",
+		`to Hagåtña today. "-5 degrees," she said. It's on Monday.`:   `"-5 degrees," she said.`,
+		"to Hagåtña today. -٥ درجات. It's on Monday.":                 "-٥ درجات.",
+		"to Hagåtña today。Yes. It's on Monday.":                       "Yes.",
 	} {
 		if got := textBetween(&TranscriptionResult{Text: answer}, before, after); got != want {
 			t.Errorf("%q gave %q, want %q", answer, got, want)
@@ -179,9 +182,26 @@ func TestANeighbourThatRepeatsItselfIsNotUsed(t *testing.T) {
 	if !slices.Equal(left, []string{"two", "three", "four"}) || right != nil || span.End != pieces[1].End || span.Start >= pieces[1].Start {
 		t.Errorf("span %.2f-%.2f looks for %q and %q, want only the left side", span.Start, span.End, left, right)
 	}
+	quiet := slices.Clone(pieces)
+	quiet[0].level, quiet[1].level, quiet[2].level = 0.001, 0.0001, 0.02
+	if _, left, right = widen(quiet, answers, 1); left != nil || right != nil {
+		t.Errorf("looks for %q and %q, want the unused neighbour to count for the quiet check", left, right)
+	}
 	answers[0].Text = after
 	if _, left, right = widen(pieces, answers, 1); left != nil || right != nil {
 		t.Errorf("looks for %q and %q, want no request", left, right)
+	}
+}
+
+func TestTheFirstPieceKeepsItsOpeningPunctuation(t *testing.T) {
+	for answer, want := range map[string]string{
+		"-5 degrees. It's on Monday.":             "-5 degrees.",
+		`"-5 degrees," she said. It's on Monday.`: `"-5 degrees," she said.`,
+		" - 5 people, maybe. It's on Monday.":     "5 people, maybe.",
+	} {
+		if got := textBetween(&TranscriptionResult{Text: answer}, nil, []string{"it's", "on", "monday"}); got != want {
+			t.Errorf("%q gave %q, want %q", answer, got, want)
+		}
 	}
 }
 
