@@ -71,6 +71,7 @@ components:
         start: {type: number, minimum: 0, description: Start time of the omitted audio interval in seconds.}
         end: {type: number, minimum: 0, description: End time of the omitted audio interval in seconds.}
         reason: {type: string, description: Optional reason why the interval was omitted (for example silence or low confidence).}
+        kind: {type: string, enum: [silence, uncertain], description: Optional. Silence means the speech model returned no words. Uncertain means it returned words that failed quality checks. Omitted on older recordings.}
     TranscriptCoverage:
       type: object
       required: [status, is_partial, missing_ranges, missing_count]

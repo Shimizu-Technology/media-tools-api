@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { AudioTranscription, LibraryItem } from './api';
+import type { AudioTranscription, LibraryItem, OmittedAudioRange } from './api';
 import {
   canAskAboutAudio,
   canFetchAudioPlaybackUrl,
@@ -120,6 +120,18 @@ describe('partialCoverage', () => {
       omitted_ranges: [{ start: 10, end: 35, reason: 'silence' }],
     });
     expect(rangesOnly?.is_partial).toBe(true);
+    // Older recordings have no kind, and none is made up for them.
+    expect(rangesOnly?.missing_ranges[0].kind).toBeUndefined();
+
+    const gaps: OmittedAudioRange[] = [
+      { start: 0, end: 60, reason: 'no speech detected', kind: 'silence' },
+      { start: 60, end: 120, reason: 'low confidence', kind: 'uncertain' },
+    ];
+    expect(getPartialCoverage({ id: '2', omitted_ranges: gaps })?.missing_ranges).toEqual(gaps);
+    expect(getPartialCoverage({
+      id: '2',
+      coverage: { status: 'partial', is_partial: true, missing_ranges: gaps, missing_count: 2 },
+    })?.missing_ranges).toEqual(gaps);
     expect(rangesOnly?.missing_count).toBe(1);
     expect(rangesOnly?.warning).toContain('could not be transcribed');
     expect(rangesOnly?.warning).not.toMatch(/listen/i);

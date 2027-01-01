@@ -12,11 +12,13 @@ package audio
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -65,23 +67,60 @@ type TranscriptionSegment struct {
 	AvgLogprob       float64 `json:"avg_logprob"`
 	CompressionRatio float64 `json:"compression_ratio"`
 	NoSpeechProb     float64 `json:"no_speech_prob"`
+
+	// The fields below are optional. The current route requests neither, so
+	// they stay empty and the saved JSON keeps its shape.
+
+	// Speaker is the provider's anonymous label. It only means something next
+	// to labels from the same request, which SpeakerScope identifies.
+	Speaker      string              `json:"speaker,omitempty"`
+	SpeakerScope int                 `json:"speaker_scope,omitempty"`
+	Words        []TranscriptionWord `json:"words,omitempty"`
 }
 
-// TranscriptionResult holds the output from a Whisper API call.
+// TranscriptionWord is one word the provider timed itself.
+type TranscriptionWord struct {
+	Word    string  `json:"word"`
+	Start   float64 `json:"start"`
+	End     float64 `json:"end"`
+	Speaker string  `json:"speaker,omitempty"`
+}
+
+// TranscriptionResult holds the output from a speech API call, after
+// NormalizeResult. Times are relative to the audio that was sent.
 type TranscriptionResult struct {
 	Text     string                 `json:"text"`
 	Language string                 `json:"language"`
 	Duration float64                `json:"duration"`
 	Segments []TranscriptionSegment `json:"segments,omitempty"`
+	// Model is set only when the provider names the model that ran.
+	Model string `json:"model,omitempty"`
 }
 
 // whisperResponse is the JSON shape returned by the Whisper API
 // when response_format is "verbose_json".
 type whisperResponse struct {
-	Text     string                 `json:"text"`
+	Text     *string                `json:"text"`
 	Language string                 `json:"language"`
 	Duration float64                `json:"duration"`
 	Segments []TranscriptionSegment `json:"segments"`
+	Words    []TranscriptionWord    `json:"words"`
+	Model    string                 `json:"model"`
+}
+
+// ErrNoTranscription means the provider answered 200 without a transcription,
+// for example {} or a job status.
+var ErrNoTranscription = errors.New("the speech provider's answer held no transcription")
+
+// transcribed reports whether the answer is a transcription at all. Silence is
+// one: the provider says so with an empty text. Leaving text out says nothing.
+//
+// Go Pattern: Text is a pointer so that a missing field (nil) can be told
+// apart from an empty string.
+func (r whisperResponse) transcribed() bool {
+	return r.Text != nil ||
+		slices.ContainsFunc(r.Segments, func(s TranscriptionSegment) bool { return strings.TrimSpace(s.Text) != "" }) ||
+		slices.ContainsFunc(r.Words, func(w TranscriptionWord) bool { return strings.TrimSpace(w.Word) != "" })
 }
 
 // TranscriberOptions controls OpenAI transcription behavior.
@@ -93,6 +132,15 @@ type TranscriberOptions struct {
 	Model    string
 	Language string
 	Prompt   string
+
+	// AcceptedModels lists the model names an answer may report and still be
+	// saved for resuming. Each must be the same model. "" stands for an answer
+	// that names no model, so list it only when Model is itself a pinned
+	// version. An alias that answers with a dated name lists that dated name.
+	//
+	// Without a list nothing resumes. The one exception is whisper-1: see
+	// defaultAcceptedModels.
+	AcceptedModels []string
 }
 
 // Transcriber handles media transcription via OpenAI's transcription API.
@@ -103,12 +151,31 @@ type Transcriber struct {
 	language   string
 	prompt     string
 	httpClient *http.Client
+
+	acceptedModels []string
 }
 
 const (
 	defaultTranscriptionModel    = "whisper-1"
 	defaultTranscriptionLanguage = "en"
+
+	// Shared by the request and the checkpoint fingerprint, so changing what
+	// we send also stops old results from being reused.
+	transcriptionEndpoint       = "https://api.openai.com/v1/audio/transcriptions"
+	transcriptionTemperature    = "0"
+	transcriptionResponseFormat = "verbose_json"
 )
+
+// defaultAcceptedModels holds the single exception to the rule that an answer
+// must show which model ran. OpenAI's whisper-1 answers do not name a model, so
+// requiring it would end resuming on today's route. We accept that a silent
+// swap behind that name would go unnoticed. Do not add other models here.
+func defaultAcceptedModels(model string) []string {
+	if model == "whisper-1" {
+		return []string{"", "whisper-1"}
+	}
+	return nil
+}
 
 // NewTranscriber creates a new Transcriber with the given OpenAI API key.
 func NewTranscriber(apiKey string) *Transcriber {
@@ -132,7 +199,14 @@ func NewTranscriberWithOptions(apiKey string, opts TranscriberOptions) *Transcri
 
 	prompt := strings.TrimSpace(opts.Prompt)
 
+	acceptedModels := slices.Clone(opts.AcceptedModels)
+	if len(acceptedModels) == 0 {
+		acceptedModels = defaultAcceptedModels(model)
+	}
+
 	return &Transcriber{
+		acceptedModels: acceptedModels,
+
 		apiKey:   apiKey,
 		model:    model,
 		language: language,
@@ -147,6 +221,13 @@ func NewTranscriberWithOptions(apiKey string, opts TranscriberOptions) *Transcri
 // IsConfigured returns true if the OpenAI API key is set.
 func (t *Transcriber) IsConfigured() bool {
 	return t != nil && t.apiKey != ""
+}
+
+// ResumesChunks reports whether finished chunks are saved for a later attempt.
+// A route without accepted model names saves none, because nothing can show
+// which model answered.
+func (t *Transcriber) ResumesChunks() bool {
+	return t != nil && len(t.acceptedModels) > 0
 }
 
 func (t *Transcriber) CheckAvailability() error {
@@ -189,7 +270,7 @@ func (t *Transcriber) TranscribeMeasured(ctx context.Context, audioData io.Reade
 	}()
 
 	// Create the HTTP request
-	req, err := http.NewRequestWithContext(ctx, "POST", "https://api.openai.com/v1/audio/transcriptions", bodyReader)
+	req, err := http.NewRequestWithContext(ctx, "POST", transcriptionEndpoint, bodyReader)
 	if err != nil {
 		_ = bodyReader.Close()
 		return nil, fmt.Errorf("failed to create request: %w", err)
@@ -239,13 +320,23 @@ func (t *Transcriber) TranscribeMeasured(ctx context.Context, audioData io.Reade
 	if err := json.Unmarshal(respBody, &whisperResp); err != nil {
 		return nil, fmt.Errorf("failed to parse Whisper response: %w", err)
 	}
+	if !whisperResp.transcribed() {
+		return nil, ErrNoTranscription
+	}
+	var text string
+	if whisperResp.Text != nil {
+		text = *whisperResp.Text
+	}
 
-	return &TranscriptionResult{
-		Text:     whisperResp.Text,
+	// Recordings and captionless videos both come through here, so they get
+	// the same words and times from the same answer.
+	return NormalizeResult(&TranscriptionResult{
+		Text:     text,
 		Language: whisperResp.Language,
 		Duration: whisperResp.Duration,
 		Segments: whisperResp.Segments,
-	}, nil
+		Model:    whisperResp.Model,
+	}, whisperResp.Words), nil
 }
 
 func writeTranscriptionMultipart(
@@ -276,10 +367,10 @@ func writeTranscriptionMultipart(
 			return fmt.Errorf("failed to write prompt field: %w", err)
 		}
 	}
-	if err := writer.WriteField("temperature", "0"); err != nil {
+	if err := writer.WriteField("temperature", transcriptionTemperature); err != nil {
 		return fmt.Errorf("failed to write temperature field: %w", err)
 	}
-	if err := writer.WriteField("response_format", "verbose_json"); err != nil {
+	if err := writer.WriteField("response_format", transcriptionResponseFormat); err != nil {
 		return fmt.Errorf("failed to write response_format field: %w", err)
 	}
 	if err := writer.Close(); err != nil {

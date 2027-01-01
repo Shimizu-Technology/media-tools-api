@@ -55,12 +55,12 @@ func TestCompletedChunkResumesWithoutProviderCall(t *testing.T) {
 	}
 	for attempt := 0; attempt < 2; attempt++ {
 		p := NewPool(1, 1, db, nil, nil)
-		p.SetAudioTranscriber(audio.NewTranscriberWithOptions("fake-key", audio.TranscriberOptions{Model: "fixture-speech"}))
+		p.SetAudioTranscriber(audio.NewTranscriberWithOptions("fake-key", audio.TranscriberOptions{Model: "fixture-speech", AcceptedModels: []string{""}}))
 		lease, err := claimFixtureAudio(ctx, db, id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		results, stats, err := p.transcribeChunksWithLeaseAndTimings(ctx, lease, id, "private.mp3", []string{path}, 60, 60)
+		results, stats, err := p.transcribeChunksWithLeaseAndTimings(ctx, lease, id, "private.mp3", []string{path}, fixtureFingerprint(p, 60), 60)
 		if !stats.checkpointObserved || stats.checkpointHits != attempt || stats.checkpointWrites != 1-attempt || stats.providerCalls != 1-attempt {
 			t.Fatalf("attempt %d: unexpected checkpoint stats %+v, error %v", attempt, stats, err)
 		}
@@ -122,6 +122,16 @@ func claimFixtureAudio(ctx context.Context, db *database.DB, id string) (databas
 	return lease, err
 }
 
+// Chunk tests start after preparation, so they name a source instead of hashing
+// one. Everything else comes from the pool's own transcriber and settings.
+func fixtureFingerprint(p *Pool, chunkSeconds int) audio.Fingerprint {
+	return p.audioTranscriber.Fingerprint("fixture-source", audio.Preprocessing{
+		Codec: whisperPreparedCodec, Bitrate: whisperPreparedBitrate,
+		SampleRate: whisperPreparedSampleRate, Channels: whisperPreparedChannels,
+		ChunkSeconds: chunkSeconds, OverlapSeconds: whisperChunkOverlapSeconds,
+	})
+}
+
 // Provider-only tests use a pool without database persistence.
 func (p *Pool) transcribeChunks(
 	ctx context.Context,
@@ -130,7 +140,7 @@ func (p *Pool) transcribeChunks(
 	chunkSeconds int,
 	sourceDuration float64,
 ) ([]chunkTranscription, error) {
-	results, _, err := p.transcribeChunksWithLeaseAndTimings(ctx, database.JobLease{}, audioID, originalName, paths, chunkSeconds, sourceDuration)
+	results, _, err := p.transcribeChunksWithLeaseAndTimings(ctx, database.JobLease{}, audioID, originalName, paths, fixtureFingerprint(p, chunkSeconds), sourceDuration)
 	return results, err
 }
 
@@ -141,7 +151,7 @@ func (p *Pool) transcribeChunksWithTimings(
 	chunkSeconds int,
 	sourceDuration float64,
 ) ([]chunkTranscription, chunkTimingStats, error) {
-	return p.transcribeChunksWithLeaseAndTimings(ctx, database.JobLease{}, audioID, originalName, paths, chunkSeconds, sourceDuration)
+	return p.transcribeChunksWithLeaseAndTimings(ctx, database.JobLease{}, audioID, originalName, paths, fixtureFingerprint(p, chunkSeconds), sourceDuration)
 }
 
 // Simulate two responses crossing in flight. One chunk fails, cancelling
@@ -179,7 +189,7 @@ func TestSiblingFailureKeepsSuccessfulCheckpoint(t *testing.T) {
 	p := NewPool(1, 1, db, nil, nil)
 	defer p.Stop()
 	p.SetTranscriptionConcurrency(2, 2)
-	p.SetAudioTranscriber(audio.NewTranscriberWithOptions("fixture", audio.TranscriberOptions{Model: "fixture-speech"}))
+	p.SetAudioTranscriber(audio.NewTranscriberWithOptions("fixture", audio.TranscriberOptions{Model: "fixture-speech", AcceptedModels: []string{""}}))
 	paths := []string{filepath.Join(t.TempDir(), "first.mp3"), filepath.Join(t.TempDir(), "next.mp3")}
 	for _, path := range paths {
 		if err := os.WriteFile(path, []byte(filepath.Base(path)), 0600); err != nil {
@@ -199,7 +209,7 @@ func TestSiblingFailureKeepsSuccessfulCheckpoint(t *testing.T) {
 		}
 		return &http.Response{StatusCode: 400, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"message":"fixture error"}}`))}, nil
 	})
-	_, stats, err := p.transcribeChunksWithLeaseAndTimings(ctx, lease, id, "test.mp3", paths, 60, 120)
+	_, stats, err := p.transcribeChunksWithLeaseAndTimings(ctx, lease, id, "test.mp3", paths, fixtureFingerprint(p, 60), 120)
 	if err == nil || ctx.Err() != nil || stats.checkpointWrites != 1 || calls.Load() != 2 {
 		t.Fatalf("calls=%d stats=%+v err=%v job=%v", calls.Load(), stats, err, ctx.Err())
 	}

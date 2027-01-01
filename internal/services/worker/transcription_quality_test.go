@@ -195,9 +195,9 @@ func TestAssessTranscriptionChunkKeepsNaturalSpeech(t *testing.T) {
 		},
 	}
 
-	text, segments, _, err := assessTranscriptionChunk(result)
-	if err != nil {
-		t.Fatalf("expected natural speech chunk to pass, got %v", err)
+	text, segments, _, kind, err := assessTranscriptionChunk(result)
+	if err != nil || kind != "" {
+		t.Fatalf("expected natural speech chunk to pass, got kind=%q err=%v", kind, err)
 	}
 	if text == "" || len(segments) != 2 {
 		t.Fatalf("expected usable chunk content, got text=%q segments=%d", text, len(segments))
@@ -228,7 +228,7 @@ func TestAssessTranscriptionChunkRejectsHallucinatedTail(t *testing.T) {
 		Segments: segments,
 	}
 
-	if _, _, _, err := assessTranscriptionChunk(result); err == nil {
+	if _, _, _, kind, err := assessTranscriptionChunk(result); err == nil || kind != audio.SpeechUncertain {
 		t.Fatal("expected hallucinated silent-tail chunk to be rejected")
 	}
 }
@@ -250,10 +250,34 @@ func TestAssessTranscriptionChunkRejectsCollapsedLoopOnlyChunk(t *testing.T) {
 		Segments: segments,
 	}
 
-	if _, _, removed, err := assessTranscriptionChunk(result); err == nil {
+	if _, _, removed, kind, err := assessTranscriptionChunk(result); err == nil || kind != audio.SpeechUncertain {
 		t.Fatal("expected a loop-only chunk to be rejected after sanitization")
 	} else if removed != 19 {
 		t.Fatalf("removed segments = %d, want 19", removed)
+	}
+}
+
+// Silence and distrusted words are different gaps. Readers of the stored ranges
+// can tell them apart, and rows saved before the kind existed still parse.
+func TestOmittedRangesDistinguishSilenceFromUncertainSpeech(t *testing.T) {
+	_, _, _, kind, err := assessTranscriptionChunk(&audio.TranscriptionResult{Duration: 60})
+	if err == nil || kind != audio.SpeechSilence {
+		t.Fatalf("empty chunk: kind=%q err=%v", kind, err)
+	}
+	at := &models.AudioTranscription{WordCount: 3}
+	if err := applyOmittedAudioDiagnostics(at, []omittedAudioRange{
+		{Start: 0, End: 60, Reason: err.Error(), Kind: kind},
+		{Start: 60, End: 120, Reason: "low confidence", Kind: audio.SpeechUncertain},
+		{Start: 120, End: 180, Reason: "older row"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ranges := models.ParseOmittedAudioRanges(at.OmittedRanges)
+	if len(ranges) != 3 || ranges[0].Kind != "silence" || ranges[1].Kind != "uncertain" || ranges[2].Kind != "" {
+		t.Fatalf("ranges = %+v", ranges)
+	}
+	if strings.Count(string(at.OmittedRanges), `"kind"`) != 2 {
+		t.Fatalf("an unknown kind should be left out: %s", at.OmittedRanges)
 	}
 }
 
