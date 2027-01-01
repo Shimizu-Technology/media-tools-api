@@ -7,7 +7,7 @@ implements it. Run `make ios-release-preflight` before an archive and again with
 ## Current release status
 
 - Version: `1.0`
-- TestFlight build: `20`, the Sunrise and Studio redesign with working export and Copy All (#123), shared Voice Memos importing (#125), smoother Library paging (#132), recordings that wait through a phone call (#131) and keep the audio from before it (#136), a way to discard a recording while it runs (#138), and press-and-hold rename and move (#133), for owner testing before submission.
+- TestFlight build: `21`, the Sunrise and Studio redesign with working export and Copy All (#123), shared Voice Memos importing (#125), smoother Library paging (#132), recordings that wait through a phone call (#131) and keep the audio from before it (#136), a way to discard a recording while it runs (#138), press-and-hold rename and move (#133), uploads that retry while the app is in the background and check before sending a file twice (#206), steadier chat scrolling (#190, #200), and clearer notes on partial transcripts and replaced recordings (#179, #196), for owner testing before submission.
 - Bundle ID: `com.ShimizuTechnology.MediaTools`
 - Apple team: `4T358A5S74`
 - Minimum OS: iOS 18.5
