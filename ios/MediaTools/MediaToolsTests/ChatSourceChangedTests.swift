@@ -187,21 +187,30 @@ final class ChatSourceChangedTests: XCTestCase {
         XCTAssertTrue(chat.refreshFailed)
     }
 
-    func testAnEarlierFailureCannotRemoveAnswersANewerLoadChecked() async {
+    func testAnEarlierFailureLeavesTheDecisionToTheNewerLoad() async {
         let history = SlowHistory()
+        let monday = message("2", "assistant", "Monday")
         let answer = [message("3", "user", "Who?"), message("4", "assistant", "Ana")]
         let chat = ChatViewModel(loadHistory: { try await history.loadOrFail() }, ask: { _ in ChatResponse(messages: answer) })
+        let first = Task { await chat.load() }
+        await history.waitForRequests(1)
+        history.answer(0, [monday])
+        await first.value
         chat.input = "Who?"
         let sending = Task { await chat.send() }
-        await history.waitForRequests(1)
-        let newer = Task { await chat.load() }
         await history.waitForRequests(2)
-        history.answer(1, [message("2", "assistant", "Monday")] + answer)
-        await newer.value
-        history.fail(0)
+        let newer = Task { await chat.load() }
+        await history.waitForRequests(3)
+
+        history.fail(1)
         await sending.value
         XCTAssertEqual(chat.messages.map(\.content), ["Monday", "Who?", "Ana"])
         XCTAssertFalse(chat.refreshFailed)
+
+        history.fail(2)
+        await newer.value
+        XCTAssertEqual(chat.messages.map(\.content), ["Who?", "Ana"])
+        XCTAssertTrue(chat.refreshFailed)
     }
 
     func testAFailedFirstLoadSaysNothing() async {
