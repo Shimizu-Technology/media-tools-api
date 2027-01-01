@@ -458,12 +458,15 @@ func TestSavedRecordingKeepsGapKindsAndBoundedCitations(t *testing.T) {
 	// The last citation ends at the prepared MP3's measured length. Some
 	// ffmpeg builds count encoder padding in it, so allow a little past 230s
 	// but far less than the uncapped 251s or the chunk's 240s.
-	var lastEnd int64
-	if len(times) == 2 {
-		fmt.Sscanf(times[1], "225000-%d", &lastEnd)
-	}
-	if len(times) != 2 || times[0] != "57000-60000" || lastEnd < 230000 || lastEnd > 230200 {
+	if len(times) != 2 || times[0] != "57000-60000" {
 		t.Fatalf("citations = %v, want each inside its chunk", times)
+	}
+	var lastEnd int64
+	if _, err := fmt.Sscanf(times[1], "225000-%d", &lastEnd); err != nil {
+		t.Fatalf("last citation = %s, want it to start at 225000: %v", times[1], err)
+	}
+	if lastEnd < 230000 || lastEnd > 230200 {
+		t.Fatalf("citations = %v, want the last to end at the recording, about 230000", times)
 	}
 }
 
