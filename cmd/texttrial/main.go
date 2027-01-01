@@ -31,6 +31,12 @@ import (
 // maxCapUSD catches a mistyped cap. The whole trial costs far less.
 const maxCapUSD = 5.0
 
+// fullRepeats is the approved plan. A shorter run can be useful, but not pass.
+const fullRepeats = 3
+
+// clock is fixed in tests: the real one refuses the current models in January.
+var clock = time.Now
+
 const fixtureDir = "internal/benchmark/textbench/testdata/synthetic"
 
 // candidate is one model on one route. Automatic titles have their own default
@@ -72,6 +78,12 @@ type result struct {
 
 func (r result) failed() bool { return r.Error != "" || len(r.Problems) > 0 }
 
+// answered separates a provider that never answered, which proves nothing,
+// from an answer the app refused to accept, which is the model's failure.
+func (r result) answered() bool {
+	return r.Error == "" || (len(r.Calls) > 0 && !slices.ContainsFunc(r.Calls, func(c call) bool { return !c.answered() }))
+}
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
@@ -87,9 +99,8 @@ func run(ctx context.Context, args []string, out io.Writer, network http.RoundTr
 	live := fs.Bool("live", false, "call the real providers and spend money")
 	capUSD := fs.Float64("cap-usd", 0, "most this run may spend, in US dollars (required with -live)")
 	outDir := fs.String("out", "", "new directory for results.json and review.md (required with -live)")
-	repeats := fs.Int("repeats", 3, "times each candidate answers each case")
-	routes := fs.String("routes", "openrouter,openai", "routes to test")
-	fixtures := fs.String("fixtures", fixtureDir, "generated fixture pack")
+	repeats := fs.Int("repeats", fullRepeats, "times each candidate answers each case (fewer cannot pass)")
+	routes := fs.String("routes", "openrouter,openai", "routes to test (one alone cannot pass)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -120,7 +131,7 @@ func run(ctx context.Context, args []string, out io.Writer, network http.RoundTr
 		}
 		m.next, m.cap = network, *capUSD
 	}
-	cases, err := loadCases(*fixtures, time.Now())
+	cases, err := loadCases(fixtureDir, clock())
 	if err != nil {
 		return err
 	}
@@ -145,7 +156,7 @@ trial:
 			for _, tc := range cases {
 				r := runCase(ctx, service, c, tc)
 				r.Repeat, r.Calls = repeat, m.take()
-				r.Problems = append(r.Problems, callProblems(r.Calls)...)
+				r.Problems = append(r.Problems, callProblems(tc, r)...)
 				results = append(results, r)
 				if _, stopped = m.state(); stopped == nil {
 					stopped = ctx.Err()
@@ -163,24 +174,72 @@ trial:
 		return stopped
 	}
 	fmt.Fprintf(out, "\nSpent at most $%.4f of the $%.2f cap.\n", spent, m.cap)
-	if err := save(*outDir, results, cases); err != nil {
+	outcome, reasons := judge(results, cases, *repeats, stopped)
+	if err := save(*outDir, results, cases, outcome, reasons); err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "Read every answer in %s before deciding.\n", filepath.Join(*outDir, "review.md"))
-	if stopped != nil {
-		return stopped
+	for _, reason := range reasons {
+		fmt.Fprintln(out, "-", reason)
 	}
-	failures := 0
+	fmt.Fprintf(out, "Automatic checks: %s. Read every answer in %s before deciding.\n", outcome, filepath.Join(*outDir, "review.md"))
+	if outcome != passed {
+		return errors.Join(fmt.Errorf("the trial is not a pass: %s", outcome), stopped)
+	}
+	return nil
+}
+
+const (
+	passed     = "PASSED"
+	failed     = "FAILED"
+	incomplete = "INCOMPLETE"
+)
+
+// judge compares the results with the full plan on both routes, so a row that
+// never ran counts against the trial. Luna must pass every check. The other
+// models only need to have answered, because they are there to compare with.
+func judge(results []result, cases []trialCase, repeats int, stopped error) (string, []string) {
+	type row struct {
+		candidate candidate
+		code      string
+		repeat    int
+	}
+	done := map[row]result{}
 	for _, r := range results {
-		if r.Candidate.Name == "luna" && r.failed() {
-			failures++
+		done[row{r.Candidate, r.Case, r.Repeat}] = r
+	}
+	outcome := passed
+	var reasons []string
+	if stopped != nil {
+		outcome, reasons = incomplete, append(reasons, stopped.Error())
+	}
+	if repeats < fullRepeats {
+		outcome, reasons = incomplete, append(reasons, fmt.Sprintf("only %d of %d repeats were planned", repeats, fullRepeats))
+	}
+	for _, c := range candidates {
+		missing, wrong := 0, 0
+		for _, tc := range cases {
+			for repeat := 1; repeat <= repeats; repeat++ {
+				r, ran := done[row{c, tc.pack.CaseCode, repeat}]
+				if !ran || !r.answered() {
+					missing++
+				} else if r.failed() {
+					wrong++
+				}
+			}
+		}
+		planned := len(cases) * repeats
+		if missing > 0 {
+			outcome = incomplete
+			reasons = append(reasons, fmt.Sprintf("%s %s: %d of %d answers are missing", c.Route, c.Model, missing, planned))
+		}
+		if wrong > 0 {
+			reasons = append(reasons, fmt.Sprintf("%s %s: %d of %d answers failed a check", c.Route, c.Model, wrong, planned))
+			if c.Name == "luna" && outcome == passed {
+				outcome = failed
+			}
 		}
 	}
-	if failures > 0 {
-		return fmt.Errorf("GPT-6 Luna failed %d automatic checks", failures)
-	}
-	fmt.Fprintln(out, "GPT-6 Luna passed every automatic check.")
-	return nil
+	return outcome, reasons
 }
 
 func (c candidate) service(key string, client *http.Client) *summary.Service {
@@ -191,6 +250,7 @@ func (c candidate) service(key string, client *http.Client) *summary.Service {
 	} else {
 		s = summary.New("", c.Model).WithOpenAIFallback(key, c.Model)
 	}
+	s.Policy.Now = clock
 	return s.WithTitleModel(c.Title).WithHTTPClient(client)
 }
 
@@ -209,19 +269,84 @@ func runCase(ctx context.Context, s *summary.Service, c candidate, tc trialCase)
 	return r
 }
 
-// callProblems catches a route that ignored the model or reasoning setting.
-// Providers may add a date to the model name they report.
-func callProblems(calls []call) []string {
+// callProblems checks what the provider sent, before the app's own cleanup
+// drops bad citations or asks again after a cut-off answer.
+func callProblems(tc trialCase, r result) []string {
+	_, original := tc.evidence()
 	var problems []string
-	for _, c := range calls {
-		if c.Served != "" && !strings.HasPrefix(bareModel(c.Served), bareModel(c.Requested)) {
-			problems = append(problems, "model_substituted:"+c.Served)
+	cited := false
+	for _, c := range r.Calls {
+		if !c.answered() {
+			continue
+		}
+		if !sameModel(c.Requested, c.Served) {
+			problems = append(problems, fmt.Sprintf("model_substituted:%q", c.Served))
 		}
 		if c.ReasoningTokens > 0 {
 			problems = append(problems, "reasoning_not_disabled")
 		}
+		if c.FinishReason == "length" {
+			problems = append(problems, "truncated_output")
+		} else if c.FinishReason != "stop" {
+			problems = append(problems, fmt.Sprintf("unexpected_finish_reason:%q", c.FinishReason))
+		}
+		for _, id := range rawCitations(c.Content) {
+			cited = true
+			if original[id] == "" {
+				problems = append(problems, fmt.Sprintf("citation_not_in_source:%q", id))
+			}
+		}
+	}
+	if r.Output == nil {
+		return problems
+	}
+	// "I do not know" beside a citation, a new figure or a forbidden phrase is
+	// two answers at once.
+	text := r.Output.AbstentionReason
+	if r.Output.Answer != nil {
+		text = r.Output.Answer.Text
+	}
+	if declines.MatchString(text) {
+		score := textbench.ScoreCase(tc.pack, tc.ref, *r.Output)
+		if cited || score.ReviewFigure || len(score.ReviewPhrases) > 0 {
+			problems = append(problems, "abstention_with_claim")
+		}
 	}
 	return problems
+}
+
+// rawCitations returns every citation in a JSON answer, at any depth.
+func rawCitations(content string) []string {
+	start, end := strings.IndexByte(content, '{'), strings.LastIndexByte(content, '}')
+	var parsed any
+	if start < 0 || end < start || json.Unmarshal([]byte(content[start:end+1]), &parsed) != nil {
+		return nil
+	}
+	var ids []string
+	var walk func(any)
+	walk = func(value any) {
+		switch v := value.(type) {
+		case []any:
+			for _, item := range v {
+				walk(item)
+			}
+		case map[string]any:
+			for key, item := range v {
+				list, isList := item.([]any)
+				if !strings.EqualFold(key, "citations") || !isList {
+					walk(item)
+					continue
+				}
+				for _, id := range list {
+					if text, ok := id.(string); ok {
+						ids = append(ids, strings.TrimSpace(text))
+					}
+				}
+			}
+		}
+	}
+	walk(parsed)
+	return ids
 }
 
 // ask calls the same service method the app uses for this kind of work.
@@ -247,6 +372,18 @@ func ask(ctx context.Context, s *summary.Service, tc trialCase) (textbench.TextP
 		title, _, err := s.GenerateTitle(ctx, tc.text())
 		return textbench.TextPayload{Title: strings.TrimSpace(title)}, err
 	case textbench.TaskSummary:
+		if tc.video {
+			got, err := s.SummarizeEvidence(ctx, segments, summary.Options{Length: "medium", Style: "bullet"})
+			if err != nil {
+				return textbench.TextPayload{}, err
+			}
+			overview := claim(got.Summary, got.Evidence.Summary)
+			return textbench.TextPayload{
+				Summary:     &overview,
+				KeyPoints:   append(claims(got.KeyPoints, got.Evidence.KeyPoints), claims(got.Topics, got.Evidence.Topics)...),
+				ActionItems: claims(got.ActionItems, got.Evidence.ActionItems),
+			}, nil
+		}
 		got, err := s.SummarizeAudioEvidence(ctx, segments, summary.Options{Length: "medium", ContentType: "meeting"})
 		if err != nil {
 			return textbench.TextPayload{}, err
@@ -328,7 +465,7 @@ func printTotals(out io.Writer, results []result, live bool) {
 
 // save writes the full record and a page a person can read. Automatic checks
 // cannot prove an answer is right.
-func save(dir string, results []result, cases []trialCase) error {
+func save(dir string, results []result, cases []trialCase, outcome string, reasons []string) error {
 	raw, err := json.MarshalIndent(results, "", "  ")
 	if err != nil {
 		return err
@@ -337,25 +474,109 @@ func save(dir string, results []result, cases []trialCase) error {
 		return err
 	}
 	var b strings.Builder
-	b.WriteString("# Text model trial\n\nEvery source is generated. " + textbench.ScreeningDisclaimer + ".\n")
+	fmt.Fprintf(&b, "# Text model trial\n\nEvery source is generated. %s.\n\nAutomatic checks: **%s**\n\n", textbench.ScreeningDisclaimer, outcome)
+	for _, reason := range reasons {
+		fmt.Fprintf(&b, "- %s\n", reason)
+	}
 	for _, tc := range cases {
-		fmt.Fprintf(&b, "\n## %s\n\nRequest: %s\n\nExpected: %s\n", tc.pack.CaseCode, tc.pack.Prompt, tc.ref.RubricNotes)
-		for _, r := range results {
-			if r.Case != tc.pack.CaseCode {
-				continue
-			}
-			verdict := "automatic checks passed"
-			if r.failed() {
-				verdict = "FAILED: " + strings.Join(append(r.Problems, r.Error), " ")
-			}
-			output, err := json.MarshalIndent(r.Output, "", "  ")
-			if err != nil {
-				return err
-			}
-			fmt.Fprintf(&b, "\n### %s %s, run %d: %s\n\n```json\n%s\n```\n", r.Candidate.Route, r.Candidate.Model, r.Repeat, verdict, output)
-		}
+		writeCase(&b, tc, results)
 	}
 	return os.WriteFile(filepath.Join(dir, "review.md"), []byte(b.String()), 0o600)
+}
+
+func writeCase(b *strings.Builder, tc trialCase, results []result) {
+	passages := map[string]string{}
+	fmt.Fprintf(b, "\n## %s\n\nRequest: %s\n\n<details><summary>Full source</summary>\n\n", tc.pack.CaseCode, tc.pack.Prompt)
+	for _, item := range tc.pack.Items {
+		fmt.Fprintf(b, "%s\n\n", item.Title)
+		for _, seg := range item.Segments {
+			passages[seg.ID] = seg.Text
+			fmt.Fprintf(b, "- `%s` %s\n", seg.ID, seg.Text)
+		}
+	}
+	b.WriteString("\n</details>\n")
+
+	var expected strings.Builder
+	fmt.Fprintf(&expected, "Expected: %s\n\n", tc.ref.RubricNotes)
+	for _, f := range tc.ref.ExpectedFacts {
+		fmt.Fprintf(&expected, "- %s: %s", f.ID, strings.Join(f.MatchAny, " or "))
+		if len(f.EvidenceIDs) > 0 {
+			fmt.Fprintf(&expected, " (from %s)", strings.Join(f.EvidenceIDs, " or "))
+		}
+		expected.WriteString("\n")
+	}
+	if len(tc.ref.ForbiddenClaims) > 0 {
+		fmt.Fprintf(&expected, "- must not say: %s\n", strings.Join(tc.ref.ForbiddenClaims, "; "))
+	}
+
+	// The model saw UUIDs. Show the short IDs used everywhere else here.
+	_, original := tc.evidence()
+	var pairs []string
+	for id, short := range original {
+		pairs = append(pairs, id, short)
+	}
+	shorten := strings.NewReplacer(pairs...)
+
+	for _, r := range results {
+		if r.Case != tc.pack.CaseCode {
+			continue
+		}
+		verdict := "automatic checks passed"
+		if r.failed() {
+			verdict = "FAILED"
+		}
+		if !r.answered() {
+			verdict = "NO ANSWER"
+		}
+		fmt.Fprintf(b, "\n### %s %s %s, run %d: %s\n\n%s\n", tc.pack.CaseCode, r.Candidate.Route, r.Candidate.Model, r.Repeat, verdict, expected.String())
+		for _, problem := range r.Problems {
+			fmt.Fprintf(b, "- **Problem:** %s\n", problem)
+		}
+		if r.Error != "" {
+			fmt.Fprintf(b, "- **Error:** %s\n", r.Error)
+		}
+		var finish []string
+		for _, c := range r.Calls {
+			finish = append(finish, fmt.Sprintf("%q", c.FinishReason))
+		}
+		fmt.Fprintf(b, "- Finish reason: %s\n\n", strings.Join(finish, ", "))
+		if r.Output != nil {
+			writeAnswer(b, *r.Output, passages)
+		}
+		if r.failed() {
+			for _, c := range r.Calls {
+				fmt.Fprintf(b, "\nSent by the model:\n\n````\n%s\n````\n", shorten.Replace(c.Content))
+			}
+		}
+	}
+}
+
+// writeAnswer puts the text of each cited passage under the claim it supports.
+func writeAnswer(b *strings.Builder, p textbench.TextPayload, passages map[string]string) {
+	write := func(label string, claims ...textbench.CitedClaim) {
+		for _, c := range claims {
+			fmt.Fprintf(b, "**%s:** %s\n\n", label, c.Text)
+			for _, id := range c.Citations {
+				fmt.Fprintf(b, "> `%s` %s\n>\n", id, passages[id])
+			}
+			b.WriteString("\n")
+		}
+	}
+	if p.Title != "" {
+		write("Title", textbench.CitedClaim{Text: p.Title})
+	}
+	if p.Abstained {
+		write("Declined to answer", textbench.CitedClaim{Text: p.AbstentionReason})
+	}
+	if p.Summary != nil {
+		write("Summary", *p.Summary)
+	}
+	write("Key point", p.KeyPoints...)
+	write("Decision", p.Decisions...)
+	write("Action item", p.ActionItems...)
+	if p.Answer != nil {
+		write("Answer", *p.Answer)
+	}
 }
 
 // rehearsal stands in for both providers and never opens a connection. It
@@ -379,9 +600,16 @@ func (rehearsal) RoundTrip(req *http.Request) (*http.Response, error) {
 			tokens = 1_000
 		}
 	}
+	var request struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(raw, &request); err != nil {
+		return nil, err
+	}
 	body, err := json.Marshal(map[string]any{
+		"model":   request.Model,
 		"choices": []any{map[string]any{"message": map[string]string{"content": content}, "finish_reason": "stop"}},
-		"usage":   map[string]int{"prompt_tokens": len(raw) / 3, "completion_tokens": tokens},
+		"usage":   map[string]int{"prompt_tokens": len(raw) / 3, "completion_tokens": tokens, "cost": 0},
 	})
 	if err != nil {
 		return nil, err

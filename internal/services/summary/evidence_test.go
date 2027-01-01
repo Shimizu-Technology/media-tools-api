@@ -29,6 +29,13 @@ func TestReasoningModelsUseProviderSpecificFields(t *testing.T) {
 	}{
 		{"openai/gpt-6-luna", "gpt-6-luna", true},
 		{"openai/gpt-6-luna:nitro", "gpt-6-luna", true},
+		{"openai/gpt-6-luna-20260922", "gpt-6-luna-2026-09-22", true},
+		{"openai/gpt-6-luna-20260922:nitro", "gpt-6-luna", true},
+		{"openai/gpt-6-luna:2026-09-22:nitro", "gpt-6-luna", true},
+		{"OpenAI/GPT-6-Luna", "GPT-6-Luna", true},
+		{"  openai/gpt-6-luna\t", " gpt-6-luna ", true},
+		// A different model whose name only starts the same way.
+		{"openai/gpt-6-luna-pro", "gpt-6-luna-pro", false},
 		{"openai/gpt-6.1-terra", "gpt-6.1-terra", true},
 		// This model rejects effort "none", and older models know neither field.
 		{"openai/gpt-6.2-sol", "gpt-6.2-sol", false},
@@ -54,7 +61,7 @@ func TestReasoningModelsUseProviderSpecificFields(t *testing.T) {
 				response := jsonCompletionResponse("An answer.", "stop", 3)
 				switch request.URL.Host {
 				case "openrouter.ai":
-					if body["model"] != tc.router || (routerReasoning["effort"] == "none") != tc.reasoningOff || body["reasoning_effort"] != nil {
+					if body["model"] != strings.TrimSpace(tc.router) || (routerReasoning["effort"] == "none") != tc.reasoningOff || body["reasoning_effort"] != nil {
 						t.Fatalf("wrong OpenRouter request: %v", body)
 					}
 					provider, _ := body["provider"].(map[string]any)
@@ -63,7 +70,7 @@ func TestReasoningModelsUseProviderSpecificFields(t *testing.T) {
 					}
 					response.StatusCode = http.StatusServiceUnavailable
 				case "api.openai.com":
-					if body["model"] != tc.direct || (body["reasoning_effort"] == "none") != tc.reasoningOff || body["reasoning"] != nil || body["provider"] != nil {
+					if body["model"] != strings.TrimSpace(tc.direct) || (body["reasoning_effort"] == "none") != tc.reasoningOff || body["reasoning"] != nil || body["provider"] != nil {
 						t.Fatalf("wrong direct OpenAI request: %v", body)
 					}
 				}

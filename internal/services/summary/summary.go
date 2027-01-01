@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -260,12 +261,17 @@ var reasoningOffModels = map[string]bool{
 	"gpt-6.1-terra": true,
 }
 
+// OpenAI dates snapshots as 2026-09-22 and OpenRouter as 20260922.
+var snapshotDate = regexp.MustCompile(`-(\d{4}-\d{2}-\d{2}|\d{8})$`)
+
 // forProvider adapts the shared request to the model that will receive it.
 // Other models keep the original request shape.
 func (r chatRequest) forProvider(provider string) chatRequest {
-	// OpenRouter routing variants such as ":nitro" keep the same model.
-	model, _, _ := strings.Cut(strings.TrimPrefix(r.Model, "openai/"), ":")
-	if !reasoningOffModels[model] {
+	r.Model = strings.TrimSpace(r.Model)
+	// Dated snapshots and OpenRouter routing variants such as ":nitro" are the
+	// same model. An operator may also type the name in another case.
+	model, _, _ := strings.Cut(strings.TrimPrefix(strings.ToLower(r.Model), "openai/"), ":")
+	if !reasoningOffModels[snapshotDate.ReplaceAllString(model, "")] {
 		return r
 	}
 	r.MaxCompletionTokens, r.MaxTokens = r.MaxTokens, 0

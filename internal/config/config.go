@@ -143,10 +143,10 @@ func Load() (*Config, error) {
 
 		// OpenRouter AI
 		OpenRouterAPIKey: getEnv("OPENROUTER_API_KEY", ""),
-		OpenRouterModel:  getEnv("OPENROUTER_MODEL", "openai/gpt-6-luna"),
+		OpenRouterModel:  strings.TrimSpace(getEnv("OPENROUTER_MODEL", "openai/gpt-6-luna")),
 		// Interactive Q&A favors a fast workhorse model; durable summaries keep
 		// the separately configured quality-oriented model above.
-		OpenRouterChatModel:    getEnv("OPENROUTER_CHAT_MODEL", "openai/gpt-6-luna"),
+		OpenRouterChatModel:    strings.TrimSpace(getEnv("OPENROUTER_CHAT_MODEL", "openai/gpt-6-luna")),
 		OpenRouterTitleModel:   strings.TrimSpace(getEnv("OPENROUTER_TITLE_MODEL", "")),
 		OpenRouterProviderSort: getEnv("OPENROUTER_PROVIDER_SORT", "throughput"),
 

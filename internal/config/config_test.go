@@ -182,6 +182,19 @@ func TestDefaultTextModelsOutliveTheJanuary2027Cutoff(t *testing.T) {
 	}
 }
 
+func TestLoadTrimsTextModelNames(t *testing.T) {
+	t.Setenv("YT_DLP_PATH", "/bin/true")
+	t.Setenv("OPENROUTER_MODEL", " openai/gpt-6-luna\n")
+	t.Setenv("OPENROUTER_CHAT_MODEL", "\topenai/gpt-6.1-terra ")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.OpenRouterModel != "openai/gpt-6-luna" || cfg.OpenRouterChatModel != "openai/gpt-6.1-terra" {
+		t.Fatalf("models = %q and %q, want them trimmed", cfg.OpenRouterModel, cfg.OpenRouterChatModel)
+	}
+}
+
 func TestLoadConfiguresOpenAISummaryFallbackModel(t *testing.T) {
 	t.Setenv("YT_DLP_PATH", "/bin/true")
 	t.Setenv("OPENAI_SUMMARY_FALLBACK_MODEL", "gpt-4.1-mini-custom")

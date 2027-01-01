@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -18,18 +17,19 @@ type trialCase struct {
 	pack  textbench.SourcePack
 	ref   textbench.Reference
 	pages bool // cite page numbers, as PDFs do, instead of times
+	video bool // use the summary prompt for videos instead of recordings
 }
+
+// fixturePin is the digest of the reviewed fixture pack, which in turn pins
+// every file in it. No other source text can be sent.
+const fixturePin = "62f4ad5a5b897e9c71e7a504c72f3b5cc3210309bd738e6e905dacff528660a4"
 
 // loadCases reuses the reviewed fixtures of `mtbench text` and adds the two
 // shapes they lack. Every word is invented.
 func loadCases(dir string, now time.Time) ([]trialCase, error) {
-	pin, err := os.ReadFile(filepath.Join(dir, "manifest.sha256"))
+	m, err := textbench.LoadManifest(filepath.Join(dir, "manifest.json"), fixturePin, now)
 	if err != nil {
-		return nil, fmt.Errorf("run this from the repository root: %w", err)
-	}
-	m, err := textbench.LoadManifest(filepath.Join(dir, "manifest.json"), string(pin), now)
-	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("run this from the repository root with the original fixtures: %w", err)
 	}
 	var cases []trialCase
 	for _, code := range []string{"J1-SUM", "J1-TTL", "ITEM-QA", "COLL-QA", "J1-MISS"} {
@@ -45,7 +45,15 @@ func loadCases(dir string, now time.Time) ([]trialCase, error) {
 		if err != nil {
 			return nil, err
 		}
-		ref.RequireWordsUnchanged = false // paragraph layout runs on our server now
+		if code == "J1-SUM" {
+			// The fixture also grades paragraph layout, which runs on our server now.
+			ref.RequireWordsUnchanged = false
+			pack.Prompt = "Summarize the meeting."
+			ref.RubricNotes = "Must settle on May 19 and 4,850 dollars instead of the earlier May 12 and 4,200 dollars, and cite h2 and h3."
+			video := trialCase{pack: pack, ref: ref, video: true}
+			video.pack.CaseCode, video.ref.CaseCode = "VIDEO-SUM", "VIDEO-SUM"
+			cases = append(cases, video)
+		}
 		cases = append(cases, trialCase{pack: pack, ref: ref})
 	}
 	return append(cases, longCase(), pdfCase()), nil
