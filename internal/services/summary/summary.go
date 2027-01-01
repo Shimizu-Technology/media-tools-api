@@ -307,7 +307,9 @@ type providerErrorBody struct {
 	Type     string            `json:"type"`
 	Code     providerErrorCode `json:"code"`
 	Metadata struct {
-		ErrorType string `json:"error_type"`
+		ErrorType   string `json:"error_type"`
+		LimitSource string `json:"limit_source"`
+		Reason      string `json:"reason"`
 	} `json:"metadata"`
 }
 
@@ -336,6 +338,7 @@ type ProviderError struct {
 	StatusCode int
 	ErrorType  string
 	Code       string // OpenAI's named code. OpenRouter's numeric one is the status.
+	TooCostly  bool   // Credits remain, but not enough for a request this large.
 }
 
 // OutOfCredits reports whether the provider refused because the account has
@@ -415,7 +418,7 @@ func PublicErrorMessage(err error) string {
 		return "Summary generation was interrupted. Please try again."
 	}
 	if IsOutOfCredits(err) {
-		return "Media Tools has run out of AI credits, so this summary couldn't be made. Your transcript is saved. Once credits are added, you can try again."
+		return "Media Tools has run out of AI credits, so this summary couldn't be made. Your transcript is saved. Once an admin adds credits or raises the limit, you can try again."
 	}
 
 	var providerErr *ProviderError
@@ -460,7 +463,7 @@ func PublicChatErrorMessage(err error) string {
 		return "The AI response was interrupted. Please try again."
 	}
 	if IsOutOfCredits(err) {
-		return "Media Tools has run out of AI credits, so it can't answer questions right now. Your saved work is safe. Once credits are added, ask again."
+		return "Media Tools has run out of AI credits, so it can't answer questions right now. Your saved work is safe. Once an admin adds credits or raises the limit, ask again."
 	}
 
 	var providerErr *ProviderError
@@ -503,6 +506,17 @@ func newProviderError(provider string, status int, body []byte, retryAfter ...st
 	if errorType == "" && code == "" && len(response.Choices) > 0 {
 		errorType, code = response.Choices[0].Error.classification()
 	}
+	// OpenRouter also answers 402 when the account still has credits:
+	// https://openrouter.ai/docs/api_reference/limits#in-flight-spending-budget
+	tooCostly := false
+	if status == http.StatusPaymentRequired && response.Error != nil {
+		if response.Error.Metadata.LimitSource == "openrouter_in_flight_budget" {
+			// Other running requests hold the budget for a moment. That is a
+			// rate limit in all but name, so treat it as one.
+			status = http.StatusTooManyRequests
+		}
+		tooCostly = response.Error.Metadata.Reason == "weight_exceeds_budget"
+	}
 	var delay time.Duration
 	if len(retryAfter) > 0 {
 		if seconds, err := strconv.Atoi(retryAfter[0]); err == nil && seconds > 0 {
@@ -511,7 +525,7 @@ func newProviderError(provider string, status int, body []byte, retryAfter ...st
 			delay = max(0, time.Until(when))
 		}
 	}
-	return &ProviderError{Provider: provider, StatusCode: status, ErrorType: errorType, Code: code, RetryAfter: delay}
+	return &ProviderError{Provider: provider, StatusCode: status, ErrorType: errorType, Code: code, RetryAfter: delay, TooCostly: tooCostly}
 }
 
 // classification returns the type and named code, both empty for a nil error.

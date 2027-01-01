@@ -25,7 +25,7 @@ func keyCheckDue(r *Record, now time.Time) bool {
 // startKeyCheck asks OpenRouter about the key in the background. The caller has
 // already claimed the check by saving KeyCheckedAt, so instances do not repeat
 // it. Real requests trigger it, so an idle server makes no calls.
-func (g *Guard) startKeyCheck(ctx context.Context, stateChanged bool) {
+func (g *Guard) startKeyCheck(ctx context.Context) {
 	ctx = context.WithoutCancel(ctx)
 	g.keyChecks.Add(1)
 	go func() {
@@ -35,34 +35,23 @@ func (g *Guard) startKeyCheck(ctx context.Context, stateChanged bool) {
 			logEvent("key_check_failed", OpenRouter, "error=%q", err)
 			return
 		}
-		if err := g.saveKeyLimit(ctx, limit, remaining, stateChanged); err != nil {
+		if err := g.saveKeyLimit(ctx, limit, remaining); err != nil {
 			logEvent("state_not_saved", OpenRouter, "error=%q", err)
 		}
 	}()
 }
 
-func (g *Guard) saveKeyLimit(ctx context.Context, limit, remaining *float64, stateChanged bool) error {
-	low, restored := false, false
-	err := g.update(ctx, OpenRouter, func(r *Record, now time.Time) bool {
-		// A refusal can come from an empty account while the key's own limit
-		// still has room. So a positive number alone says nothing. Only a limit
-		// that was used up and now has room again can explain the refusal and
-		// end the cooldown, and a real request still has to prove it. The check
-		// made on entering a pause is the reading to compare with.
-		restored = !stateChanged && r.State == Paused && r.refusing(now) &&
-			r.KeyLimitRemaining != nil && *r.KeyLimitRemaining <= 0 && remaining != nil && *remaining > 0
-		if restored {
-			r.NextTestAt = &now
-		}
+// saveKeyLimit only reports. An empty account can refuse a key whose own limit
+// still has room, so this number never starts or ends a pause.
+func (g *Guard) saveKeyLimit(ctx context.Context, limit, remaining *float64) error {
+	low := false
+	err := g.update(ctx, OpenRouter, func(r *Record, _ time.Time) bool {
 		r.KeyLimit, r.KeyLimitRemaining = limit, remaining
 		low = r.lowKeyLimit()
 		return true
 	})
 	if err != nil {
 		return err
-	}
-	if restored {
-		logEvent("key_limit_restored", OpenRouter, "")
 	}
 	if low {
 		logEvent("key_limit_low", OpenRouter, "remaining=%.2f limit=%.2f", *remaining, *limit)

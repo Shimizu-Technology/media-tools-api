@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/database"
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
@@ -66,6 +67,25 @@ func TestSummaryOutOfCreditsOnBothProvidersIsNotRetried(t *testing.T) {
 	rateLimit := &summary.ProviderError{StatusCode: http.StatusTooManyRequests, ErrorType: "requests", Code: "rate_limit_exceeded"}
 	if _, category := classifySummaryTimingError(rateLimit); !isRetryableError(rateLimit) || category != diagnostics.ErrorProviderRateLimit {
 		t.Fatal("a rate limit is temporary")
+	}
+}
+
+// OpenRouter sends this 402 while other requests hold the budget, and says how
+// long to wait. The job goes back to the queue for that long.
+func TestSummaryWaitsForOpenRouterRequestsInFlight(t *testing.T) {
+	original := http.DefaultTransport
+	http.DefaultTransport = checkpointTransport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusPaymentRequired, Header: http.Header{"Retry-After": {"60"}}, Body: io.NopCloser(strings.NewReader(
+			`{"error":{"code":402,"message":"x","metadata":{"reason":"in_flight_budget_exhausted","limit_source":"openrouter_in_flight_budget"}}}`))}, nil
+	})
+	defer func() { http.DefaultTransport = original }()
+	_, err := summary.New("fake-key", "fixture/primary").Summarize(context.Background(), "Synthetic words.", summary.Options{})
+	var provider *summary.ProviderError
+	if !errors.As(err, &provider) || !isRetryableError(err) || provider.RetryAfter != time.Minute {
+		t.Fatalf("err = %#v, want a retry after one minute", err)
+	}
+	if message := summary.PublicErrorMessage(err); strings.Contains(message, "credits") {
+		t.Fatalf("message = %q", message)
 	}
 }
 

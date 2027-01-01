@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -371,66 +370,36 @@ func keyAnswers(t *testing.T, answer *atomic.Value) *atomic.Int64 {
 	return calls
 }
 
-func TestKeyCheckIsRareAndOnlyARestoredLimitEndsACooldown(t *testing.T) {
-	limit := func(remaining string) string {
-		return fmt.Sprintf(`{"data":{"label":"sk-or-v1-abc...xyz","limit":100,"limit_remaining":%s}}`, remaining)
+func TestKeyCheckRunsEveryFifteenMinutesAndOnlyReports(t *testing.T) {
+	var answer atomic.Value
+	answer.Store(`{"data":{"limit":100,"limit_remaining":0}}`)
+	calls := keyAnswers(t, &answer)
+	g, store := newGuard(providerguard.OpenRouter)
+	try := func(outcome providerguard.Outcome) bool {
+		permit, err := g.Acquire(t.Context(), providerguard.OpenRouter)
+		permit.Done(t.Context(), outcome)
+		g.Wait()
+		return err == nil
 	}
-	for name, tc := range map[string]struct {
-		atPause, later string
-		ended          bool
-	}{
-		"limit raised":               {limit("0"), limit("25"), true},
-		"still used up":              {limit("0"), limit("0"), false},
-		"no limit on the key":        {limit("null"), limit("null"), false},
-		"limit added later":          {limit("null"), limit("25"), false},
-		"room left at the refusal":   {limit("25"), limit("25"), false},
-		"check fails":                {limit("0"), "", false},
-		"check refused":              {limit("0"), "401", false},
-		"check fails at the refusal": {"", limit("25"), false},
-	} {
-		t.Run(name, func(t *testing.T) {
-			var answer atomic.Value
-			answer.Store(tc.atPause)
-			calls := keyAnswers(t, &answer)
-			g, store := newGuard(providerguard.OpenRouter)
-			try := func(outcome providerguard.Outcome) bool {
-				permit, err := g.Acquire(t.Context(), providerguard.OpenRouter)
-				permit.Done(t.Context(), outcome)
-				g.Wait()
-				return err == nil
-			}
 
-			try(providerguard.OutOfCredits)
-			if calls.Load() != 2 {
-				t.Fatalf("%d checks, want one on first use and one on the pause", calls.Load())
-			}
-			store.Advance(6 * time.Minute)
-			try(providerguard.OutOfCredits) // A 15-minute cooldown, with its own check.
-			for range 5 {
-				if try(providerguard.Succeeded) {
-					t.Fatal("admitted during the cooldown")
-				}
-			}
-			if calls.Load() != 3 {
-				t.Fatalf("%d checks, want no more within 15 minutes", calls.Load())
-			}
+	// A used-up limit does not pause a key that still gets answers.
+	if !try(providerguard.Succeeded) || !try(providerguard.Succeeded) {
+		t.Fatal("the key check paused the provider")
+	}
+	try(providerguard.OutOfCredits)
+	store.Advance(6 * time.Minute)
+	try(providerguard.OutOfCredits) // A 15-minute cooldown.
+	if calls.Load() != 1 {
+		t.Fatalf("%d checks within 15 minutes, want 1", calls.Load())
+	}
 
-			// Make the next cooldown outlast the check interval.
-			store.Advance(16 * time.Minute)
-			try(providerguard.OutOfCredits)
-			before := calls.Load()
-			answer.Store(tc.later)
-			store.Advance(16 * time.Minute)
-			if try(providerguard.Succeeded) {
-				t.Fatal("the check itself must not admit the request that started it")
-			}
-			if calls.Load() != before+1 {
-				t.Fatalf("%d checks after 15 minutes, want 1", calls.Load()-before)
-			}
-			if got := status(t, g); got.State != providerguard.Paused || got.ReadyToTest != tc.ended {
-				t.Fatalf("status = %+v, want paused with ready_to_test=%v", got, tc.ended)
-			}
-		})
+	answer.Store(`{"data":{"limit":100,"limit_remaining":25}}`)
+	store.Advance(10 * time.Minute)
+	if try(providerguard.Succeeded) || try(providerguard.Succeeded) {
+		t.Fatal("the key check ended a cooldown")
+	}
+	if got := status(t, g); calls.Load() != 2 || got.KeyLimitRemaining == nil || *got.KeyLimitRemaining != 25 {
+		t.Fatalf("%d checks, status = %+v, want the new limit from a second check", calls.Load(), got)
 	}
 }
 

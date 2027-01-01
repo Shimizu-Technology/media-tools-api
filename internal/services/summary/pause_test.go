@@ -2,10 +2,12 @@ package summary
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -214,5 +216,87 @@ func TestLongSummaryRecoversAPausedAccount(t *testing.T) {
 	}
 	if asked := strings.Count(accounts.take(), "openrouter.ai"); asked != 1 {
 		t.Fatalf("the empty account was asked %d times, want one test", asked)
+	}
+}
+
+// A pause stops everyone, so only an account with nothing left may start one.
+// The OpenRouter bodies follow https://openrouter.ai/docs/api_reference/limits
+// and https://openrouter.ai/docs/api_reference/errors.
+func TestOnlyExhaustedCreditsPauseAProvider(t *testing.T) {
+	metadata := func(code int, fields string) string {
+		return fmt.Sprintf(`{"error":{"code":%d,"message":"x","metadata":{%s}}}`, code, fields)
+	}
+	for name, tc := range map[string]struct {
+		provider providerguard.Provider
+		status   int
+		body     string
+		paused   bool
+	}{
+		"OpenRouter balance":              {providerguard.OpenRouter, 402, metadata(402, `"limit_source":"openrouter_credits"`), true},
+		"OpenRouter 402 without a source": {providerguard.OpenRouter, 402, metadata(402, `"error_type":"payment_required"`), true},
+		"OpenRouter key limit":            {providerguard.OpenRouter, 402, metadata(402, `"limit_source":"openrouter_key_limit"`), true},
+		"other requests in flight":        {providerguard.OpenRouter, 402, metadata(402, `"reason":"in_flight_budget_exhausted","limit_source":"openrouter_in_flight_budget"`), false},
+		"one request too large":           {providerguard.OpenRouter, 402, metadata(402, `"reason":"weight_exceeds_budget","limit_source":"openrouter_credits"`), false},
+		"guardrail budget":                {providerguard.OpenRouter, 403, metadata(403, `"limit_source":"openrouter_guardrail_budget"`), false},
+		"moderation":                      {providerguard.OpenRouter, 403, metadata(403, `"error_type":"content_policy_violation"`), false},
+		"OpenRouter rate limit":           {providerguard.OpenRouter, 429, metadata(429, `"error_type":"rate_limit_exceeded"`), false},
+		"OpenRouter bad request":          {providerguard.OpenRouter, 400, metadata(400, `"error_type":"invalid_request"`), false},
+		"OpenRouter outage":               {providerguard.OpenRouter, 503, metadata(503, `"error_type":"provider_overloaded"`), false},
+		"model refusal":                   {providerguard.OpenRouter, 200, `{"choices":[{"message":{"content":"","refusal":"No."},"finish_reason":"content_filter"}]}`, false},
+		"OpenAI balance":                  {providerguard.OpenAI, 429, emptyOpenAI, true},
+		"OpenAI rate limit":               {providerguard.OpenAI, 429, `{"error":{"type":"requests","code":"rate_limit_exceeded"}}`, false},
+		"OpenAI bad request":              {providerguard.OpenAI, 400, `{"error":{"type":"invalid_request_error","code":"context_length_exceeded"}}`, false},
+		"OpenAI rejected key":             {providerguard.OpenAI, 401, `{"error":{"type":"invalid_request_error","code":"invalid_api_key"}}`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			service, accounts, store := guardedService(t)
+			useTransport(t, func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/api/v1/key" {
+					return accounts.RoundTrip(r)
+				}
+				return completionStatus(tc.status, tc.body), nil
+			})
+			t.Cleanup(service.Guard.Wait) // Before the transport is put back.
+			send := func() {
+				_, _, _, _ = service.sendProviderCompletion(t.Context(), chatRequest{}, tc.provider, "https://provider.test", "fixture")
+			}
+			ready := func() bool { return service.Guard.Check(t.Context(), tc.provider) == nil }
+
+			send()
+			if ready() == tc.paused {
+				t.Fatalf("paused = %v, want %v", !tc.paused, tc.paused)
+			}
+
+			// The same answer to the test of a paused account does not lengthen the pause either.
+			permit, _ := service.Guard.Acquire(t.Context(), tc.provider)
+			permit.Done(t.Context(), providerguard.OutOfCredits)
+			store.Advance(6 * time.Minute)
+			send()
+			if ready() == tc.paused {
+				t.Fatalf("after a test, paused = %v, want %v", !tc.paused, tc.paused)
+			}
+		})
+	}
+}
+
+// A long summary must report the error that says whether to retry the job.
+func TestOutOfCreditsInOneBatchWinsOverARateLimitInAnother(t *testing.T) {
+	var calls atomic.Int64
+	service := New("router-fixture", "fixture/primary").WithHTTPClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if calls.Add(1) == 1 {
+			for calls.Load() < 2 { // Fail only once the other batch is in flight.
+				time.Sleep(time.Millisecond)
+			}
+			return completionStatus(http.StatusTooManyRequests, `{}`), nil
+		}
+		<-r.Context().Done() // The rate limit has ended the job by now.
+		return completionStatus(http.StatusPaymentRequired, `{}`), nil
+	})})
+	_, err := service.SummarizeEvidence(t.Context(), []EvidenceSegment{
+		{ID: "segment-1", ItemID: "a", Text: strings.Repeat("word ", 8_000)},
+		{ID: "segment-2", ItemID: "b", Text: strings.Repeat("word ", 8_000)},
+	}, Options{})
+	if !IsOutOfCredits(err) {
+		t.Fatalf("err = %v, want out of credits", err)
 	}
 }

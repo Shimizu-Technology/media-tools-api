@@ -3393,7 +3393,7 @@ func newPublicAudioError(message string) error { return &publicAudioError{messag
 const genericAudioFailureMessage = "We couldn't finish this transcription. Your recording is saved, so you can try again."
 
 // Trying again cannot work until someone adds credits, so this must not suggest it will.
-const outOfCreditsMessage = "Your recording is saved. Transcription is paused because Media Tools has run out of credits. Once credits are added, retry to finish it."
+const outOfCreditsMessage = "Your recording is saved. Transcription is paused because Media Tools has run out of credits. Once an admin adds credits or raises the limit, retry to finish it."
 
 func isOutOfCredits(err error) bool {
 	if providerguard.IsPaused(err) {
@@ -3419,7 +3419,7 @@ func publicAudioFailureMessage(err error) string {
 }
 
 const genericVideoFailureMessage = "We couldn't get a transcript for this video. Try again. If it keeps failing, check that the link works and the video is public."
-const videoOutOfCreditsMessage = "We couldn't read captions for this video, and Media Tools has run out of credits to transcribe its audio. Once credits are added, try the video again."
+const videoOutOfCreditsMessage = "We couldn't read captions for this video, and Media Tools has run out of credits to transcribe its audio. Once an admin adds credits or raises the limit, try the video again."
 const videoUsageCapMessage = "This video would go over your monthly transcription limit, or its length couldn't be checked."
 const videoTemporaryFailureMessage = "We couldn't get a transcript for this video right now. Please try again in a few minutes."
 const videoSpeechFailureMessage = "We couldn't read captions for this video, and transcribing its audio didn't work."

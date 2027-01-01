@@ -163,7 +163,8 @@ func (s *Service) summarizeEvidence(ctx context.Context, segments []EvidenceSegm
 			partial, err := s.summarizeEvidenceBatch(batchCtx, batch, opts, model, audio)
 			if err != nil {
 				errMu.Lock()
-				if firstErr == nil {
+				// Running out of credits wins, because the job must not be retried.
+				if firstErr == nil || IsOutOfCredits(err) {
 					firstErr = err
 					cancel()
 				}
@@ -458,10 +459,11 @@ func (s *Service) sendProviderCompletion(
 	}
 	completion, status, responseBody, err = s.dispatchCompletion(ctx, reqBody, name, endpoint, apiKey)
 	outcome := providerguard.Unproven
+	var refused *ProviderError
 	switch {
 	case err == nil:
 		outcome = providerguard.Succeeded
-	case IsOutOfCredits(err):
+	case errors.As(err, &refused) && refused.OutOfCredits() && !refused.TooCostly:
 		outcome = providerguard.OutOfCredits
 	}
 	permit.Done(ctx, outcome)

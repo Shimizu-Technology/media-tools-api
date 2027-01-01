@@ -106,6 +106,28 @@ func TestOneRefusalStopsEveryWorker(t *testing.T) {
 	})
 }
 
+// One bad file, a rate limit or an outage must not stop everyone's recordings.
+func TestOrdinarySpeechErrorsDoNotPause(t *testing.T) {
+	account, store := useSpeechAccount(t), guardtest.NewStore()
+	speech := guardedPool(store, 1).audioTranscriber
+	for status, body := range map[int]string{
+		400: `{"error":{"type":"invalid_request_error","code":null}}`,
+		401: `{"error":{"type":"invalid_request_error","code":"invalid_api_key"}}`,
+		413: `too large`,
+		429: `{"error":{"type":"requests","code":"rate_limit_exceeded"}}`,
+		503: `{}`,
+		200: `not a transcription`,
+	} {
+		account.answer = func(int, string) (int, string) { return status, body }
+		if _, err := speech.TranscribeMeasured(t.Context(), strings.NewReader("chunk 1"), "chunk.mp3", nil); err == nil {
+			t.Errorf("status %d: no error", status)
+		}
+		if err := speech.CheckPaused(t.Context()); err != nil {
+			t.Errorf("status %d paused speech for everyone: %v", status, err)
+		}
+	}
+}
+
 // The first retry after credits are added must finish the whole recording, even
 // though its chunks are sent at the same time and only one may test the account.
 // Two other recordings retried at that moment are refused.

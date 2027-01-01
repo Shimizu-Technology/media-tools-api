@@ -122,7 +122,7 @@ func TestPublicChatErrorMessageHidesProviderDetails(t *testing.T) {
 			t.Fatalf("PublicChatErrorMessage() exposed provider detail %q in %q", sensitive, message)
 		}
 	}
-	if !strings.Contains(message, "Once credits are added") {
+	if !strings.Contains(message, "adds credits or raises the limit") {
 		t.Fatalf("PublicChatErrorMessage() = %q, want actionable credit guidance", message)
 	}
 }

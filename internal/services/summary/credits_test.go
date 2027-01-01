@@ -76,7 +76,7 @@ func TestBothProvidersOutOfCredits(t *testing.T) {
 				return
 			}
 			for _, message := range []string{PublicErrorMessage(err), PublicChatErrorMessage(err)} {
-				if !strings.Contains(message, "run out of AI credits") || !strings.Contains(message, "Once credits are added") {
+				if !strings.Contains(message, "run out of AI credits") || !strings.Contains(message, "adds credits or raises the limit") {
 					t.Errorf("message does not explain the credits: %q", message)
 				}
 				for _, wrong := range []string{"busy", "in a moment", "Please try again", "http", "openai", "billing"} {

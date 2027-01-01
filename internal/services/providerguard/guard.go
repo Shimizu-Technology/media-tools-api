@@ -203,7 +203,7 @@ func (g *Guard) admit(ctx context.Context, provider Provider) (*Permit, error) {
 		return nil, nil
 	}
 	if checkKey {
-		g.startKeyCheck(ctx, false)
+		g.startKeyCheck(ctx)
 	}
 	if permit == nil {
 		return nil, &PausedError{Provider: provider}
@@ -283,9 +283,6 @@ func (p *Permit) Done(ctx context.Context, outcome Outcome) {
 		if event == "paused" {
 			details = fmt.Sprintf("cooldown=%s next_test_at=%s", cooldowns[r.CooldownStep], r.NextTestAt.UTC().Format(time.RFC3339))
 		}
-		if p.provider == OpenRouter && event != "test_inconclusive" {
-			r.KeyCheckedAt = &now
-		}
 		return true
 	})
 	if err != nil {
@@ -296,9 +293,6 @@ func (p *Permit) Done(ctx context.Context, outcome Outcome) {
 	}
 	if event != "" {
 		logEvent(event, p.provider, "%s", details)
-	}
-	if p.provider == OpenRouter && (event == "paused" || event == "recovered") {
-		p.guard.startKeyCheck(ctx, true)
 	}
 }
 
