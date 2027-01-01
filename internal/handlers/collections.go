@@ -339,20 +339,32 @@ func (h *Handler) PostCollectionChat(c *gin.Context) {
 
 	// Every item gets an equal part of the budget, and what a short item
 	// leaves over goes to the longer ones.
+	// An answer that quietly lacks one item looks complete, so a database
+	// error fails the question before anything is charged.
+	evidenceFailed := func(item database.CollectionItemContent, err error) {
+		log.Printf("Collection evidence load failed (%s:%s): %v", item.ItemType, item.ItemID, err)
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
+			Error: "database_error", Message: "Failed to retrieve source evidence", Code: http.StatusInternalServerError,
+		})
+	}
 	passages := make([][]summary.EvidenceSegment, len(contents))
+	total := 0
 	sizes := make([]int, len(contents))
 	for i, content := range contents {
 		passages[i], err = h.chatPassages(c.Request.Context(), content.ItemType, content.ItemID, content.Title, content.Text)
 		if err != nil {
-			log.Printf("Collection evidence load failed (%s:%s): %v", content.ItemType, content.ItemID, err)
+			evidenceFailed(content, err)
+			return
 		}
 		sizes[i] = evidenceservice.Size(passages[i])
+		total += sizes[i]
 	}
 	var evidenceSegments []summary.EvidenceSegment
 	for i, budget := range shareBudget(sizes, chatEvidenceBudget) {
 		chosen, err := h.chooseEvidence(c.Request.Context(), passages[i], chatHistory, budget)
 		if err != nil {
-			log.Printf("Collection evidence search failed (%s:%s): %v", contents[i].ItemType, contents[i].ItemID, err)
+			evidenceFailed(contents[i], err)
+			return
 		}
 		evidenceSegments = append(evidenceSegments, chosen...)
 	}
@@ -367,6 +379,7 @@ func (h *Handler) PostCollectionChat(c *gin.Context) {
 		dispatchContext,
 		contextLabel,
 		evidenceSegments,
+		total > chatEvidenceBudget,
 		chatHistory,
 		req.Model,
 	)

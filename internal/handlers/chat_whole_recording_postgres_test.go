@@ -18,6 +18,9 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/jmoiron/sqlx"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/database"
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
@@ -68,6 +71,7 @@ func TestChatSeesTheWholeRecording(t *testing.T) {
 	type passage struct{ id, attributes, text string }
 	var sent []passage
 	var evidenceBytes int
+	var toldPartial bool
 	cite := ""
 	pattern := regexp.MustCompile(`(?s)<SEGMENT id="([^"]+)"([^>]*)>\n(.*?)\n</SEGMENT>`)
 	startMS := regexp.MustCompile(` start_ms="(\d+)"`)
@@ -83,6 +87,7 @@ func TestChatSeesTheWholeRecording(t *testing.T) {
 			return nil, err
 		}
 		sent, evidenceBytes = nil, len(request.Messages[1].Content)
+		toldPartial = strings.Contains(request.Messages[0].Content, "These are selected passages, not the whole source")
 		citation := ""
 		for _, match := range pattern.FindAllStringSubmatch(request.Messages[1].Content, -1) {
 			sent = append(sent, passage{match[1], match[2], match[3]})
@@ -102,6 +107,8 @@ func TestChatSeesTheWholeRecording(t *testing.T) {
 	router.POST("/audio/:id", h.PostAudioChat)
 	router.POST("/pdf/:id", h.PostPDFChat)
 	router.POST("/collection/:id", h.PostCollectionChat)
+	// ask also checks that the model is told when passages were left out. Only
+	// questions about more than the budget leave any out.
 	ask := func(t *testing.T, path, question, citing string) models.Citation {
 		t.Helper()
 		cite = citing
@@ -118,6 +125,9 @@ func TestChatSeesTheWholeRecording(t *testing.T) {
 		t.Logf("%q: %d passages, %d bytes, %s", question, len(sent), evidenceBytes, time.Since(started).Round(time.Millisecond))
 		if evidenceBytes > 240_100 {
 			t.Errorf("%q sent %d bytes of evidence", question, evidenceBytes)
+		}
+		if leftOut := evidenceBytes > 200_000; toldPartial != leftOut {
+			t.Errorf("%q: told the passages are partial = %v, want %v", question, toldPartial, leftOut)
 		}
 		return citations[0]
 	}
@@ -281,4 +291,87 @@ func TestChatSeesTheWholeRecording(t *testing.T) {
 			t.Errorf("citation = %+v, want page 250", citation)
 		}
 	})
+
+	// A collection answer that quietly lacks one recording looks complete.
+	t.Run("database error for one item of a collection", func(t *testing.T) {
+		owner := uuid.NewString()
+		_, err := db.ExecContext(ctx, `INSERT INTO users(id,email,password_hash) VALUES($1,$2,'unused')`, owner, owner+"@example.invalid")
+		must(t, err)
+		must(t, db.EnsureUsagePolicy(ctx, owner, 300, 10, "", ""))
+		large, small := recording(t, "Long.m4a", large), recording(t, "Short.m4a", filler(5, 40))
+		path := collect(t, small, large)
+		// The handler skips an item with no words, with or without an error elsewhere.
+		_, err = db.ExecContext(ctx, `WITH blank AS (INSERT INTO pdf_extractions(filename,original_name,page_count,text_content,word_count,status,api_key_id)
+			VALUES($1,'Blank.pdf',1,' ',0,'completed',$2) RETURNING id)
+			INSERT INTO collection_items(collection_id,item_type,item_id,position) SELECT $3::uuid,'pdf',id,2 FROM blank`, uuid.NewString(), keyID, strings.TrimPrefix(path, "/collection/"))
+		must(t, err)
+		for _, table := range []string{"audio_transcriptions", "pdf_extractions", "collections"} {
+			_, err := db.ExecContext(ctx, `UPDATE `+table+` SET user_id=$1 WHERE api_key_id=$2`, owner, keyID)
+			must(t, err)
+		}
+		t.Cleanup(func() {
+			for _, query := range []string{
+				`DELETE FROM transcript_chat_sessions WHERE user_id=$1`, `DELETE FROM collections WHERE user_id=$1`,
+				`DELETE FROM background_jobs WHERE resource_id IN (SELECT id FROM audio_transcriptions WHERE user_id=$1)`,
+				`DELETE FROM audio_transcriptions WHERE user_id=$1`, `DELETE FROM pdf_extractions WHERE user_id=$1`, `DELETE FROM users WHERE id=$1`,
+			} {
+				if _, err := db.ExecContext(context.Background(), query, owner); err != nil {
+					t.Errorf("clean up: %v", err)
+				}
+			}
+		})
+
+		config, err := pgx.ParseConfig(databaseURL)
+		must(t, err)
+		failing := &failingQuery{}
+		config.Tracer = failing
+		broken := &database.DB{DB: sqlx.NewDb(stdlib.OpenDB(*config), "pgx")}
+		t.Cleanup(func() { _ = broken.Close() })
+		signedIn := gin.New()
+		signedIn.Use(func(c *gin.Context) { c.Set("user", &models.User{ID: owner}) })
+		signedIn.POST("/collection/:id", (&Handler{DB: broken, Summarizer: h.Summarizer}).PostCollectionChat)
+		post := func() (int, string) {
+			recorder := httptest.NewRecorder()
+			signedIn.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"message":"Who orders the shelves?"}`)))
+			return recorder.Code, recorder.Body.String()
+		}
+		used := func() (charged, saved int) {
+			must(t, db.GetContext(ctx, &charged, `SELECT COALESCE(SUM(ai_requests),0) FROM account_monthly_usage WHERE user_id=$1`, owner))
+			must(t, db.GetContext(ctx, &saved, `SELECT count(*) FROM transcript_chat_messages m JOIN transcript_chat_sessions s ON s.id=m.session_id WHERE s.user_id=$1`, owner))
+			return charged, saved
+		}
+		for step, query := range map[string]string{"loading": "ORDER BY ordinal ASC", "matching": "WITH wanted AS"} {
+			failing.query, failing.itemID, failing.hit, sent = query, large, false, nil
+			code, body := post()
+			if charged, saved := used(); !failing.hit || code != http.StatusInternalServerError || !strings.Contains(body, `"database_error"`) ||
+				sent != nil || charged != 0 || saved != 0 {
+				t.Errorf("%s failed (hit %v): %d %s; provider got %d passages, %d charged, %d messages saved", step, failing.hit, code, body, len(sent), charged, saved)
+			}
+		}
+		failing.query = ""
+		if code, body := post(); code != http.StatusOK || !saw("Carlos will order") {
+			t.Errorf("without the error: %d %s", code, body)
+		}
+		if charged, saved := used(); charged != 1 || saved != 2 {
+			t.Errorf("without the error: %d charged, %d messages saved", charged, saved)
+		}
+	})
 }
+
+// failingQuery makes PostgreSQL calls fail for one query about one item.
+type failingQuery struct {
+	query, itemID string
+	hit           bool
+}
+
+func (f *failingQuery) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if f.query == "" || !strings.Contains(data.SQL, f.query) || !slices.Contains(data.Args, any(f.itemID)) {
+		return ctx
+	}
+	f.hit = true
+	ctx, cancel := context.WithCancel(ctx)
+	cancel()
+	return ctx
+}
+
+func (f *failingQuery) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}

@@ -3,6 +3,7 @@ package handlers
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"log"
@@ -277,9 +278,18 @@ func (h *Handler) chatPassages(ctx context.Context, itemType, itemID, title, tex
 	}
 	if len(passages) == 0 {
 		legacy := evidenceservice.ChunkText(text, 1_200)
-		if err := h.DB.EnsureLegacyMediaSegments(ctx, itemType, itemID, text, legacy, nil); err != nil {
-			log.Printf("Legacy evidence backfill failed (%s:%s): %v", itemType, itemID, err)
+		if len(legacy) == 0 {
 			return nil, nil
+		}
+		err := h.DB.EnsureLegacyMediaSegments(ctx, itemType, itemID, text, legacy, nil)
+		if errors.Is(err, sql.ErrNoRows) {
+			// The item was deleted or its text replaced since it was read, so
+			// this text is not evidence any more.
+			log.Printf("Legacy evidence backfill skipped (%s:%s): %v", itemType, itemID, err)
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
 		}
 		if passages, err = h.DB.ListMediaSegments(ctx, itemType, itemID); err != nil {
 			return nil, err
@@ -381,6 +391,7 @@ func (h *Handler) postChatResponse(c *gin.Context, target *chatTarget, req model
 	})
 
 	segments, err := h.chatPassages(c.Request.Context(), target.ItemType, target.ItemID, target.Title, target.Text)
+	partial := evidenceservice.Size(segments) > chatEvidenceBudget
 	if err == nil {
 		segments, err = h.chooseEvidence(c.Request.Context(), segments, chatHistory, chatEvidenceBudget)
 	}
@@ -402,6 +413,7 @@ func (h *Handler) postChatResponse(c *gin.Context, target *chatTarget, req model
 		dispatchContext,
 		target.ContextLabel,
 		segments,
+		partial,
 		chatHistory,
 		req.Model,
 	)

@@ -77,9 +77,11 @@ func TestSelectFindsANameThatIsAStopWord(t *testing.T) {
 	texts := slices.Repeat([]string{"they will wait"}, 100)
 	texts[70] = "Will has the keys"
 	passages := passagesOf(texts...)
-	got := ordinals(Select(passages, QuestionTerms([]string{"What does Will have?"}), nil, 3*summary.EvidenceBytes(passages[0])+20))
-	if !slices.Equal(got, []int{69, 70, 71}) {
-		t.Errorf("selected %v, want the passage about Will and its neighbors", got)
+	for _, question := range []string{"What does Will have?", "Will we open? Ask Will."} {
+		got := ordinals(Select(passages, QuestionTerms([]string{question}), nil, 3*summary.EvidenceBytes(passages[0])+20))
+		if !slices.Equal(got, []int{69, 70, 71}) {
+			t.Errorf("%q selected %v, want the passage about Will and its neighbors", question, got)
+		}
 	}
 }
 

@@ -69,7 +69,7 @@ func wordForms(word string) []string {
 // comes first, and each earlier one counts half as much as the one after it.
 func QuestionTerms(questions []string) []Term {
 	terms := []Term{}
-	seen := map[string]bool{}
+	seen := map[string]int{} // where each word is in terms
 	for age, question := range questions {
 		startsSentence := true
 		for _, field := range strings.Fields(question) {
@@ -79,19 +79,20 @@ func QuestionTerms(questions []string) []Term {
 			}
 			inSentence := !startsSentence
 			startsSentence = strings.ContainsAny(field[len(field)-1:], ".?!:")
-			if seen[word] {
+			name, _, _ := strings.Cut(strings.ReplaceAll(word, "’", "'"), "'")
+			if first, size := utf8.DecodeRuneInString(name); !inSentence || !unicode.IsUpper(first) || len(name) == size {
+				name = ""
+			}
+			if index, ok := seen[word]; ok {
+				// "Will we open? Ask Will." has the name only the second time.
+				terms[index].Name = cmp.Or(terms[index].Name, name)
 				continue
 			}
-			seen[word] = true
 			if len(terms) == maxQuestionTerms {
 				return terms
 			}
-			term := Term{Forms: wordForms(strings.ToLower(word)), Weight: 1 / float64(int(1)<<age)}
-			name, _, _ := strings.Cut(strings.ReplaceAll(word, "’", "'"), "'")
-			if first, size := utf8.DecodeRuneInString(name); inSentence && unicode.IsUpper(first) && len(name) > size {
-				term.Name = name
-			}
-			terms = append(terms, term)
+			seen[word] = len(terms)
+			terms = append(terms, Term{Forms: wordForms(strings.ToLower(word)), Weight: 1 / float64(int(1)<<age), Name: name})
 		}
 	}
 	return terms
