@@ -312,7 +312,7 @@ const (
 //   - A dropped stretch of about 10s, occasionally up to 20s, can pass
 //     when, within lostSpeechContextSeconds of it, the retry heard many
 //     more words in a sparse stretch than the earlier transcript did (not
-//     safe: counts cannot tell new words from moved ones).
+//     safe: counts cannot tell new words from moved ones; see #188).
 //   - Stored loops shorter than storedRepeatRunMin, or inside one segment,
 //     still count as speech.
 //   - Sparse speech just above minLostSpeechWordsPerSecond next to a long
