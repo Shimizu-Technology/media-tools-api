@@ -48,6 +48,7 @@ function normalizeRanges(ranges?: OmittedAudioRange[]): OmittedAudioRange[] {
       start,
       end,
       reason: range.reason?.trim() || undefined,
+      kind: range.kind,
     };
   });
 }

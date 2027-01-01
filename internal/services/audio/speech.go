@@ -2,13 +2,14 @@ package audio
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 )
 
 // SpeechKind separates what a provider heard from what we can rely on. Silence
-// means it returned no words. Uncertain means it returned words that failed
+// means it transcribed that time and returned no words. Uncertain means it returned words that failed
 // our quality checks, so the recording may hold real speech there.
 type SpeechKind string
 
@@ -195,7 +196,9 @@ func ShiftSegments(segments []TranscriptionSegment, offset float64, scope int) [
 	for i := range shifted {
 		shifted[i].Start += offset
 		shifted[i].End += offset
-		if shifted[i].Speaker != "" {
+		// Words from two speakers leave the passage without one of its own,
+		// but their labels need the scope just as much.
+		if shifted[i].Speaker != "" || slices.ContainsFunc(shifted[i].Words, func(w TranscriptionWord) bool { return w.Speaker != "" }) {
 			shifted[i].SpeakerScope = scope
 		}
 		if len(shifted[i].Words) == 0 {
@@ -208,6 +211,25 @@ func ShiftSegments(segments []TranscriptionSegment, offset float64, scope int) [
 		}
 	}
 	return shifted
+}
+
+// CapSegments keeps citations inside audio that stops at end. Whisper can give
+// the last passage of a chunk an end past the audio it was sent. It returns
+// copies. An end of zero or less means the length is unknown, so nothing changes.
+func CapSegments(segments []TranscriptionSegment, end float64) []TranscriptionSegment {
+	if end <= 0 {
+		return segments
+	}
+	capped := append([]TranscriptionSegment(nil), segments...)
+	for i := range capped {
+		capped[i].Start, capped[i].End = min(capped[i].Start, end), min(capped[i].End, end)
+		capped[i].Words = append([]TranscriptionWord(nil), capped[i].Words...)
+		for j := range capped[i].Words {
+			word := &capped[i].Words[j]
+			word.Start, word.End = min(word.Start, end), min(word.End, end)
+		}
+	}
+	return capped
 }
 
 // SpeechChunk is one chunk's usable speech on the source timeline.
@@ -245,23 +267,34 @@ func splitOverlap(a, b SpeechChunk) (SpeechChunk, SpeechChunk) {
 	// Prefer cutting right after words both chunks agree on. Earlier words come
 	// from the chunk that heard the lead-in, and later ones from the chunk whose
 	// audio does not stop mid-word.
-	leftAt, rightAt, length := sharedRun(left, right, b.Start, overlapEnd)
-	keep, skip := leftAt+length, rightAt+length
-	byTime := length == 0 || left[keep-1].measured && right[skip-1].measured
-	if length == 0 {
+	//
+	// Both cuts always fall between two provider words. A word the provider
+	// timed as a whole may span several tokens, and half of it has no time.
+	keep, skip, byTime, agreed := sharedCut(left, right, b.Start, overlapEnd)
+	if !agreed {
 		// The chunks disagree, so cut by time in the middle of the shared
 		// audio, where neither is working from a clipped edge.
+		byTime = true
 		middle := b.Start + b.Overlap/2
-		for keep = 0; keep < len(left) && left[keep].start < middle; keep++ {
+		for keep < len(left) && left[keep].start < middle {
+			keep = nextWord(left, keep)
 		}
-		for skip = 0; keep > 0 && skip < len(right) && right[skip].start < overlapEnd &&
-			right[skip].middle() <= min(left[keep-1].end, overlapEnd); skip++ {
+		for keep > 0 && skip < len(right) && right[skip].start < overlapEnd {
+			next := nextWord(right, skip)
+			if (right[skip].start+right[next-1].end)/2 > min(left[keep-1].end, overlapEnd) {
+				break
+			}
+			skip = next
 		}
 	}
 	// Words only the earlier chunk heard stay. Estimated times cannot show that
 	// the later chunk was silent, only that it has no words left.
-	for keep < len(left) && (skip == len(right) || byTime && left[keep].end <= right[skip].start) {
-		keep++
+	for keep < len(left) {
+		next := nextWord(left, keep)
+		if skip < len(right) && (!byTime || left[next-1].end > right[skip].start) {
+			break
+		}
+		keep = next
 	}
 	boundary := b.Start
 	if keep > 0 {
@@ -270,10 +303,31 @@ func splitOverlap(a, b SpeechChunk) (SpeechChunk, SpeechChunk) {
 	return keepHead(a, left, keep), keepTail(b, right, skip, boundary)
 }
 
-// sharedRun finds the longest stretch of words that both chunks place at about
-// the same time within the shared audio.
-func sharedRun(left, right []speechToken, overlapStart, overlapEnd float64) (leftAt, rightAt, length int) {
-	bestDrift := 0.0
+// nextWord returns where the provider word at tokens[at] ends. Tokens without a
+// timed word of their own are single words.
+func nextWord(tokens []speechToken, at int) int {
+	next := at + 1
+	for next < len(tokens) && insideWord(tokens, next) {
+		next++
+	}
+	return next
+}
+
+// insideWord reports whether a cut before tokens[at] would split a provider word.
+func insideWord(tokens []speechToken, at int) bool {
+	if at <= 0 || at >= len(tokens) {
+		return false
+	}
+	before, after := tokens[at-1], tokens[at]
+	return after.word >= 0 && before.word == after.word && before.segment == after.segment
+}
+
+// sharedCut finds the longest stretch of words that both chunks place at about
+// the same time within the shared audio. It returns the last point in it where
+// both chunks are between words: keep left[:keep] and right[skip:]. ByTime says
+// the providers timed the words there, so their times can be compared.
+func sharedCut(left, right []speechToken, overlapStart, overlapEnd float64) (keep, skip int, byTime, found bool) {
+	length, bestDrift := 0, 0.0
 	for i := range left {
 		for j := range right {
 			run, drift := 0, 0.0
@@ -296,12 +350,22 @@ func sharedRun(left, right []speechToken, overlapStart, overlapEnd float64) (lef
 				continue
 			}
 			// Repeated words match in several places. The closest times win.
-			if run > length || run == length && drift < bestDrift {
-				leftAt, rightAt, length, bestDrift = i, j, run, drift
+			if run < length || run == length && drift >= bestDrift {
+				continue
 			}
+			cut := run
+			for cut >= 0 && (insideWord(left, i+cut) || insideWord(right, j+cut)) {
+				cut--
+			}
+			if cut < 0 {
+				continue
+			}
+			last := max(cut, 1) - 1
+			keep, skip, length, bestDrift, found = i+cut, j+cut, run, drift, true
+			byTime = left[i+last].measured && right[j+last].measured
 		}
 	}
-	return leftAt, rightAt, length
+	return keep, skip, byTime, found
 }
 
 // speechToken is one comparable word and where it sits in its passage.
@@ -313,8 +377,6 @@ type speechToken struct {
 	start, end float64
 	measured   bool // The provider timed this word, as opposed to our estimate.
 }
-
-func (t speechToken) middle() float64 { return (t.start + t.end) / 2 }
 
 // passages returns the chunk's timed passages, or its whole text as a stand-in
 // when the provider returned no times at all.
@@ -419,13 +481,16 @@ func keepHead(chunk SpeechChunk, tokens []speechToken, keep int) SpeechChunk {
 	if next.segment == last.segment {
 		segment := &kept[last.segment]
 		segment.Text = strings.TrimSpace(segment.Text[:next.from])
-		segment.End = max(segment.Start, last.end)
-		segment.Words = filterWords(segment.Words, func(index int, word TranscriptionWord) bool {
-			if last.word >= 0 {
-				return index <= last.word
-			}
-			return word.Start < segment.End
-		})
+		end := last.end
+		if last.measured {
+			end = segment.Words[last.word].End
+			segment.Words = segment.Words[:next.word:next.word]
+		} else {
+			// The word times never lined up with the text, so nothing says
+			// which of them belong to the part that stays.
+			segment.Words = nil
+		}
+		segment.End = max(segment.Start, end)
 	}
 	chunk.Segments = kept
 	return chunk
@@ -458,25 +523,14 @@ func keepTail(chunk SpeechChunk, tokens []speechToken, skip int, boundary float6
 		}
 		segment.Start = max(segment.Start, start)
 		segment.End = max(segment.Start, segment.End)
-		segment.Words = filterWords(segment.Words, func(index int, word TranscriptionWord) bool {
-			if first.word >= 0 {
-				return index >= first.word
-			}
-			return word.End > segment.Start
-		})
+		if first.measured {
+			segment.Words = segment.Words[first.word:]
+		} else {
+			segment.Words = nil // As in keepHead.
+		}
 	}
 	chunk.Segments = kept
 	return chunk
-}
-
-func filterWords(words []TranscriptionWord, keep func(int, TranscriptionWord) bool) []TranscriptionWord {
-	var kept []TranscriptionWord
-	for index, word := range words {
-		if keep(index, word) {
-			kept = append(kept, word)
-		}
-	}
-	return kept
 }
 
 // dropWords removes whole words from either end and keeps the provider's own

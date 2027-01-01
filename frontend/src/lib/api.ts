@@ -267,6 +267,8 @@ export interface OmittedAudioRange {
   start: number;
   end: number;
   reason?: string;
+  /** Silence: no words were heard. Uncertain: words failed quality checks. Absent on older recordings. */
+  kind?: 'silence' | 'uncertain';
 }
 
 export interface TranscriptCoverage {

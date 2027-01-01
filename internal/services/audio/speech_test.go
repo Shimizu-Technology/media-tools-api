@@ -102,6 +102,10 @@ func TestSpeakersComeOnlyFromTheProviderAndStayAnonymous(t *testing.T) {
 	if first[1].SpeakerScope != 1 || second[1].SpeakerScope != 2 {
 		t.Fatalf("scopes = %d and %d, want 1 and 2", first[1].SpeakerScope, second[1].SpeakerScope)
 	}
+	// Two people share this passage, so only its words carry labels.
+	if first[0].SpeakerScope != 1 || second[0].SpeakerScope != 2 || second[0].Words[0].Speaker != "A" {
+		t.Fatalf("mixed passages = %+v and %+v, want scopes 1 and 2", first[0], second[0])
+	}
 }
 
 func TestSilenceStaysEmptyAndPassageTextIsNotLost(t *testing.T) {
@@ -112,6 +116,56 @@ func TestSilenceStaysEmptyAndPassageTextIsNotLost(t *testing.T) {
 	spoken := NormalizeResult(&TranscriptionResult{Segments: []TranscriptionSegment{{Text: " Still here.", End: 2}, {Text: "Yes.", Start: 2, End: 3}}}, nil)
 	if spoken.Text != "Still here. Yes." {
 		t.Fatalf("text = %q", spoken.Text)
+	}
+}
+
+// A 200 without a transcription is a failed request, not a quiet recording.
+func TestAnswerWithoutTranscriptionIsAnError(t *testing.T) {
+	for _, body := range []string{
+		`{}`, `null`, `{"status":"queued"}`, `{"text":null,"duration":60}`, `{"duration":60,"segments":[],"words":[]}`,
+		`{"segments":[{}]}`, `{"words":[{"word":" "}]}`,
+	} {
+		transcriber, ctx := answerWith(t, body)
+		if got, err := transcriber.Transcribe(ctx, strings.NewReader("synthetic"), "a.mp3"); err == nil {
+			t.Errorf("%s was accepted as %+v", body, got)
+		}
+		if got, err := NewWhisperAdapter(transcriber).TranscribeForYouTube(ctx, strings.NewReader("synthetic"), "a.mp3"); err == nil {
+			t.Errorf("%s was accepted for a video as %+v", body, got)
+		}
+	}
+	for body, want := range map[string]string{
+		`{"text":""}`: "",
+		`{"text":"","duration":60,"segments":[]}`:         "",
+		`{"segments":[{"text":"Hi.","start":0,"end":1}]}`: "Hi.",
+		`{"words":[{"word":"Hi.","start":0,"end":1}]}`:    "Hi.",
+	} {
+		transcriber, ctx := answerWith(t, body)
+		if got, err := transcriber.Transcribe(ctx, strings.NewReader("synthetic"), "a.mp3"); err != nil || got.Text != want {
+			t.Errorf("%s: result = %+v, err = %v, want text %q", body, got, err, want)
+		}
+	}
+}
+
+func TestCapKeepsCitationsInsideTheAudio(t *testing.T) {
+	saved := []TranscriptionSegment{
+		{Text: "a", Start: 100, End: 110},
+		{Text: "b", Start: 117, End: 131, Words: []TranscriptionWord{{Word: "b", Start: 118, End: 130}}},
+		{Text: "c", Start: 125, End: 131},
+	}
+	got := CapSegments(saved, 120)
+	want := []TranscriptionSegment{
+		{Text: "a", Start: 100, End: 110},
+		{Text: "b", Start: 117, End: 120, Words: []TranscriptionWord{{Word: "b", Start: 118, End: 120}}},
+		{Text: "c", Start: 120, End: 120},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v\nwant %+v", got, want)
+	}
+	if saved[1].End != 131 || saved[1].Words[0].End != 130 {
+		t.Fatalf("the saved result was modified: %+v", saved[1])
+	}
+	if got := CapSegments(saved, 0); !reflect.DeepEqual(got, saved) {
+		t.Fatalf("an unknown length changed the times: %+v", got)
 	}
 }
 
@@ -295,13 +349,101 @@ func TestOverlapBoundaryCases(t *testing.T) {
 			timedChunk(0, 0, 2, word("今日は", 7, 7.9), word("会議", 8.2, 8.8)),
 			timedChunk(1, 8, 2, word("会議", 8.2, 8.8), word("です。", 10.1, 10.6)),
 		}, "今日は会議 です。"},
+		{"heard differently inside one timed word", []SpeechChunk{
+			timedChunk(0, 0, 2, word("今日は", 7, 7.9), word("会計", 8.2, 8.8)),
+			timedChunk(1, 8, 2, word("会議", 8.2, 8.8), word("です。", 10.1, 10.6)),
+		}, "今日は 会議 です。"},
+		{"agreement ends inside a longer timed word", []SpeechChunk{
+			timedChunk(0, 0, 2, word("今日", 7, 7.9), word("会", 8.1, 8.3), word("計は", 8.3, 8.9)),
+			timedChunk(1, 8, 2, word("会", 8.1, 8.3), word("計画", 8.3, 8.9), word("です。", 10.1, 10.6)),
+		}, "今日会 計画 です。"},
+		{"agreement only inside one long timed word", []SpeechChunk{
+			timedChunk(0, 0, 2, word("今日", 7, 7.9), word("大会計", 8.1, 8.8)),
+			timedChunk(1, 8, 2, word("国会議", 8.1, 8.8), word("です。", 10.1, 10.6)),
+		}, "今日大会計 です。"},
+		{"one timed word beside estimated text", []SpeechChunk{
+			{Index: 0, Duration: 10, Text: "今日会議", Segments: []TranscriptionSegment{{Text: "今日会議", Start: 8, End: 9.6}}},
+			timedChunk(1, 8, 2, word("今", 8, 8.4), word("日会計", 8.4, 9.6), word("です。", 10.1, 10.6)),
+		}, "今 日会計です。"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			text, passages, _ := joined(RemoveOverlap(test.chunks))
+			text, passages, segments := joined(RemoveOverlap(test.chunks))
 			if text != test.want || passages != test.want {
 				t.Fatalf("text %q, cited %q, want %q", text, passages, test.want)
 			}
+			wordsMatchTheirPassage(t, segments)
 		})
+	}
+}
+
+// wordsMatchTheirPassage checks that a passage's timed words spell its text and
+// stay within its times. A passage without word times has nothing to compare.
+func wordsMatchTheirPassage(t *testing.T, segments []TranscriptionSegment) {
+	t.Helper()
+	for i, segment := range segments {
+		if len(segment.Words) == 0 {
+			continue
+		}
+		texts := make([]string, 0, len(segment.Words))
+		for _, word := range segment.Words {
+			texts = append(texts, word.Word)
+			if word.Start < segment.Start || word.End > segment.End {
+				t.Fatalf("passage %d covers %v-%v, but its word %+v does not fit", i, segment.Start, segment.End, word)
+			}
+		}
+		if got := joinSpeech(texts); got != segment.Text {
+			t.Fatalf("passage %d reads %q, but its timed words spell %q", i, segment.Text, got)
+		}
+	}
+}
+
+// Timed words of several characters, some of them misheard by one of the two
+// chunks. No cut may leave half a word, and with no mistakes nothing is lost.
+func TestOverlapNeverSplitsTimedWords(t *testing.T) {
+	random := rand.New(rand.NewSource(157))
+	characters := []rune("今日会議計画国大学生東京")
+	pick := func(n int) string {
+		word := make([]rune, n)
+		for i := range word {
+			word[i] = characters[random.Intn(len(characters))]
+		}
+		return string(word)
+	}
+	for round := range 400 {
+		script := make([]string, 60)
+		for i := range script {
+			script[i] = pick(1 + random.Intn(3))
+		}
+		misheard := append([]string(nil), script...)
+		if round%2 == 1 {
+			for i := range misheard {
+				if random.Intn(3) == 0 {
+					misheard[i] = pick(1 + random.Intn(3))
+				}
+			}
+		}
+		text, passages, segments := joined(RemoveOverlap([]SpeechChunk{heard(script, 0, 0, 14, 4, 0, true), heard(misheard, 1, 10, 14, 4, 0.05, true)}))
+		wordsMatchTheirPassage(t, segments)
+		text, passages = strings.ReplaceAll(text, " ", ""), strings.ReplaceAll(passages, " ", "")
+		if text != passages {
+			t.Fatalf("round %d: text %q, cited %q", round, text, passages)
+		}
+		if want := strings.Join(script, ""); round%2 == 0 && text != want {
+			t.Fatalf("round %d: text %q, want %q", round, text, want)
+		}
+	}
+}
+
+// When the provider's words do not spell the passage, a cut passage cannot say
+// which word times still belong to it, so it keeps none.
+func TestCutPassageDropsWordTimesItCannotPlace(t *testing.T) {
+	stray := []TranscriptionWord{{Word: "something", Start: 0, End: 5}, {Word: "else", Start: 5, End: 10}}
+	out := RemoveOverlap([]SpeechChunk{
+		{Index: 0, Duration: 10, Text: "one two three four", Segments: []TranscriptionSegment{{Text: "one two three four", End: 10, Words: stray}}},
+		{Index: 1, Start: 5, Duration: 10, Overlap: 5, Text: "three four five six", Segments: []TranscriptionSegment{{Text: "three four five six", Start: 5, End: 15, Words: stray}}},
+	})
+	if out[0].Text != "one two three four" || out[1].Text != "five six" || len(out[0].Segments[0].Words) != 2 || out[1].Segments[0].Words != nil {
+		t.Fatalf("out = %+v", out)
 	}
 }
 

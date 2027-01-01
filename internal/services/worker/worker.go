@@ -1965,7 +1965,9 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 		transcriptText = cleanedText
 		language = result.Language
 		duration = result.Duration
-		transcriptionSegments = append(transcriptionSegments, cleanedSegments...)
+		// Headers can understate a recording's length. The provider decoded all
+		// of it, so the longer of the two cannot cut off real citations.
+		transcriptionSegments = audio.CapSegments(cleanedSegments, max(sourceDuration, result.Duration))
 	} else {
 		currentStage = "provider"
 		languageCounts := map[string]int{}
@@ -2372,6 +2374,13 @@ func (p *Pool) transcribeChunksWithLeaseAndTimings(
 	if len(paths) == 0 {
 		return nil, chunkTimingStats{}, nil
 	}
+	if sourceDuration < fingerprint.Preprocessing.ChunkStart(len(paths)-1)-1 {
+		// The recording cannot end before its last chunk starts, so this length
+		// is wrong or unknown. Chunk lengths still bound the times. The second
+		// of slack is for encoder padding, which can add a tiny extra chunk
+		// right where the recording ends.
+		sourceDuration = 0
+	}
 	concurrency := min(max(1, p.chunkConcurrency), len(paths))
 	chunkCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -2423,9 +2432,10 @@ func (p *Pool) transcribeChunksWithLeaseAndTimings(
 						providerCalls.Add(1)
 						providerNanos.Add(d.Nanoseconds())
 					})
-					// An incomplete fingerprint has no key. Saving the chunk would
-					// leave a row nothing could ever prove compatible.
-					if key := fingerprint.CheckpointKey(hash); err == nil && p.db != nil && key != "" {
+					// An incomplete fingerprint has no key, and an unexpected model
+					// has no proof. Either way, saving the chunk would leave a row
+					// that could never be reused.
+					if key := fingerprint.CheckpointKey(hash); err == nil && p.db != nil && key != "" && fingerprint.AcceptsModel(result.Model) {
 						writeStart := time.Now()
 						encoded, encodeErr := audio.EncodeCheckpoint(fingerprint, hash, result)
 						if encodeErr != nil {
@@ -2457,13 +2467,18 @@ func (p *Pool) transcribeChunksWithLeaseAndTimings(
 					log.Printf("🧹 Audio job %s removed %d repeated Whisper segment(s) from chunk %d/%d", audioID, removedSegments, index+1, len(paths))
 				}
 				chunkStart := fingerprint.Preprocessing.ChunkStart(index)
-				chunkEnd := chunkStart + result.Duration
-				if sourceDuration > 0 && chunkEnd > sourceDuration {
-					chunkEnd = sourceDuration
+				// The audio we sent sets the limit, whatever the provider says.
+				chunkLimit := chunkStart + float64(fingerprint.Preprocessing.ChunkSeconds)
+				if sourceDuration > 0 {
+					chunkLimit = max(chunkStart, min(chunkLimit, sourceDuration))
+				}
+				chunkEnd := chunkLimit
+				if result.Duration > 0 {
+					chunkEnd = min(chunkLimit, chunkStart+result.Duration)
 				}
 				chunkResult := chunkTranscription{
-					Index: index, Start: chunkStart, Text: cleanedText, Language: result.Language,
-					Duration: result.Duration, Segments: audio.ShiftSegments(cleanedSegments, chunkStart, index+1),
+					Index: index, Start: chunkStart, Text: cleanedText, Language: result.Language, Duration: chunkEnd - chunkStart,
+					Segments: audio.CapSegments(audio.ShiftSegments(cleanedSegments, chunkStart, index+1), chunkLimit),
 				}
 				if qualityErr != nil {
 					chunkResult.Omitted = &omittedAudioRange{

@@ -55,7 +55,7 @@ func TestCompletedChunkResumesWithoutProviderCall(t *testing.T) {
 	}
 	for attempt := 0; attempt < 2; attempt++ {
 		p := NewPool(1, 1, db, nil, nil)
-		p.SetAudioTranscriber(audio.NewTranscriberWithOptions("fake-key", audio.TranscriberOptions{Model: "fixture-speech"}))
+		p.SetAudioTranscriber(audio.NewTranscriberWithOptions("fake-key", audio.TranscriberOptions{Model: "fixture-speech", AcceptedModels: []string{""}}))
 		lease, err := claimFixtureAudio(ctx, db, id)
 		if err != nil {
 			t.Fatal(err)
@@ -189,7 +189,7 @@ func TestSiblingFailureKeepsSuccessfulCheckpoint(t *testing.T) {
 	p := NewPool(1, 1, db, nil, nil)
 	defer p.Stop()
 	p.SetTranscriptionConcurrency(2, 2)
-	p.SetAudioTranscriber(audio.NewTranscriberWithOptions("fixture", audio.TranscriberOptions{Model: "fixture-speech"}))
+	p.SetAudioTranscriber(audio.NewTranscriberWithOptions("fixture", audio.TranscriberOptions{Model: "fixture-speech", AcceptedModels: []string{""}}))
 	paths := []string{filepath.Join(t.TempDir(), "first.mp3"), filepath.Join(t.TempDir(), "next.mp3")}
 	for _, path := range paths {
 		if err := os.WriteFile(path, []byte(filepath.Base(path)), 0600); err != nil {

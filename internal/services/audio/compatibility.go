@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"reflect"
+	"slices"
 )
 
 // fingerprintVersion covers the meaning of the fingerprint and of the saved
@@ -31,14 +33,14 @@ type Preprocessing struct {
 // Fingerprint names everything that produced a speech result. Paid work is
 // reused only when every field equals the current attempt's.
 //
-// Go Pattern: every field is a plain value, so two fingerprints compare with
-// ==. A field added later joins the comparison without anyone remembering to
-// extend an Equal method.
+// A field added here joins the comparison by itself, because sameFingerprint
+// compares the whole JSON form instead of naming fields one by one.
 type Fingerprint struct {
 	Version        int           `json:"version"`
 	Source         string        `json:"source"` // SHA-256 of the original recording.
 	Endpoint       string        `json:"endpoint"`
-	Model          string        `json:"model"`
+	Model          string        `json:"model"`           // The model we asked for.
+	AcceptedModels string        `json:"accepted_models"` // JSON list. See TranscriberOptions.AcceptedModels.
 	Language       string        `json:"language"`
 	Prompt         string        `json:"prompt"` // SHA-256, so operator prompt text is not copied into rows.
 	Temperature    string        `json:"temperature"`
@@ -48,8 +50,10 @@ type Fingerprint struct {
 }
 
 // Fingerprint describes a result this transcriber would produce from the given
-// source and preparation. It reads the same fields and constants the request
-// is built from, so the two cannot drift apart.
+// source and preparation. It reads the same settings the request is built
+// from, but nothing in the code links the two lists. When the request gains a
+// field, add it here too; TestFingerprintCoversEveryRequestField fails until
+// that is done.
 func (t *Transcriber) Fingerprint(sourceSHA256 string, prep Preprocessing) Fingerprint {
 	if t == nil {
 		return Fingerprint{} // Incomplete, so nothing is reused.
@@ -65,6 +69,7 @@ func (t *Transcriber) Fingerprint(sourceSHA256 string, prep Preprocessing) Finge
 		Source:         sourceSHA256,
 		Endpoint:       transcriptionEndpoint,
 		Model:          t.model,
+		AcceptedModels: encodeAcceptedModels(t.acceptedModels),
 		Language:       language,
 		Prompt:         fmt.Sprintf("%x", sha256.Sum256([]byte(t.prompt))),
 		Temperature:    transcriptionTemperature,
@@ -74,12 +79,30 @@ func (t *Transcriber) Fingerprint(sourceSHA256 string, prep Preprocessing) Finge
 	}
 }
 
-// Complete reports whether every part is known. Two unknowns are equal to ==,
-// but that does not make them the same thing.
+// encodeAcceptedModels returns "" for an empty list, which leaves the
+// fingerprint incomplete: nothing can show which model ran on that route.
+func encodeAcceptedModels(names []string) string {
+	if len(names) == 0 {
+		return ""
+	}
+	encoded, _ := json.Marshal(names) // Marshaling strings cannot fail.
+	return string(encoded)
+}
+
+// AcceptsModel reports whether an answer came from the intended model. The
+// reported name is "" when the answer did not name one. Names must match
+// exactly: a prefix would also accept a later version of the same alias.
+func (f Fingerprint) AcceptsModel(reported string) bool {
+	var names []string
+	return json.Unmarshal([]byte(f.AcceptedModels), &names) == nil && slices.Contains(names, reported)
+}
+
+// Complete reports whether every part is known. Two unknowns look equal, but
+// that does not make them the same thing.
 func (f Fingerprint) Complete() bool {
 	p := f.Preprocessing
 	return f.Version == fingerprintVersion && f.Source != "" && f.Endpoint != "" && f.Model != "" &&
-		f.Language != "" && f.Prompt != "" && f.Temperature != "" && f.ResponseFormat != "" &&
+		f.AcceptedModels != "" && f.Language != "" && f.Prompt != "" && f.Temperature != "" && f.ResponseFormat != "" &&
 		f.Alignment != "" && p.Codec != "" && p.Bitrate != "" && p.SampleRate > 0 &&
 		p.Channels > 0 && p.ChunkSeconds > 0 && p.OverlapSeconds >= 0
 }
@@ -121,21 +144,32 @@ func DecodeCheckpoint(raw []byte, want Fingerprint, contentHash string) (*Transc
 	// this one cannot compare.
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	var saved checkpoint
+	var saved struct {
+		checkpoint
+		Fingerprint json.RawMessage `json:"fingerprint"` // Raw, because sameFingerprint needs to see what is missing.
+	}
 	if dec.Decode(&saved) != nil {
 		return nil, false
 	}
 	if _, err := dec.Token(); err != io.EOF {
 		return nil, false
 	}
-	if !want.Complete() || contentHash == "" || saved.Fingerprint != want ||
-		saved.ContentHash != contentHash || saved.Result == nil {
-		return nil, false
-	}
-	// Some providers answer with the model that actually ran. If it is not the
-	// one requested, the request no longer says what produced the words.
-	if reported := saved.Result.Model; reported != "" && reported != want.Model {
+	if !want.Complete() || contentHash == "" || !sameFingerprint(saved.Fingerprint, want) ||
+		saved.ContentHash != contentHash || saved.Result == nil || !want.AcceptsModel(saved.Result.Model) {
 		return nil, false
 	}
 	return saved.Result, true
+}
+
+// sameFingerprint compares the saved JSON itself. Decoding into a struct first
+// would turn a missing or null field into that type's zero value, and zero is a
+// real setting for overlap_seconds.
+func sameFingerprint(raw json.RawMessage, want Fingerprint) bool {
+	encoded, err := json.Marshal(want)
+	if err != nil {
+		return false
+	}
+	var saved, expected any
+	return json.Unmarshal(raw, &saved) == nil && json.Unmarshal(encoded, &expected) == nil &&
+		reflect.DeepEqual(saved, expected)
 }

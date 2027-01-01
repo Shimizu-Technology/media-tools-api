@@ -94,6 +94,9 @@ func speechPool(t *testing.T, db *database.DB, opts audio.TranscriberOptions) *P
 	if opts.Model == "" {
 		opts.Model = "fixture-speech"
 	}
+	if opts.AcceptedModels == nil {
+		opts.AcceptedModels = []string{""} // The fixture models never change.
+	}
 	p := NewPool(1, 1, db, nil, nil)
 	t.Cleanup(p.Stop)
 	p.SetTranscriptionConcurrency(1, 1)
@@ -142,6 +145,7 @@ func TestChunkIsRedoneWhenAnythingThatProducedItChanged(t *testing.T) {
 	}{
 		{name: "source", change: func(f *audio.Fingerprint) { f.Source = "another recording" }},
 		{name: "model", opts: audio.TranscriberOptions{Model: "fixture-speech-2"}},
+		{name: "accepted model names", opts: audio.TranscriberOptions{AcceptedModels: []string{"", "fixture-speech-2026-12-01"}}},
 		{name: "alignment", change: func(f *audio.Fingerprint) { f.Alignment = "fixture-forced-alignment" }},
 		{name: "bitrate", change: func(f *audio.Fingerprint) { f.Preprocessing.Bitrate = "96k" }},
 		{name: "sample rate", change: func(f *audio.Fingerprint) { f.Preprocessing.SampleRate = 24000 }},
@@ -177,6 +181,100 @@ func TestChunkIsRedoneWhenAnythingThatProducedItChanged(t *testing.T) {
 			}
 		}
 	})
+}
+
+// An answer that does not show the intended model ran is used once and never
+// saved. An alias may repoint between attempts, and the key would not change.
+func TestAnswerFromAnUnknownModelIsNotResumed(t *testing.T) {
+	db := backfillDB(t)
+	ctx := context.Background()
+	for _, test := range []struct {
+		name     string
+		accepted []string
+		reported string
+		calls    int
+	}{
+		{"alias names an accepted version", []string{"fixture-speech-2026-12-01"}, "fixture-speech-2026-12-01", 1},
+		{"alias names another version", []string{"fixture-speech-2026-12-01"}, "fixture-speech-2027-03-01", 2},
+		{"alias does not say", []string{"fixture-speech-2026-12-01"}, "", 2},
+		{"no accepted names", []string{}, "fixture-speech", 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			id := pendingAudio(t, db)
+			paths := chunkFiles(t, "one chunk")
+			fake := useFakeSpeech(t, func(int, *http.Request, []byte) (int, string) {
+				return 200, fmt.Sprintf(`{"text":"We can begin.","duration":60,"model":%q}`, test.reported)
+			})
+			for range 2 {
+				p := speechPool(t, db, audio.TranscriberOptions{AcceptedModels: test.accepted})
+				lease, err := claimFixtureAudio(ctx, db, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				results, _, err := p.transcribeChunksWithLeaseAndTimings(ctx, lease, id, "s.mp3", paths, fixtureFingerprint(p, 60), 60)
+				if err != nil || results[0].Text != "We can begin." {
+					t.Fatalf("results=%+v err=%v", results, err)
+				}
+				if err := db.ExpireBackgroundJobLeaseWithLease(ctx, lease); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var saved int
+			if err := db.Get(&saved, `SELECT count(*) FROM audio_chunk_checkpoints WHERE audio_id=$1`, id); err != nil {
+				t.Fatal(err)
+			}
+			if fake.calls() != test.calls || saved != 2-test.calls {
+				t.Fatalf("calls=%d saved=%d, want %d calls and %d saved", fake.calls(), saved, test.calls, 2-test.calls)
+			}
+		})
+	}
+}
+
+// A 200 that holds no transcription fails its chunk. Saving it would turn a
+// provider hiccup into silence that every retry repeats.
+func TestEmptyAnswerFailsTheChunkAndIsNotSaved(t *testing.T) {
+	db := backfillDB(t)
+	ctx := context.Background()
+	id := pendingAudio(t, db)
+	paths := chunkFiles(t, "chunk one", "chunk two")
+	p := speechPool(t, db, audio.TranscriberOptions{})
+	attempt := func() ([]chunkTranscription, chunkTimingStats, error) {
+		t.Helper()
+		lease, err := claimFixtureAudio(ctx, db, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		results, stats, err := p.transcribeChunksWithLeaseAndTimings(ctx, lease, id, "s.mp3", paths, fixtureFingerprint(p, 60), 110)
+		if expireErr := db.ExpireBackgroundJobLeaseWithLease(ctx, lease); expireErr != nil {
+			t.Fatal(expireErr)
+		}
+		return results, stats, err
+	}
+	fake := useFakeSpeech(t, nil)
+	for i, body := range []string{`{}`, `{"status":"queued"}`} {
+		fake.answer = func(_ int, _ *http.Request, upload []byte) (int, string) {
+			if bytes.Contains(upload, []byte("chunk two")) {
+				return 200, body
+			}
+			return 200, speechAnswer("We can begin.")
+		}
+		results, stats, err := attempt()
+		if err == nil || results != nil || isRetryableError(err) || stats.checkpointWrites != 1-i || stats.checkpointHits != i {
+			t.Fatalf("%s: results=%+v stats=%+v err=%v, want only chunk one saved", body, results, stats, err)
+		}
+	}
+	// The provider did transcribe this one and heard nothing. It left out the
+	// duration, so the gap runs to the end of the recording.
+	fake.answer = func(int, *http.Request, []byte) (int, string) { return 200, `{"text":""}` }
+	for wantCalls := 1; wantCalls >= 0; wantCalls-- {
+		results, stats, err := attempt()
+		if err != nil || stats.providerCalls != wantCalls {
+			t.Fatalf("stats=%+v err=%v, want %d calls", stats, err, wantCalls)
+		}
+		if gap := results[1].Omitted; gap == nil || gap.Start != 60 || gap.End != 110 || gap.Kind != audio.SpeechSilence {
+			t.Fatalf("gap = %+v, want silence from 60 to 110", gap)
+		}
+	}
 }
 
 // Workers before this change saved a bare result under the bare content hash.
@@ -303,6 +401,59 @@ func TestRestartBetweenChunksResumesOnlyFinishedWork(t *testing.T) {
 	}
 }
 
+// The saved row keeps what kind of gap each one is, and citations stay inside
+// the recording even when the provider's last passage runs past it.
+func TestSavedRecordingKeepsGapKindsAndBoundedCitations(t *testing.T) {
+	db := backfillDB(t)
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg required")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	id := pendingAudio(t, db)
+	path := filepath.Join(t.TempDir(), "synthetic.wav")
+	if out, err := exec.Command("ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+		"sine=frequency=330:sample_rate=16000:duration=230", path).CombinedOutput(); err != nil {
+		t.Fatalf("generate recording: %v %s", err, out)
+	}
+	uncertain := `{"text":"a b c","duration":60,"segments":[{"text":"a","compression_ratio":9},{"text":"b","compression_ratio":9},{"text":"c","compression_ratio":9}]}`
+	answers := []string{
+		`{"text":"We opened the meeting.","duration":60,"segments":[{"text":"We opened the meeting.","start":57,"end":71}]}`,
+		`{"text":"","duration":60,"segments":[]}`,
+		uncertain,
+		`{"text":"We agreed on dates.","duration":60,"segments":[{"text":"We agreed on dates.","start":45,"end":71}]}`,
+	}
+	useFakeSpeech(t, func(call int, _ *http.Request, _ []byte) (int, string) { return 200, answers[call-1] })
+	pool := speechPool(t, db, audio.TranscriberOptions{})
+	pool.audioTempRoot = t.TempDir()
+	payload, _ := json.Marshal(AudioPayload{AudioID: id, TempFilePath: path, OriginalName: "Synthetic.wav"})
+	var job models.BackgroundJob
+	if err := db.GetContext(ctx, &job, `UPDATE background_jobs SET status='running',attempts=1,locked_by=$2,locked_at=NOW(),
+		lease_expires_at=clock_timestamp()+interval '5 minutes',lease_token=gen_random_uuid(),payload=$3::jsonb
+		WHERE resource_id=$1 AND job_type='audio_transcription' AND status='queued' RETURNING *`, id, pool.instanceID, string(payload)); err != nil {
+		t.Fatal(err)
+	}
+	pool.runClaimedJob(0, &job)
+
+	got, err := db.GetAudioTranscription(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ranges := models.ParseOmittedAudioRanges(got.OmittedRanges)
+	if got.Status != "completed" || len(ranges) != 2 ||
+		ranges[0].Kind != "silence" || ranges[0].Start != 60 || ranges[0].End != 120 ||
+		ranges[1].Kind != "uncertain" || ranges[1].Start != 120 || ranges[1].End != 180 {
+		t.Fatalf("status=%q error=%q saved gaps=%s", got.Status, got.ErrorMessage, got.OmittedRanges)
+	}
+	var times []string
+	if err := db.SelectContext(ctx, &times, `SELECT start_ms||'-'||end_ms FROM media_segments WHERE item_id=$1 ORDER BY ordinal`, id); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(times) != "[57000-60000 225000-230000]" {
+		t.Fatalf("citations = %v, want each inside its chunk", times)
+	}
+}
+
 // The whole worker path, with real preparation of a generated recording: a
 // failed attempt stays failed, a retry pays only for what is missing, and a
 // change of model or source starts over.
@@ -413,5 +564,39 @@ func TestRetryOfAPreparedRecordingResumesCompatibleChunks(t *testing.T) {
 				t.Fatalf("citations start at %v, want times in the whole recording", starts)
 			}
 		})
+	}
+}
+
+// A recording sent in one request has no chunk to bound its citations, so they
+// stop where the recording does.
+func TestUnchunkedCitationsStayInsideTheRecording(t *testing.T) {
+	db := backfillDB(t)
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		t.Skip("ffprobe required")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	id := pendingAudio(t, db)
+	path := filepath.Join(t.TempDir(), "synthetic.wav")
+	writeSyntheticWAV(t, path) // One second.
+	useFakeSpeech(t, func(int, *http.Request, []byte) (int, string) {
+		return 200, `{"text":"We can begin.","duration":1,"segments":[{"text":"We can begin.","start":0.5,"end":11}]}`
+	})
+	pool := speechPool(t, db, audio.TranscriberOptions{})
+	pool.audioTempRoot = t.TempDir()
+	payload, _ := json.Marshal(AudioPayload{AudioID: id, TempFilePath: path, OriginalName: "Synthetic.wav"})
+	var job models.BackgroundJob
+	if err := db.GetContext(ctx, &job, `UPDATE background_jobs SET status='running',attempts=1,locked_by=$2,locked_at=NOW(),
+		lease_expires_at=clock_timestamp()+interval '5 minutes',lease_token=gen_random_uuid(),payload=$3::jsonb
+		WHERE resource_id=$1 AND job_type='audio_transcription' AND status='queued' RETURNING *`, id, pool.instanceID, string(payload)); err != nil {
+		t.Fatal(err)
+	}
+	pool.runClaimedJob(0, &job)
+	var times string
+	if err := db.GetContext(ctx, &times, `SELECT start_ms||'-'||end_ms FROM media_segments WHERE item_id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	if times != "500-1000" {
+		t.Fatalf("citation = %s, want it to end with the recording", times)
 	}
 }
