@@ -94,6 +94,10 @@ func toneRecording(t *testing.T, seconds int, pauses string) string {
 	return path
 }
 
+func execFFmpeg(t *testing.T, args ...string) ([]byte, error) {
+	return exec.CommandContext(t.Context(), "ffmpeg", append([]string{"-v", "error"}, args...)...).CombinedOutput()
+}
+
 // splitToFiles writes every piece at once, which the server never does.
 func splitToFiles(t *testing.T, path string) []Piece {
 	t.Helper()
@@ -176,6 +180,18 @@ func TestForcedCutsKeepEverySample(t *testing.T) {
 	if want := pcm(path); !bytes.Equal(joined, want) {
 		t.Fatalf("the pieces hold %d bytes of sound, the recording %d, or the sound differs", len(joined), len(want))
 	}
+
+	// Audio cut from the middle is the same too, from its first sample on.
+	for _, start := range []float64{0.05, 14.7, 22.05, 29.4} {
+		span := Piece{Path: filepath.Join(t.TempDir(), "span.wav"), Source: path, Start: start, End: start + 5}
+		if err := cutSpan(t.Context(), span); err != nil {
+			t.Fatal(err)
+		}
+		from := int(math.Round(start*16000)) * 2
+		if !bytes.Equal(pcm(span.Path), joined[from:from+5*32000]) {
+			t.Errorf("the sound from %.2f seconds on is not the recording's", start)
+		}
+	}
 }
 
 // The video is silent from 13 to 39 seconds and has sound around that.
@@ -220,9 +236,9 @@ func TestVideoShowsWhereWordsMayBeMissing(t *testing.T) {
 		t.Errorf("invented words: %s", got)
 	}
 	// Without any words the transcript still shows the parts that have sound.
-	// Each of those is asked twice.
-	if got, calls := video(func(int) string { return "" }); got != "0-15 "+unclearAudio+"|38-52 "+unclearAudio || calls != 6 {
-		t.Errorf("no words: %q after %d requests, want 6", got, calls)
+	// No piece is asked about again, because there is no speech next to it.
+	if got, calls := video(func(int) string { return "" }); got != "0-15 "+unclearAudio+"|38-52 "+unclearAudio || calls != 4 {
+		t.Errorf("no words: %q after %d requests, want 4", got, calls)
 	}
 	// A silent video stays empty, as with whisper-1. But if words came back, we
 	// may have missed very quiet speech, so leaving them out must show.
@@ -270,12 +286,10 @@ func TestOnlyPiecesInUseAreOnDisk(t *testing.T) {
 	}
 }
 
-func TestBlankAnswerIsAskedOnceMoreAndThenReported(t *testing.T) {
+func TestBlankAnswerIsReported(t *testing.T) {
 	pieces := []Piece{{Path: "a", End: 6, Sound: SoundHeard}, {Path: "b", Start: 6, End: 12, Sound: SoundHeard}, {Path: "c", Start: 12, End: 18, Sound: SoundSilent}}
-	calls := map[string]int{}
 	got, gaps, err := TranscribePieces(t.Context(), pieces, 1, func(_ context.Context, piece Piece) (*TranscriptionResult, error) {
-		calls[piece.Path]++
-		if piece.Path == "a" && calls["a"] == 2 {
+		if piece.Path == "a" {
 			return &TranscriptionResult{Text: "Found."}, nil
 		}
 		return &TranscriptionResult{}, nil
@@ -283,8 +297,8 @@ func TestBlankAnswerIsAskedOnceMoreAndThenReported(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Text != "Found." || fmt.Sprint(calls) != "map[a:2 b:2 c:1]" || len(gaps) != 1 || gaps[0].Start != 6 || gaps[0].End != 12 {
-		t.Fatalf("text %q, calls %v, gaps %+v", got.Text, calls, gaps)
+	if got.Text != "Found." || len(gaps) != 1 || gaps[0].Start != 6 || gaps[0].End != 12 {
+		t.Fatalf("text %q, gaps %+v", got.Text, gaps)
 	}
 	showGaps(got, gaps)
 	if got.Text != "Found. "+unclearAudio {

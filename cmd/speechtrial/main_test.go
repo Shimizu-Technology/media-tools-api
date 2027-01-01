@@ -26,6 +26,7 @@ type fakeOpenAI struct {
 	mu      sync.Mutex
 	status  int // Answer the first request with this error.
 	sent    map[string]int
+	words   func(call int) string          // The answers of gpt-transcribe, if it is set.
 	names   string                         // One answer claims to come from this model.
 	namedBy string                         // It answers a request for this model.
 	adds    map[string]string              // Extra words in every answer, by model.
@@ -56,6 +57,9 @@ func (f *fakeOpenAI) RoundTrip(r *http.Request) (*http.Response, error) {
 			name = f.names
 		}
 		answer = fmt.Sprintf(`{"text":"hafa adai","model":%q}`, name)
+	}
+	if f.words != nil && model == "gpt-transcribe" {
+		answer = fmt.Sprintf(`{"text":%q}`, f.words(f.sent[model]))
 	}
 	status := http.StatusOK
 	if f.status != 0 {
@@ -238,6 +242,36 @@ func TestTrialRecordsAndScoresBothModels(t *testing.T) {
 
 	if _, err := trial.run(); err != nil || len(trial.fake.sent) != 0 {
 		t.Errorf("a second run sent %v, error %v; finished answers must not be paid for twice", trial.fake.sent, err)
+	}
+}
+
+// The wider request about a blank piece is paid for like any other.
+func TestTheWiderRequestCountsTowardTheCap(t *testing.T) {
+	trial := newTrial(t).mustPlan("1")
+	trial.fake.words = func(call int) string {
+		if call == 1 {
+			return "" // One of the pieces of the first recording.
+		}
+		return "hafa adai yan maolek"
+	}
+	if _, err := trial.run(); err != nil {
+		t.Fatal(err)
+	}
+	requests, settled, longest := 0, int64(0), int64(0)
+	for _, reservation := range trial.ledger().Reservations {
+		if strings.HasPrefix(reservation.OpID, "gpt-transcribe.A1.") {
+			requests++
+			settled += reservation.ActualMicro
+			longest = max(longest, reservation.ActualMicro)
+		}
+	}
+	// The first recording lasts 74 seconds. At $0.0045 a minute, a second costs 75.
+	if all := trial.fake.sent["gpt-transcribe"]; requests != all-1 || settled < (74+19)*75 || settled > (74+29+10)*75 || longest <= 15*75 {
+		t.Errorf("%d of %d requests on record, %d settled, the largest %d; want one wider request on top of the pieces", requests, all, settled, longest)
+	}
+	data, err := os.ReadFile(filepath.Join(trial.pack, "recorded", "gpt-transcribe", "A1", "r1-a1.json"))
+	if err != nil || !strings.Contains(string(data), fmt.Sprintf(`"cost_micro_usd": %d,`, settled)) {
+		t.Errorf("the result has another cost than the %d on record: %v %.300s", settled, err, data)
 	}
 }
 

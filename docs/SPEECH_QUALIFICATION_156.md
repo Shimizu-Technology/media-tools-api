@@ -212,8 +212,8 @@ stop the replay before scoring.
 `cmd/speechtrial` runs the OpenAI comparison through the server's own code. It
 implements item 2 below. Nothing has been sent with it. Step 1 uses the generated
 pack: 9 recordings, 10.8 minutes, sent 3 times to each model. That costs about
-$0.35 at list prices, and a few cents more if noisy pieces are sent twice. Once
-the owner has approved it:
+$0.35 at list prices, and a few cents more if blank pieces need a wider request.
+Those count toward the cap too. Once the owner has approved it:
 
 ```bash
 OUT="$(mktemp -d)/speech156-pack"

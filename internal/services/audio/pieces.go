@@ -61,6 +61,10 @@ type Piece struct {
 	Source     string
 	Start, End float64
 	Sound      Sound
+
+	// Set by SplitAtPauses for RecoverBlanks: the mean energy, and the quietest
+	// moments 5 to 7 seconds before the end and after the start.
+	level, tailStart, headEnd float64
 }
 
 // Sound says whether we heard anything in a piece ourselves. The model gives no
@@ -84,14 +88,13 @@ func (p Piece) Problem(result *TranscriptionResult) string {
 	return ""
 }
 
-// Ask sends a piece, and sends it once more if the answer is blank although the
-// piece is not silent.
-func (p Piece) Ask(send func() (*TranscriptionResult, error)) (*TranscriptionResult, error) {
-	result, err := send()
-	if err == nil && p.Sound == SoundHeard && isBlank(result) {
-		return send()
+// LatestEnd limits the citations of a piece. Words that RecoverBlanks found can
+// reach into the next piece.
+func (p Piece) LatestEnd() float64 {
+	if p.Sound == SoundNotMeasured {
+		return p.End
 	}
-	return result, err
+	return p.End + maxContextSeconds
 }
 
 func isBlank(result *TranscriptionResult) bool {
@@ -123,6 +126,18 @@ func SplitAtPauses(ctx context.Context, path string) ([]Piece, error) {
 		if slices.Max(levels[from:to]) > soundLevel {
 			pieces[i].Sound = SoundHeard
 		}
+		for _, level := range levels[from:to] {
+			pieces[i].level += level / float64(to-from)
+		}
+		// A piece that is too short to cut is used whole.
+		const shortest, longest, half = int(minContextSeconds / levelSeconds), int(maxContextSeconds / levelSeconds), quietWindowLevels / 2
+		pieces[i].tailStart, pieces[i].headEnd = pieces[i].Start, pieces[i].End
+		if first, last := max(from+half, to-longest), to-shortest; first <= last {
+			pieces[i].tailStart = float64(quietest(levels, first, last)) * levelSeconds
+		}
+		if first, last := from+shortest, min(to-half, from+longest); first <= last {
+			pieces[i].headEnd = float64(quietest(levels, first, last)) * levelSeconds
+		}
 	}
 	return pieces, nil
 }
@@ -153,19 +168,28 @@ type Cutter struct {
 	pcm    io.Reader
 }
 
-// NewCutter returns nil for pieces that are files already. A nil Cutter does
-// nothing.
+// NewCutter starts at the first piece. It returns nil for pieces that are files
+// already. A nil Cutter does nothing.
 func NewCutter(ctx context.Context, pieces []Piece) (*Cutter, error) {
 	if len(pieces) == 0 || pieces[0].Source == "" {
 		return nil, nil
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	cmd, pcm, err := decode(ctx, pieces[0].Source)
+	// An MP3 decoder fades in over about 0.1 seconds after a seek. So start one
+	// second early, and skip that.
+	from := max(0, pieces[0].Start-1)
+	cmd, pcm, err := decode(ctx, pieces[0].Source, from)
 	if err != nil {
 		cancel()
 		return nil, err
 	}
-	return &Cutter{cancel: cancel, cmd: cmd, pcm: pcm}, nil
+	c := &Cutter{cancel: cancel, cmd: cmd, pcm: pcm}
+	skip := 2 * levelSamples * int64(math.Round((pieces[0].Start-from)/levelSeconds))
+	if _, err := io.CopyN(io.Discard, pcm, skip); err != nil {
+		c.Close()
+		return nil, fmt.Errorf("the recording ended before %.2f seconds: %w", pieces[0].Start, err)
+	}
+	return c, nil
 }
 
 // Cut writes the next piece. Discard it after use.
@@ -208,10 +232,15 @@ func (p Piece) Discard() {
 	}
 }
 
-// decode starts ffmpeg and returns the sound as 16-bit samples, 16,000 a second.
-func decode(ctx context.Context, path string) (*exec.Cmd, io.Reader, error) {
-	cmd := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-v", "error", "-i", path,
-		"-map", "0:a:0", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1")
+// decode starts ffmpeg and returns the sound from start on, as 16-bit samples,
+// 16,000 a second.
+func decode(ctx context.Context, path string, start float64) (*exec.Cmd, io.Reader, error) {
+	args := []string{"-nostdin", "-v", "error"}
+	if start > 0 { // Even seeking to zero changes the first samples.
+		args = append(args, "-ss", fmt.Sprintf("%.2f", start))
+	}
+	cmd := exec.CommandContext(ctx, "ffmpeg", append(args, "-i", path,
+		"-map", "0:a:0", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1")...)
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, nil, err
@@ -225,7 +254,7 @@ func decode(ctx context.Context, path string) (*exec.Cmd, io.Reader, error) {
 // loudness decodes the recording and returns the energy of each 50 ms step.
 // Only the levels stay in memory, about 600 KB for an hour.
 func loudness(ctx context.Context, path string) ([]float64, error) {
-	cmd, pipe, err := decode(ctx, path)
+	cmd, pipe, err := decode(ctx, path, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -262,22 +291,27 @@ func quietCuts(levels []float64) []float64 {
 	const shortest, longest = int(minPieceSeconds / levelSeconds), int(MaxPieceSeconds / levelSeconds)
 	var cuts []float64
 	for start := 0; len(levels)-start > longest; {
-		best, quietest := 0, math.Inf(1)
 		// The last piece needs the minimum length as well. OpenAI refuses
 		// clips that are almost empty.
-		for middle := start + shortest; middle <= min(start+longest, len(levels)-shortest); middle++ {
-			sum := 0.0
-			for _, level := range levels[middle-quietWindowLevels/2 : middle+quietWindowLevels/2] {
-				sum += level
-			}
-			if sum <= quietest { // On a tie the longer piece wins.
-				best, quietest = middle, sum
-			}
-		}
-		cuts = append(cuts, float64(best)*levelSeconds)
-		start = best
+		start = quietest(levels, start+shortest, min(start+longest, len(levels)-shortest))
+		cuts = append(cuts, float64(start)*levelSeconds)
 	}
 	return cuts
+}
+
+// quietest returns the middle of the quietest 0.3 seconds from first to last.
+func quietest(levels []float64, first, last int) int {
+	best, lowest := 0, math.Inf(1)
+	for middle := first; middle <= last; middle++ {
+		sum := 0.0
+		for _, level := range levels[middle-quietWindowLevels/2 : middle+quietWindowLevels/2] {
+			sum += level
+		}
+		if sum <= lowest { // On a tie the last one wins, which makes longer pieces.
+			best, lowest = middle, sum
+		}
+	}
+	return best
 }
 
 // SpanWholePiece gives text that came back without times the times of the piece
@@ -313,10 +347,11 @@ type Gap struct {
 	Reason     string
 }
 
-// TranscribePieces sends each piece with send and joins the answers on the
-// recording's own timeline. One failed piece fails the whole recording, because
-// a transcript with a hole in it would look complete. Words from a piece with a
-// Problem are left out and returned as a gap.
+// TranscribePieces sends each piece with send, then the wider requests of
+// RecoverBlanks, and joins the answers on the recording's own timeline. One
+// failed request fails the whole recording, because a transcript with a hole in
+// it would look complete. Words from a piece with a Problem are left out and
+// returned as a gap.
 func TranscribePieces(ctx context.Context, pieces []Piece, concurrency int, send func(context.Context, Piece) (*TranscriptionResult, error)) (*TranscriptionResult, []Gap, error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
@@ -345,7 +380,7 @@ func TranscribePieces(ctx context.Context, pieces []Piece, concurrency int, send
 			defer wg.Done()
 			defer func() { <-slots }()
 			defer piece.Discard()
-			result, err := piece.Ask(func() (*TranscriptionResult, error) { return send(ctx, piece) })
+			result, err := send(ctx, piece)
 			if err != nil {
 				cancel(err) // Only the first cause is kept, so siblings cannot hide it.
 				return
@@ -354,6 +389,23 @@ func TranscribePieces(ctx context.Context, pieces []Piece, concurrency int, send
 		}()
 	}
 	wg.Wait()
+	if err := context.Cause(ctx); err != nil {
+		return nil, nil, err
+	}
+	answers := slices.Clone(results)
+	for i := range answers {
+		if pieces[i].Sound == SoundSilent {
+			answers[i] = nil
+		}
+	}
+	RecoverBlanks(ctx, pieces, answers, concurrency, send, func(i int, result *TranscriptionResult, err error) bool {
+		if err != nil {
+			cancel(err)
+			return false
+		}
+		results[i] = result
+		return true
+	})
 	if err := context.Cause(ctx); err != nil {
 		return nil, nil, err
 	}
@@ -366,7 +418,7 @@ func TranscribePieces(ctx context.Context, pieces []Piece, concurrency int, send
 			gaps = append(gaps, Gap{Start: pieces[i].Start, End: pieces[i].End, Reason: problem})
 			result = &TranscriptionResult{Model: result.Model}
 		}
-		joined.Segments = append(joined.Segments, CapSegments(ShiftSegments(result.Segments, pieces[i].Start, i+1), pieces[i].End)...)
+		joined.Segments = append(joined.Segments, CapSegments(ShiftSegments(result.Segments, pieces[i].Start, i+1), pieces[i].LatestEnd())...)
 		joined.Duration = pieces[i].End
 		if joined.Model == "" {
 			joined.Model = result.Model

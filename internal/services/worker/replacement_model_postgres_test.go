@@ -17,6 +17,8 @@ import (
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/audio"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/diagnostics"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/providerguard"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/providerguard/guardtest"
 )
 
 // A recording that whisper-1 had half finished is retried after the switch, and
@@ -160,13 +162,13 @@ func TestReplacementNeverHidesMissingOrInventedWords(t *testing.T) {
 	generateAudio(t.Context(), t, source, "sine=frequency=330:sample_rate=16000:duration=39,volume=0:enable='between(t,12,27)'", "-b:a", "64k")
 	_, id := ownedAudio(t.Context(), t, db, "memo.mp3")
 	// One request at a time keeps the pieces in order: sound, silence, sound.
-	// The first piece stays blank, so it is asked twice.
-	answers := []string{"", "", "Thank you for watching.", distinctWords(0, 20)}
+	// The first piece has no words next to it, so it is asked about once.
+	answers := []string{"", "Thank you for watching.", distinctWords(0, 20)}
 	fake := useFakeSpeech(t, func(call int, _ *http.Request, _ []byte) (int, string) {
 		return 200, fmt.Sprintf(`{"text":%q}`, answers[min(call, len(answers))-1])
 	})
 	got := runRecordingWith(t, db, id, source, audio.TranscriberOptions{Model: audio.GPTTranscribe}, nil)
-	if got.Status != "completed" || got.TranscriptText != distinctWords(0, 20) || fake.calls() != 4 {
+	if got.Status != "completed" || got.TranscriptText != distinctWords(0, 20) || fake.calls() != 3 {
 		t.Fatalf("status=%q text=%q calls=%d error=%q", got.Status, got.TranscriptText, fake.calls(), got.ErrorMessage)
 	}
 	var gaps []omittedAudioRange
@@ -193,19 +195,99 @@ func TestRetryAsksAgainAboutABlankPiece(t *testing.T) {
 	generateAudio(t.Context(), t, source, "sine=frequency=330:sample_rate=16000:duration=8", "-b:a", "64k")
 	user, id := ownedAudio(t.Context(), t, db, "memo.mp3")
 	fake := useFakeSpeech(t, func(call int, _ *http.Request, _ []byte) (int, string) {
-		if call <= 2 {
+		if call == 1 {
 			return 200, `{"text":""}`
 		}
 		return 200, `{"text":"Call the office tomorrow."}`
 	})
 	opts := audio.TranscriberOptions{Model: audio.GPTTranscribe}
 	// "failed" also means that the job is not queued again by itself.
-	if got := runRecordingWith(t, db, id, source, opts, nil); got.Status != "failed" || fake.calls() != 2 {
-		t.Fatalf("blank: status=%q after %d requests, want 2 and a stop", got.Status, fake.calls())
+	if got := runRecordingWith(t, db, id, source, opts, nil); got.Status != "failed" || fake.calls() != 1 {
+		t.Fatalf("blank: status=%q after %d requests, want 1 and a stop", got.Status, fake.calls())
 	}
 	retryRecording(t, db, user, id)
-	if got := runRecordingWith(t, db, id, source, opts, nil); got.TranscriptText != "Call the office tomorrow." || fake.calls() != 3 {
+	if got := runRecordingWith(t, db, id, source, opts, nil); got.TranscriptText != "Call the office tomorrow." || fake.calls() != 2 {
 		t.Fatalf("retry: status=%q text=%q after %d requests", got.Status, got.TranscriptText, fake.calls())
+	}
+}
+
+// The 2nd, 4th and 6th of seven pieces come back blank. The wider request gives
+// the words of the 2nd and nothing for the 4th, and then the credit runs out. The
+// next attempt must have the words of the 2nd without paying for them again, and
+// must ask about the other two again.
+func TestRecoveredWordsSurviveARestart(t *testing.T) {
+	db := backfillDB(t)
+	source := filepath.Join(t.TempDir(), "meeting.mp3")
+	generateAudio(t.Context(), t, source, "sine=frequency=330:sample_rate=16000:duration=91,volume=0:enable='lt(mod(t,13),0.8)'", "-b:a", "64k")
+	user, id := ownedAudio(t.Context(), t, db, "meeting.mp3")
+	text := func(words string) (int, string) { return 200, fmt.Sprintf(`{"text":%q}`, words) }
+	// A wider answer has the end of one neighbour and the start of the next.
+	wide := func(piece int, lost string) (int, string) {
+		return text(distinctWords(piece*40-24, 4) + " " + lost + " " + distinctWords(piece*40+40, 4))
+	}
+	fake := useFakeSpeech(t, nil)
+	opts := audio.TranscriberOptions{Model: audio.GPTTranscribe}
+	guard := providerguard.New(guardtest.NewStore(), map[providerguard.Provider]string{providerguard.OpenAI: "synthetic-key"})
+	attempt := func(guard *providerguard.Guard, answers ...func() (int, string)) *models.AudioTranscription {
+		t.Helper()
+		before := fake.calls()
+		fake.mu.Lock()
+		fake.answer = func(call int, _ *http.Request, _ []byte) (int, string) {
+			if call -= before; call <= len(answers) {
+				return answers[call-1]()
+			}
+			return 400, `{"error":{"message":"unexpected request"}}`
+		}
+		fake.mu.Unlock()
+		got := runRecordingWith(t, db, id, source, opts, guard)
+		if calls := fake.calls() - before; calls != len(answers) {
+			t.Fatalf("%d requests, want %d (status %q, %q)", calls, len(answers), got.Status, got.ErrorMessage)
+		}
+		return got
+	}
+	piece := func(i int) func() (int, string) { // Pieces count from 0 here.
+		return func() (int, string) { return text(distinctWords(i*40, 20)) }
+	}
+	blank := func() (int, string) { return text("") }
+	back := func(piece int, lost string) func() (int, string) {
+		return func() (int, string) { return wide(piece, lost) }
+	}
+	noCredit := func() (int, string) {
+		return 429, `{"error":{"type":"insufficient_quota","code":"credit_balance_exhausted"}}`
+	}
+
+	got := attempt(guard, piece(0), blank, piece(2), blank, piece(4), blank, piece(6), back(1, "We lost this."), blank, noCredit)
+	if got.Status != "failed" {
+		t.Fatalf("out of credit: status=%q", got.Status)
+	}
+	// The guard saw that answer, so it lets nothing out now.
+	retryRecording(t, db, user, id)
+	if got = attempt(guard); got.Status != "failed" {
+		t.Fatalf("paused: status=%q", got.Status)
+	}
+	retryRecording(t, db, user, id)
+	got = attempt(nil, blank, blank, back(3, "And this."), blank)
+	want := distinctWords(0, 20) + " We lost this. " + distinctWords(80, 20) + " And this. " + distinctWords(160, 20) + " " + distinctWords(240, 20)
+	if words := strings.Join(strings.Fields(got.TranscriptText), " "); got.Status != "completed" || words != want {
+		t.Fatalf("status=%q text=%q", got.Status, words)
+	}
+	var gaps []omittedAudioRange
+	if err := json.Unmarshal(got.OmittedRanges, &gaps); err != nil || len(gaps) != 1 || gaps[0].Kind != audio.SpeechUncertain || gaps[0].Start < 64 || gaps[0].End > 79 {
+		t.Fatalf("gaps = %s, want the 6th piece", got.OmittedRanges)
+	}
+	var spans []struct {
+		Start int64 `db:"start_ms"`
+		End   int64 `db:"end_ms"`
+	}
+	if err := db.SelectContext(t.Context(), &spans, `SELECT start_ms,end_ms FROM media_segments WHERE item_id=$1 ORDER BY ordinal`, id); err != nil || len(spans) != 6 {
+		t.Fatalf("citations = %+v, %v", spans, err)
+	}
+	// The recovered words may be anywhere in the 5 to 7 seconds on either side.
+	for _, i := range []int{1, 3} {
+		early, late := spans[i-1].End-spans[i].Start, spans[i].End-spans[i+1].Start
+		if early < 4900 || early > 7100 || late < 4900 || late > 7100 {
+			t.Errorf("citation %d is %+v between %+v and %+v", i, spans[i], spans[i-1], spans[i+1])
+		}
 	}
 }
 

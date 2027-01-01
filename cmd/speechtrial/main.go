@@ -562,39 +562,49 @@ func transcribe(ctx context.Context, gate *benchmark.Gate, candidate *benchmark.
 	// The server does not measure its requests, so this time does not count.
 	measuring := time.Now()
 	price := *candidate.Steps[0].Pricing.PerAudioMinuteMicroUSD
-	cost, uploads := int64(0), map[string]upload{}
+	var cost atomic.Int64
+	uploads := map[string]upload{}
 	cutter, err := audio.NewCutter(ctx, pieces)
 	if err != nil {
 		return nil, err
 	}
 	defer cutter.Close()
-	for i, piece := range pieces {
-		pieces[i].Source = "" // It is in memory now, so it is not cut again below.
-		u := upload{Piece: piece}
+	load := func(ctx context.Context, piece audio.Piece) (u upload, err error) {
+		u.Piece = piece
+		if u.data, err = os.ReadFile(piece.Path); err != nil {
+			return u, err
+		}
+		u.seconds, err = measure(ctx, u.data)
+		cost.Add(requestCost(u.seconds, price))
+		return u, err
+	}
+	for _, piece := range pieces {
 		if err := cutter.Cut(piece); err != nil {
 			return nil, err
 		}
-		if u.data, err = os.ReadFile(piece.Path); err != nil {
+		if uploads[piece.Path], err = load(ctx, piece); err != nil {
 			return nil, err
 		}
-		if u.seconds, err = measure(ctx, u.data); err != nil {
-			return nil, err
-		}
-		uploads[piece.Path] = u
-		cost += requestCost(u.seconds, price)
 	}
 	started = started.Add(time.Since(measuring))
 
 	// A recording that is sent again needs request names of its own. The
 	// spending record has grown since the last time, so its length is unique.
-	// The counter tells a piece that is asked about twice apart.
+	// The counter tells its requests apart.
 	status, err := gate.Ledger.Status(ctx)
 	if err != nil {
 		return nil, err
 	}
 	var asked atomic.Int64
 	result, gaps, err := audio.TranscribePieces(ctx, pieces, pieceConcurrency, func(ctx context.Context, piece audio.Piece) (*audio.TranscriptionResult, error) {
-		return send(ctx, gate, transcriber, uploads[piece.Path], price, benchmark.DispatchRequest{
+		u, ok := uploads[piece.Path]
+		if !ok { // The wider request about a blank piece.
+			var err error
+			if u, err = load(ctx, piece); err != nil {
+				return nil, err
+			}
+		}
+		return send(ctx, gate, transcriber, u, price, benchmark.DispatchRequest{
 			Candidate: candidate.ID, Step: stepName, Sample: sample.Code,
 			OpID: fmt.Sprintf("%s.%s.r%d.n%d.%d", candidate.ID, sample.Code, repeat, status.Records, asked.Add(1)),
 		})
@@ -602,9 +612,9 @@ func transcribe(ctx context.Context, gate *benchmark.Gate, candidate *benchmark.
 	if err != nil {
 		return nil, err
 	}
-	elapsed := time.Since(started).Milliseconds()
+	elapsed, total := time.Since(started).Milliseconds(), cost.Load()
 	output := &benchmark.AttemptOutput{
-		Status: benchmark.AttemptCompleted, ElapsedMs: &elapsed, CostMicroUSD: &cost,
+		Status: benchmark.AttemptCompleted, ElapsedMs: &elapsed, CostMicroUSD: &total,
 		ActualModel: result.Model, ActualVersion: result.Model, // Blank if the answers do not say.
 	}
 	for _, segment := range result.Segments {
