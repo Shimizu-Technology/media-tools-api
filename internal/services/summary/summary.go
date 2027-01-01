@@ -145,6 +145,32 @@ func (s *Service) deferOpenRouterAfterPaymentFailure() {
 	s.providerStateMu.Unlock()
 }
 
+func (s *Service) resumeOpenRouter() {
+	s.providerStateMu.Lock()
+	s.openRouterRetryAt = time.Time{}
+	s.providerStateMu.Unlock()
+}
+
+// fallbackStillUsable reports whether the fallback answered or failed in a way
+// that should pass, such as a rate limit. A rejected key, exhausted credits or
+// a refused model will fail the next request too.
+func fallbackStillUsable(err error) bool {
+	if err == nil {
+		return true
+	}
+	var transportErr *ProviderTransportError
+	if errors.As(err, &transportErr) {
+		return true
+	}
+	var providerErr *ProviderError
+	if !errors.As(err, &providerErr) || providerErr.OutOfCredits() {
+		return false
+	}
+	return providerErr.StatusCode == http.StatusRequestTimeout ||
+		providerErr.StatusCode == http.StatusTooManyRequests ||
+		providerErr.StatusCode >= http.StatusInternalServerError
+}
+
 func shouldFallbackToOpenAI(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false

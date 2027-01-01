@@ -383,7 +383,13 @@ func (s *Service) sendJSONCompletion(
 	reqBody chatRequest,
 ) (completion completionResult, status int, responseBody []byte, err error) {
 	if s.useDirectRoute() {
-		return s.sendOpenAICompletion(ctx, reqBody)
+		completion, status, responseBody, err = s.sendOpenAICompletion(ctx, reqBody)
+		if IsOutOfCredits(err) {
+			// Nothing is left on this route, so stop skipping OpenRouter. If
+			// credits were added there, the next attempt can use them.
+			s.resumeOpenRouter()
+		}
+		return completion, status, responseBody, err
 	}
 
 	completion, status, responseBody, err = s.sendProviderCompletion(
@@ -418,16 +424,14 @@ func (s *Service) sendJSONCompletion(
 	}
 	if IsOutOfCredits(fallbackErr) {
 		// Say "out of credits" only when both accounts are. An outage of a
-		// funded primary is still worth retrying. Do not skip the primary next
-		// time either: credits may be added to it before then.
+		// funded primary is still worth retrying.
 		if !IsOutOfCredits(err) {
 			return completion, status, responseBody, err
 		}
-		return fallback, code, body, fallbackErr
 	}
-	// A refused fallback must not redirect subsequent retries to the
-	// very route that just expired.
-	if fallbackStatus == http.StatusPaymentRequired {
+	// Send later requests straight to the fallback only if it can serve them.
+	// Otherwise credits added to OpenRouter would go unused until the skip ends.
+	if fallbackStatus == http.StatusPaymentRequired && fallbackStillUsable(fallbackErr) {
 		s.deferOpenRouterAfterPaymentFailure()
 	}
 	return fallback, code, body, fallbackErr

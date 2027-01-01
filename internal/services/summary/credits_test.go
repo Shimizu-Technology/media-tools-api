@@ -94,3 +94,54 @@ func TestBothProvidersOutOfCredits(t *testing.T) {
 		})
 	}
 }
+
+// After OpenRouter reports no credits, later requests go straight to OpenAI for
+// five minutes. That must end as soon as OpenAI cannot serve them (#155).
+func TestOpenRouterIsSkippedOnlyWhileOpenAICanAnswer(t *testing.T) {
+	const noCredits = `{"error":{"type":"insufficient_quota","code":"credit_balance_exhausted"}}`
+	type step struct {
+		openRouter, openAI int // Status each provider answers with.
+		body               string
+		asked              string
+	}
+	const both, direct, primary = "openrouter.ai,api.openai.com", "api.openai.com", "openrouter.ai"
+	for name, steps := range map[string][]step{
+		"OpenAI runs out during the skip, then OpenRouter is topped up": {
+			{402, 200, "", both}, {402, 429, noCredits, direct}, {200, 429, noCredits, primary},
+		},
+		"OpenAI works":                   {{402, 200, "", both}, {200, 200, "", direct}},
+		"OpenAI is busy":                 {{402, 429, "{}", both}, {200, 200, "", direct}},
+		"OpenAI is down":                 {{402, 503, "{}", both}, {200, 200, "", direct}},
+		"a busy OpenAI keeps the skip":   {{402, 200, "", both}, {200, 429, "{}", direct}, {200, 200, "", direct}},
+		"OpenAI rejects the key":         {{402, 401, "{}", both}, {200, 401, "{}", primary}},
+		"OpenAI refuses the key's scope": {{402, 403, "{}", both}, {200, 403, "{}", primary}},
+		"OpenAI is empty too":            {{402, 429, noCredits, both}, {200, 429, noCredits, primary}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			service := New("fixture-key", "fixture/primary").WithOpenAIFallback("fixture-key", "fixture-fallback")
+			var now step
+			var hosts []string
+			service.httpClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				hosts = append(hosts, r.URL.Hostname())
+				status, body := now.openRouter, "{}"
+				if r.URL.Hostname() == "api.openai.com" {
+					status, body = now.openAI, now.body
+				}
+				if status == 200 {
+					body = `{"choices":[{"message":{"content":"ok"}}]}`
+				}
+				return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+			})}
+			for i, next := range steps {
+				now, hosts = next, nil
+				_, _, _, err := service.sendJSONCompletion(context.Background(), chatRequest{Model: "fixture/primary"})
+				if got := strings.Join(hosts, ","); got != next.asked {
+					t.Fatalf("request %d asked %q, want %q (err %v)", i+1, got, next.asked, err)
+				}
+			}
+			if last := steps[len(steps)-1]; last.asked == primary && service.shouldBypassOpenRouter() {
+				t.Fatal("a working OpenRouter is still skipped")
+			}
+		})
+	}
+}
