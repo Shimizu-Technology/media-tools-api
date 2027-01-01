@@ -30,6 +30,7 @@ import (
 	"github.com/Shimizu-Technology/media-tools-api/internal/middleware"
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/diagnostics"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/storage"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/worker"
 )
 
@@ -82,7 +83,7 @@ const maxAudioSize = 2 << 30
 // Leave room for them while still bounding the complete request body.
 const maxAudioRequestSize = maxAudioSize + (1 << 20)
 
-// A presigned URL is intentionally short-lived, but iOS may finish a background
+// A presigned URL lasts hours, not days, but iOS may finish a background
 // transfer while the app remains suspended. Keep the authenticated completion
 // session long enough for the app to be relaunched and finalize that accepted
 // object without uploading the recording a second time.
@@ -377,7 +378,7 @@ func (h *Handler) PresignAudioUpload(c *gin.Context) {
 		"object_key":            objectKey,
 		"stored_name":           storedFilename,
 		"upload_id":             session.ID,
-		"expires_in":            "60m",
+		"expires_in":            fmt.Sprintf("%dm", int(h.AudioStorage.UploadURLExpiry().Minutes())),
 		"completion_expires_in": "7d",
 	})
 }
@@ -448,6 +449,20 @@ func (h *Handler) CompleteAudioUpload(c *gin.Context) {
 			return
 		}
 
+		// An expired session can still have made an item. A client whose reply was
+		// lost may ask days later, and a refusal would make it send the file again.
+		existing, findErr := h.DB.GetAudioTranscriptionByS3KeyForActor(
+			c.Request.Context(), req.ObjectKey, actor.UserID, actor.APIKeyID,
+		)
+		if findErr == nil {
+			c.JSON(http.StatusAccepted, existing)
+			return
+		}
+		if !errors.Is(findErr, sql.ErrNoRows) {
+			c.JSON(http.StatusServiceUnavailable, models.ErrorResponse{Error: "database_unavailable", Message: "Please try again shortly", Code: http.StatusServiceUnavailable})
+			return
+		}
+
 		c.JSON(http.StatusForbidden, models.ErrorResponse{
 			Error:   "forbidden",
 			Message: "Upload session not found, expired, or not owned by you",
@@ -475,7 +490,17 @@ func (h *Handler) CompleteAudioUpload(c *gin.Context) {
 	}
 
 	objectInfo, err := h.AudioStorage.HeadObject(c.Request.Context(), req.ObjectKey)
+	if errors.Is(err, storage.ErrObjectNotFound) {
+		// The only answer that tells a client to send the file again.
+		c.JSON(http.StatusNotFound, models.ErrorResponse{
+			Error:   "upload_not_found",
+			Message: "The uploaded file is not in storage. Send it again.",
+			Code:    http.StatusNotFound,
+		})
+		return
+	}
 	if err != nil {
+		log.Printf("⚠️  Could not verify upload %s: %v", req.ObjectKey, err)
 		c.JSON(http.StatusBadGateway, models.ErrorResponse{
 			Error:   "storage_error",
 			Message: "Uploaded object could not be verified",

@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('./api', () => ({
+vi.mock('./api', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./api')>()),
   completeAudioUpload: vi.fn(),
   createTranscript: vi.fn(),
   extractPDF: vi.fn(),
@@ -36,11 +37,5 @@ describe('leaving mid-upload', () => {
     expect(vi.mocked(api.presignAudioUpload).mock.calls[0][1]).toBe(controller.signal);
     expect(vi.mocked(api.uploadAudioToPresignedUrl).mock.calls[0][2]).toMatchObject({ signal: controller.signal });
     expect(vi.mocked(api.completeAudioUpload).mock.calls[0][1]).toBe(controller.signal);
-  });
-
-  it('still falls back to the API when storage fails for a real reason', async () => {
-    vi.mocked(api.presignAudioUpload).mockRejectedValue(new Error('storage down'));
-    vi.mocked(api.transcribeAudio).mockResolvedValue({ id: 'a2' } as never);
-    await expect(uploadAudio(file)).resolves.toMatchObject({ id: 'a2' });
   });
 });

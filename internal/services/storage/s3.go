@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,7 +18,38 @@ import (
 
 const (
 	s3Service = "s3"
+
+	// uploadURLExpiry is how long a client may start, or restart, one upload.
+	//
+	// S3 checks the expiry when a request begins, so a transfer already under way
+	// is not cut off. What fails is a restart: when a phone loses its connection,
+	// iOS sends the same file to the same link again, and a large recording on a
+	// slow network can need that hours after the link was made. Six hours covers
+	// the 2 GB limit at about 0.8 Mbps.
+	//
+	// It is not longer because the link writes to the recording's final object
+	// until it expires, even after the recording is accepted or deleted, and
+	// because account deletion waits this long before its last storage sweep.
+	uploadURLExpiry = 6 * time.Hour
+
+	// temporaryCredentialUploadURLExpiry applies when requests are signed with an
+	// AWS session token. Such a link stops working when the token does, and the
+	// token's remaining life is unknown here, so do not promise six hours.
+	temporaryCredentialUploadURLExpiry = time.Hour
+
+	// responseHeaderTimeout limits how long S3 may take to start answering once it
+	// has the whole request. It does not limit how long a body takes to arrive.
+	responseHeaderTimeout = time.Minute
+
+	// controlRequestTimeout covers requests that carry no recording data.
+	controlRequestTimeout = 2 * time.Minute
 )
+
+// ErrObjectNotFound means S3 answered that the object does not exist. Clients send
+// a recording again because of it, so nothing less certain may be reported as it.
+// In particular, S3 answers 403 for a missing object when the credentials may not
+// list the bucket, and a 403 can also mean the object is there but unreadable.
+var ErrObjectNotFound = errors.New("object not found")
 
 type S3 struct {
 	accessKey  string
@@ -47,21 +79,40 @@ func NewS3(accessKey, secretKey, sessionTok, region, bucket, prefix string, expi
 		bucket:     bucket,
 		prefix:     strings.Trim(prefix, "/"),
 		expiry:     time.Duration(expiryMinutes) * time.Minute,
-		client:     &http.Client{Timeout: 2 * time.Minute},
+		client:     &http.Client{Transport: newTransport()},
 	}
+}
+
+// newTransport keeps Go's default connection and TLS handshake timeouts and adds
+// one for the response headers. http.Client.Timeout would also count the time
+// spent reading the body, which fails every large recording on a slow link, so
+// callers that move whole recordings bound them with their own context instead.
+func newTransport() http.RoundTripper {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		// Tests replace the default transport with a fake.
+		return http.DefaultTransport
+	}
+	transport := base.Clone()
+	transport.ResponseHeaderTimeout = responseHeaderTimeout
+	return transport
 }
 
 func (s *S3) IsConfigured() bool {
 	return s != nil && s.accessKey != "" && s.secretKey != "" && s.region != "" && s.bucket != ""
 }
 
-// PresignedURLExpiry is the longest window in which a previously issued PUT
-// URL can still create an object after an account deletion request.
-func (s *S3) PresignedURLExpiry() time.Duration {
+// UploadURLExpiry is how long a presigned PUT URL works. It is also the longest
+// window in which a previously issued URL can still create an object after an
+// account deletion request. Playback links have their own, shorter setting.
+func (s *S3) UploadURLExpiry() time.Duration {
 	if s == nil {
 		return 0
 	}
-	return s.expiry
+	if s.sessionTok != "" {
+		return temporaryCredentialUploadURLExpiry
+	}
+	return uploadURLExpiry
 }
 
 func (s *S3) BuildKey(filename string) string {
@@ -139,6 +190,8 @@ func (s *S3) DownloadFile(ctx context.Context, key, localPath string) error {
 }
 
 func (s *S3) HeadObject(ctx context.Context, key string) (*ObjectInfo, error) {
+	ctx, cancel := context.WithTimeout(ctx, controlRequestTimeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, s.objectURL(key), nil)
 	if err != nil {
 		return nil, fmt.Errorf("create head request: %w", err)
@@ -152,6 +205,9 @@ func (s *S3) HeadObject(ctx context.Context, key string) (*ObjectInfo, error) {
 		return nil, fmt.Errorf("head request failed: %w", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, ErrObjectNotFound
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("head failed: status %d", resp.StatusCode)
 	}
@@ -162,6 +218,8 @@ func (s *S3) HeadObject(ctx context.Context, key string) (*ObjectInfo, error) {
 }
 
 func (s *S3) DeleteObject(ctx context.Context, key string) error {
+	ctx, cancel := context.WithTimeout(ctx, controlRequestTimeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, s.objectURL(key), nil)
 	if err != nil {
 		return fmt.Errorf("create delete request: %w", err)
@@ -239,13 +297,7 @@ func (s *S3) PresignedPutURL(key, contentType string) (string, error) {
 		return "", fmt.Errorf("empty key")
 	}
 	now := time.Now().UTC()
-	expires := int(s.expiry.Seconds())
-	if expires < 60 {
-		expires = 60
-	}
-	if expires > 604800 {
-		expires = 604800
-	}
+	expires := int(s.UploadURLExpiry().Seconds())
 
 	escapedKey := escapeS3KeyPath(key)
 	host := s.host()
