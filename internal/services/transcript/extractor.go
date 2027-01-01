@@ -62,6 +62,9 @@ type WhisperResult struct {
 	Language string
 	Duration float64
 	Segments []Segment
+	// MaxPassage limits how long a citation may get when passages are joined.
+	// Zero means the usual 30 seconds.
+	MaxPassage time.Duration
 }
 
 // WhisperTranscriber is an interface for audio transcription (used as fallback).
@@ -241,8 +244,8 @@ func (e *YtDlpExtractor) extractWithWhisper(ctx context.Context, url, videoID st
 
 	// Download audio using yt-dlp
 	log.Printf("📥 Downloading audio for Whisper transcription...")
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
+	downloadCtx, cancelDownload := context.WithTimeout(ctx, videoAudioTimeout)
+	defer cancelDownload()
 
 	// Build command with base args (includes proxy if configured)
 	args := e.buildBaseArgs()
@@ -258,7 +261,7 @@ func (e *YtDlpExtractor) extractWithWhisper(ctx context.Context, url, videoID st
 		"--quiet",
 		url,
 	)
-	cmd := exec.CommandContext(ctx, e.ytDlpPath, args...)
+	cmd := exec.CommandContext(downloadCtx, e.ytDlpPath, args...)
 
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -284,9 +287,22 @@ func (e *YtDlpExtractor) extractWithWhisper(ctx context.Context, url, videoID st
 	}
 	defer audioFile.Close()
 
+	// whisper-1 answers in one request and shares the five minutes with the
+	// download. A model that needs hundreds of pieces gets a deadline of its own.
+	speechCtx := downloadCtx
+	if model, ok := e.whisper.(interface{ TimesByPiece() bool }); ok && model.TimesByPiece() {
+		info, err := audioFile.Stat()
+		if err != nil {
+			return nil, fmt.Errorf("failed to measure the audio: %w", err)
+		}
+		var cancel context.CancelFunc
+		speechCtx, cancel = context.WithTimeout(ctx, speechTimeout(info.Size()))
+		defer cancel()
+	}
+
 	// Transcribe with Whisper
 	log.Printf("🎤 Transcribing with Whisper...")
-	result, err := e.whisper.TranscribeForYouTube(ctx, audioFile, "audio.mp3")
+	result, err := e.whisper.TranscribeForYouTube(speechCtx, audioFile, "audio.mp3")
 	if err != nil {
 		return nil, fmt.Errorf("Whisper transcription failed: %w", err)
 	}
@@ -306,7 +322,13 @@ func (e *YtDlpExtractor) extractWithWhisper(ctx context.Context, url, videoID st
 		}
 	}
 
-	segments := groupTimedSegments(result.Segments, 30*time.Second, 700)
+	maxPassage := result.MaxPassage
+	if maxPassage <= 0 {
+		maxPassage = 30 * time.Second
+	}
+	// Speech does not repeat itself the way rolling captions do. Words that
+	// appear twice were said twice.
+	segments := groupTimedSegments(result.Segments, maxPassage, 700, joinPassages)
 	cleaned := transcriptFromSegments(segments)
 	if cleaned == "" {
 		cleaned = cleanTranscript(result.Text)
@@ -323,6 +345,22 @@ func (e *YtDlpExtractor) extractWithWhisper(ctx context.Context, url, videoID st
 		WordCount:   wordCount,
 		Segments:    segments,
 	}, nil
+}
+
+const (
+	videoAudioTimeout   = 5 * time.Minute
+	audioBytesPerSecond = 64_000 / 8 // The bitrate we ask yt-dlp for.
+)
+
+// speechTimeout allows five minutes plus half the length of the audio. The size
+// gives the length even when the site does not. A model that needs pieces sends
+// about 720 requests for two hours, six at a time. That leaves 30 seconds for
+// each of them, and most of it is for retries.
+//
+// The job itself has no time limit: the worker renews its lease for as long as
+// it runs. This limit keeps a stuck provider from holding a worker forever.
+func speechTimeout(audioBytes int64) time.Duration {
+	return 5*time.Minute + time.Duration(audioBytes/audioBytesPerSecond)*time.Second/2
 }
 
 // getMetadata fetches video info using yt-dlp --dump-json.
@@ -507,7 +545,7 @@ func parseVTTSegments(vtt string) []Segment {
 	}
 	flush()
 
-	return groupTimedSegments(cues, 30*time.Second, 700)
+	return groupTimedSegments(cues, 30*time.Second, 700, appendNovelCaptionText)
 }
 
 func parseVTTTimestamp(value string) (int64, error) {
@@ -551,7 +589,7 @@ func cleanCueText(value string) string {
 	return cleanTranscript(value)
 }
 
-func groupTimedSegments(cues []Segment, targetDuration time.Duration, maxChars int) []Segment {
+func groupTimedSegments(cues []Segment, targetDuration time.Duration, maxChars int, join func(existing, next string) string) []Segment {
 	if len(cues) == 0 {
 		return nil
 	}
@@ -577,7 +615,7 @@ func groupTimedSegments(cues []Segment, targetDuration time.Duration, maxChars i
 			continue
 		}
 		gap := cue.StartMS - current.EndMS
-		novel := appendNovelCaptionText(current.Text, cue.Text)
+		novel := join(current.Text, cue.Text)
 		wouldExceedDuration := cue.EndMS-current.StartMS > targetMS
 		wouldExceedChars := len(novel) > maxChars
 		if gap > 3_000 || wouldExceedDuration || wouldExceedChars {
@@ -593,6 +631,8 @@ func groupTimedSegments(cues []Segment, targetDuration time.Duration, maxChars i
 	flush()
 	return grouped
 }
+
+func joinPassages(existing, next string) string { return existing + " " + next }
 
 func appendNovelCaptionText(existing, next string) string {
 	existingWords := strings.Fields(existing)

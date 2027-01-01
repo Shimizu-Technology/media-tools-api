@@ -17,7 +17,7 @@ words or times into the transcript without anyone noticing.
 | Source | SHA-256 of the original recording |
 | Endpoint and model | `/v1/audio/transcriptions`, the configured model, and the model names we accept in its answers |
 | Settings | language, SHA-256 of the prompt, temperature, response format |
-| Alignment | `provider-segments` (the speech model times its own words) |
+| Alignment | `provider-segments` (the speech model times its own words), or `pause-cuts-v1` for `gpt-transcribe` |
 | Preprocessing | codec, bitrate, sample rate, channels, chunk seconds, overlap seconds |
 
 The chunk's own SHA-256 must match too. A saved row must also read back exactly
@@ -33,14 +33,15 @@ list (`TranscriberOptions.AcceptedModels`). Names must match exactly.
 | Route | Accepted names | What resumes |
 | --- | --- | --- |
 | `whisper-1`, today's route | no name, or `whisper-1` | both |
+| `gpt-transcribe`, off by default | no name, or `gpt-transcribe` | both |
 | Any other model, without a list | none | nothing; every retry starts over |
 | Alias `x` that answers as `x-2026-12-01` | `x-2026-12-01` | only answers with that name |
 | Pinned version whose answers name no model | no name (`""`) | answers with no name |
 
-`whisper-1` is the only exception to "the answer must show it". OpenAI's answers
-on this route do not name a model, and requiring one would end resuming today.
-If OpenAI changed the model behind that name without saying so, we would not
-notice.
+The two OpenAI models are the only exceptions to "the answer must show it".
+OpenAI's answers on this route do not name a model, and requiring one would end
+resuming. If OpenAI changed the model behind either name without saying so, we
+would not notice.
 
 Every name on a list must be the same model. List `""` only when the requested
 model is itself a pinned version. Changing a list redoes the saved chunks of
@@ -103,10 +104,62 @@ captionless videos:
   overlap should request word times. Production chunks share no audio, so this
   changes nothing today.
 
+## Times for `gpt-transcribe`
+
+This model returns text without times. The server cuts the prepared MP3 into
+pieces of 5 to 15 seconds, at the quietest moment in each range, and sends each
+piece alone. The words then get the start and end of their piece
+(`internal/services/audio/pieces.go`). We do not guess a time inside the piece,
+so a citation can start up to 15 seconds before its words.
+
+- Each piece has its own checkpoint. The model and `pause-cuts-v1` are in the
+  fingerprint, so pieces and `whisper-1` chunks are never joined. A recording in
+  progress during a switch starts over with the new model. Its older chunks stay
+  saved, and are used again if the switch is undone before it finishes.
+- The model returns none of Whisper's confidence values. We use the loudness
+  that we measured for the cuts instead. A piece is silent when no part of it is
+  louder than -55 dBFS.
+
+  | Answer | Silent piece | Piece with sound |
+  | --- | --- | --- |
+  | Blank | silence | sent once more, then reported as a gap, however short |
+  | Words | left out and reported as a gap | kept |
+
+  Music or noise without words is therefore reported as a gap too. The checks
+  for repeated text still apply to recordings.
+- Silence is reported only when a whole minute of the recording had no words, as
+  with 60-second chunks. Ordinary pauses are not gaps.
+- The pieces are WAV, because cutting an MP3 lost about 0.1 seconds at every cut.
+  They upload about 2 MB a minute. They are written one at a time while ffmpeg
+  waits, and deleted after use, so only the pieces in use are on disk.
+- An hour of audio is about 360 requests, where `whisper-1` needs 60.
+- If speech has no pause for 15 seconds, a cut can split a word between two
+  pieces. No sound is lost.
+
+### Videos without captions
+
+- Videos have no field for gaps, so the transcript shows `[unclear audio]` there,
+  also when no words came back at all. A video that is silent from start to end
+  gets an empty transcript, as with `whisper-1`.
+- Passages are joined into citations of up to 15 seconds for this model and 30
+  for `whisper-1`. Repeated words stay, because speech does not repeat itself as
+  rolling captions do.
+- With `whisper-1`, the download and the speech share five minutes, as before.
+  With `gpt-transcribe`, speech has its own limit of five minutes plus half the
+  length of the audio, so 65 minutes for a two-hour video. The job
+  has no limit of its own, because the worker renews its lease while it runs. So
+  with `gpt-transcribe` the longest video is the one that downloads in five minutes.
+  `whisper-1` gets the audio in one request of at most 25 MB, about 54 minutes.
+- Finished pieces are not saved. A restart or a retry sends the whole video
+  again.
+
+Change `AlignmentPauseCuts` when the way we cut changes.
+
 ## Before switching speech routes
 
 Nothing here enables a route. The production request, model and destination are
-unchanged. Before any switch, confirm that the deployed adapter matches what
+unchanged until `OPENAI_TRANSCRIPTION_MODEL` is set to `gpt-transcribe`. Before
+any switch, confirm that the deployed adapter matches what
 p1.15 measured: the same model, settings, alignment method and version,
 bitrate, sample rate, chunk size and overlap. The #156 pack currently declares
 `preprocess: original`, while the worker sends 64 kbps mono MP3 in 60-second

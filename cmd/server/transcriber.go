@@ -11,11 +11,17 @@ import (
 // newAudioTranscriber builds the transcriber from the environment and logs what
 // that configuration means for recordings.
 func newAudioTranscriber(cfg *config.Config) *audio.Transcriber {
-	transcriber := audio.NewTranscriberWithOptions(cfg.OpenAIAPIKey, audio.TranscriberOptions{
+	options := audio.TranscriberOptions{
 		Model:    cfg.OpenAITranscriptionModel,
 		Language: cfg.OpenAITranscriptionLanguage,
 		Prompt:   cfg.OpenAITranscriptionPrompt,
-	})
+	}
+	if strings.TrimSpace(options.Model) == audio.GPTTranscribe {
+		// Its answers name no model, and OpenAI publishes one version of it,
+		// under this exact name. If a dated version appears, pin that instead.
+		options.AcceptedModels = []string{"", audio.GPTTranscribe}
+	}
+	transcriber := audio.NewTranscriberWithOptions(cfg.OpenAIAPIKey, options)
 	if !transcriber.IsConfigured() {
 		return transcriber
 	}

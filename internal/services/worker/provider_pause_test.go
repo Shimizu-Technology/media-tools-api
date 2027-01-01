@@ -62,9 +62,13 @@ func funded(_ int, upload string) (int, string) {
 }
 
 func guardedPool(store providerguard.Store, concurrency int) *Pool {
+	return guardedModelPool(store, concurrency, "fixture-speech")
+}
+
+func guardedModelPool(store providerguard.Store, concurrency int, model string) *Pool {
 	p := NewPool(1, 1, nil, nil, nil)
 	p.SetTranscriptionConcurrency(concurrency, concurrency)
-	transcriber := audio.NewTranscriberWithOptions("fake-key", audio.TranscriberOptions{Model: "fixture-speech"})
+	transcriber := audio.NewTranscriberWithOptions("fake-key", audio.TranscriberOptions{Model: model})
 	transcriber.Guard = providerguard.New(store, map[providerguard.Provider]string{providerguard.OpenAI: "fake-key"})
 	p.SetAudioTranscriber(transcriber)
 	return p
@@ -72,38 +76,42 @@ func guardedPool(store providerguard.Store, concurrency int) *Pool {
 
 // Each pool stands for another server instance. They share only the store.
 func TestOneRefusalStopsEveryWorker(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		account, store := useSpeechAccount(t), guardtest.NewStore()
-		account.answer = empty
-		paths := chunkFiles(t, "chunk 1", "chunk 2", "chunk 3")
-		transcribe := func() error {
-			_, err := guardedPool(store, 1).transcribeChunks(t.Context(), "audio", "s.mp3", paths, 60, 180)
-			return err
-		}
-		if err := transcribe(); !isOutOfCredits(err) {
-			t.Fatalf("err = %v", err)
-		}
-		if calls := account.take(); calls != 1 {
-			t.Fatalf("an empty account was asked %d times, want once", calls)
-		}
-		var wg sync.WaitGroup
-		for range 10 {
-			wg.Go(func() {
-				err := transcribe()
-				if !providerguard.IsPaused(err) || isRetryableError(err) || publicAudioFailureMessage(err) != outOfCreditsMessage ||
-					publicVideoFailureMessage(err) != videoOutOfCreditsMessage {
-					t.Errorf("err = %v", err)
-				}
-				if outcome, category := classifyAudioTimingError(err, "provider"); outcome != diagnostics.OutcomeUnavailable || category != diagnostics.ErrorProviderOutOfCredits {
-					t.Errorf("classified as (%s, %s)", outcome, category)
-				}
-			})
-		}
-		wg.Wait()
-		if calls := account.take(); calls != 0 {
-			t.Fatalf("a paused account was asked %d times", calls)
-		}
-	})
+	for _, model := range []string{"fixture-speech", audio.GPTTranscribe} {
+		t.Run(model, func(t *testing.T) { synctest.Test(t, func(t *testing.T) { oneRefusalStopsEveryWorker(t, model) }) })
+	}
+}
+
+func oneRefusalStopsEveryWorker(t *testing.T, model string) {
+	account, store := useSpeechAccount(t), guardtest.NewStore()
+	account.answer = empty
+	paths := chunkFiles(t, "chunk 1", "chunk 2", "chunk 3")
+	transcribe := func() error {
+		_, err := guardedModelPool(store, 1, model).transcribeChunks(t.Context(), "audio", "s.mp3", paths, 60, 180)
+		return err
+	}
+	if err := transcribe(); !isOutOfCredits(err) {
+		t.Fatalf("err = %v", err)
+	}
+	if calls := account.take(); calls != 1 {
+		t.Fatalf("an empty account was asked %d times, want once", calls)
+	}
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() {
+			err := transcribe()
+			if !providerguard.IsPaused(err) || isRetryableError(err) || publicAudioFailureMessage(err) != outOfCreditsMessage ||
+				publicVideoFailureMessage(err) != videoOutOfCreditsMessage {
+				t.Errorf("err = %v", err)
+			}
+			if outcome, category := classifyAudioTimingError(err, "provider"); outcome != diagnostics.OutcomeUnavailable || category != diagnostics.ErrorProviderOutOfCredits {
+				t.Errorf("classified as (%s, %s)", outcome, category)
+			}
+		})
+	}
+	wg.Wait()
+	if calls := account.take(); calls != 0 {
+		t.Fatalf("a paused account was asked %d times", calls)
+	}
 }
 
 // One bad file, a rate limit or an outage must not stop everyone's recordings.

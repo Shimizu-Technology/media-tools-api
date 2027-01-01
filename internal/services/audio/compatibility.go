@@ -18,6 +18,11 @@ const fingerprintVersion = 1
 // needs its own name here, because its timestamps are not interchangeable.
 const AlignmentProviderSegments = "provider-segments"
 
+// AlignmentPauseCuts means the model returned no times, so each passage has the
+// times of the piece we cut for it. Rename it when the cutting rules in
+// pieces.go change, or a retry could reuse results from the old ones.
+const AlignmentPauseCuts = "pause-cuts-v1"
+
 // Preprocessing describes how the source became the audio that was sent.
 type Preprocessing struct {
 	Codec          string `json:"codec"`
@@ -62,6 +67,10 @@ func (t *Transcriber) Fingerprint(sourceSHA256 string, prep Preprocessing) Finge
 		// value here means "unknown" and would never match.
 		language = "auto"
 	}
+	temperature, responseFormat, alignment := transcriptionTemperature, transcriptionResponseFormat, AlignmentProviderSegments
+	if t.TimesByPiece() {
+		temperature, responseFormat, alignment = gptTranscribeTemperature, gptTranscribeResponseFormat, AlignmentPauseCuts
+	}
 	return Fingerprint{
 		Version:        fingerprintVersion,
 		Source:         sourceSHA256,
@@ -70,9 +79,9 @@ func (t *Transcriber) Fingerprint(sourceSHA256 string, prep Preprocessing) Finge
 		AcceptedModels: encodeAcceptedModels(t.acceptedModels),
 		Language:       language,
 		Prompt:         fmt.Sprintf("%x", sha256.Sum256([]byte(t.prompt))),
-		Temperature:    transcriptionTemperature,
-		ResponseFormat: transcriptionResponseFormat,
-		Alignment:      AlignmentProviderSegments,
+		Temperature:    temperature,
+		ResponseFormat: responseFormat,
+		Alignment:      alignment,
 		Preprocessing:  prep,
 	}
 }

@@ -132,6 +132,18 @@ func fixtureFingerprint(p *Pool, chunkSeconds int) audio.Fingerprint {
 	})
 }
 
+// Chunk tests name equal chunks and a length, as the whisper-1 route does.
+func (p *Pool) transcribeChunksWithLeaseAndTimings(
+	ctx context.Context,
+	lease database.JobLease,
+	audioID, originalName string,
+	paths []string,
+	fingerprint audio.Fingerprint,
+	audioDuration float64,
+) ([]chunkTranscription, chunkTimingStats, error) {
+	return p.transcribePieces(ctx, lease, audioID, originalName, evenChunks(paths, fingerprint.Preprocessing, audioDuration), fingerprint)
+}
+
 // Provider-only tests use a pool without database persistence.
 func (p *Pool) transcribeChunks(
 	ctx context.Context,

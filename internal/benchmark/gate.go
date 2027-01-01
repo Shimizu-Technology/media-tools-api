@@ -68,6 +68,10 @@ type DispatchRequest struct {
 	Sample    string
 	OpID      string
 	Attempt   int
+	// DurationSec and SizeBytes measure what this request really sends. A
+	// caller that sends the sample as it is leaves both at zero.
+	DurationSec float64
+	SizeBytes   int64
 }
 
 // Permit opens exactly one HTTPS request to one host before it expires.
@@ -144,7 +148,11 @@ func (g *Gate) Authorize(ctx context.Context, req DispatchRequest) (*Permit, err
 	if _, err := m.VerifySamples([]string{s.Code}); err != nil {
 		return nil, err
 	}
-	breakdown, err := WorstCase(*step, s)
+	sent := *s
+	if req.DurationSec != 0 || req.SizeBytes != 0 {
+		sent.DurationSec, sent.SizeBytes = req.DurationSec, req.SizeBytes
+	}
+	breakdown, err := WorstCase(*step, &sent)
 	if err != nil {
 		return nil, err
 	}

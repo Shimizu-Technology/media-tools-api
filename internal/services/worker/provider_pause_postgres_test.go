@@ -50,7 +50,7 @@ func TestRecordingMadeDuringAPauseFinishesWithOneRetry(t *testing.T) {
 	userID, audioID := ownedAudio(t.Context(), t, db, "synthetic.wav")
 	source := filepath.Join(t.TempDir(), "synthetic.wav")
 	writeSyntheticWAV(t, source)
-	at := runRecordingWith(t, db, audioID, source, guard())
+	at := runRecordingWith(t, db, audioID, source, audio.TranscriberOptions{}, guard())
 	if at.Status != "failed" || at.ErrorMessage != outOfCreditsMessage || account.take() != 0 {
 		t.Fatalf("status=%q message=%q, want it refused before any request", at.Status, at.ErrorMessage)
 	}
@@ -70,7 +70,7 @@ func TestRecordingMadeDuringAPauseFinishesWithOneRetry(t *testing.T) {
 	if _, ok, err := db.PrepareAudioRetranscriptionForActor(t.Context(), at, &userID, nil); err != nil || !ok {
 		t.Fatalf("retry not accepted: %v", err)
 	}
-	if at = runRecordingWith(t, db, audioID, source, guard()); at.Status != "completed" || at.TranscriptText != "We can begin." || at.ErrorMessage != "" {
+	if at = runRecordingWith(t, db, audioID, source, audio.TranscriberOptions{}, guard()); at.Status != "completed" || at.TranscriptText != "We can begin." || at.ErrorMessage != "" {
 		t.Fatalf("retry: status=%q text=%q message=%q", at.Status, at.TranscriptText, at.ErrorMessage)
 	}
 }

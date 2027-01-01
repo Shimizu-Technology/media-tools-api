@@ -52,12 +52,12 @@ func ownedAudio(ctx context.Context, t *testing.T, db *database.DB, name string)
 // deletes its source file, so it gets a copy.
 func runRecording(t *testing.T, db *database.DB, audioID, source string) *models.AudioTranscription {
 	t.Helper()
-	return runRecordingWith(t, db, audioID, source, nil)
+	return runRecordingWith(t, db, audioID, source, audio.TranscriberOptions{}, nil)
 }
 
-func runRecordingWith(t *testing.T, db *database.DB, audioID, source string, guard *providerguard.Guard) *models.AudioTranscription {
+func runRecordingWith(t *testing.T, db *database.DB, audioID, source string, opts audio.TranscriberOptions, guard *providerguard.Guard) *models.AudioTranscription {
 	t.Helper()
-	pool := speechPool(t, db, audio.TranscriberOptions{})
+	pool := speechPool(t, db, opts)
 	pool.audioTranscriber.Guard = guard
 	pool.audioTempRoot = t.TempDir()
 	content, err := os.ReadFile(source)
