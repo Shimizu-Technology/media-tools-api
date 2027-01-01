@@ -50,6 +50,20 @@ components:
       description: Opaque first-party access token.
 
   schemas:
+    ProviderCreditStatus:
+      type: object
+      required: [provider, state, ready_to_test, paused_since, next_test_at, recovered_at, key_limit, key_limit_remaining, key_limit_low, key_checked_at]
+      properties:
+        provider: {type: string, enum: [openai, openrouter]}
+        state: {type: string, enum: [active, paused, recovering], description: "recovering means one real request is testing the account right now"}
+        ready_to_test: {type: boolean, description: The cooldown is over and the next real request will be sent}
+        paused_since: {type: string, format: date-time, nullable: true}
+        next_test_at: {type: string, format: date-time, nullable: true}
+        recovered_at: {type: string, format: date-time, nullable: true}
+        key_limit: {type: number, nullable: true, description: "OpenRouter only. The key's own spending limit in US dollars. Null means the key has no limit, which says nothing about the account's credits."}
+        key_limit_remaining: {type: number, nullable: true}
+        key_limit_low: {type: boolean, description: At most a tenth of the key's limit is left}
+        key_checked_at: {type: string, format: date-time, nullable: true}
     CollectionBadge:
       type: object
       required: [id, name, color]
@@ -2565,6 +2579,44 @@ paths:
         "400": {description: Missing timing lookup ID}
         "403": {description: Owner access required}
         "404": {description: Timing trace not found or expired}
+  /ops/providers:
+    get:
+      tags: [Operations]
+      summary: Get owner-only credit status of the AI providers
+      description: Shows whether requests to each configured provider are paused because its account ran out of credits. Reading it sends nothing to a provider.
+      responses:
+        "200":
+          description: One entry for each configured provider
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [providers]
+                properties:
+                  providers:
+                    type: array
+                    items: {$ref: "#/components/schemas/ProviderCreditStatus"}
+        "403": {description: Owner access required}
+        "503": {description: The saved status could not be read (provider_status_unavailable)}
+  /ops/providers/{provider}/resume:
+    post:
+      tags: [Operations]
+      summary: Let the next real request test a paused provider
+      description: Ends the cooldown early, for example after adding credits. It sends nothing and does not mark the provider active. Only a successful real request does that. It changes nothing for a provider that is active or already being tested.
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema: {type: string, enum: [openai, openrouter]}
+      responses:
+        "200":
+          description: Status after the change
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ProviderCreditStatus"}
+        "403": {description: Owner access required}
+        "404": {description: No such provider is configured}
+        "503": {description: The saved status could not be changed (provider_status_unavailable)}
   /ops/ai-content-reports:
     get:
       tags: [Operations, Safety]

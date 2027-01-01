@@ -24,6 +24,7 @@ import (
 	accountservice "github.com/Shimizu-Technology/media-tools-api/internal/services/account"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/audio"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/diagnostics"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/providerguard"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/storage"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/summary"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/transcriptformat"
@@ -67,6 +68,7 @@ type Handler struct {
 	WebhookService         *webhookservice.Service         // MTA-18: Webhook notifications
 	TranscriptFormatter    *transcriptformat.Formatter
 	Summarizer             *summary.Service               // MTA-22: AI summary service
+	ProviderGuard          *providerguard.Guard           // Pauses providers that are out of credits
 	JWTSecret              string                         // MTA-20: JWT signing secret
 	AdminAPIKey            string                         // Admin key for protected bootstrap operations
 	OwnerAPIKeyID          string                         // Optional owner key ID override

@@ -16,6 +16,7 @@ import (
 	accountservice "github.com/Shimizu-Technology/media-tools-api/internal/services/account"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/audio"
 	emailservice "github.com/Shimizu-Technology/media-tools-api/internal/services/email"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/providerguard"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/storage"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/summary"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/transcriptformat"
@@ -44,6 +45,7 @@ type RouterConfig struct {
 	Webhooks                      *webhookservice.Service
 	TranscriptFormatter           *transcriptformat.Formatter
 	Summarizer                    *summary.Service
+	ProviderGuard                 *providerguard.Guard
 	JWTSecret                     string
 	FirstPartyAuthEnabled         bool
 	FirstPartyPasswordAuthEnabled bool
@@ -86,6 +88,7 @@ func Setup(cfg RouterConfig) *gin.Engine {
 	h.OwnerUserID = cfg.OwnerUserID
 	h.WebAppOrigin = handlers.ExportWebOrigin(cfg.AllowedOrigins)
 	h.Email = cfg.Email
+	h.ProviderGuard = cfg.ProviderGuard
 	h.PublicSignupEnabled = cfg.PublicSignupEnabled && cfg.FirstPartyPasswordAuthEnabled && cfg.Email != nil
 	h.Pwned = cfg.Pwned
 	if h.Pwned == nil {
@@ -316,6 +319,8 @@ func Setup(cfg RouterConfig) *gin.Engine {
 		protected.GET("/ops/audio/health", h.GetAudioOpsHealth)
 		protected.GET("/ops/audio/timings", h.GetAudioOpsTimings)
 		protected.GET("/ops/audio/timings/:id", h.GetAudioOpsTimingByID)
+		protected.GET("/ops/providers", h.GetProviderStatus)
+		protected.POST("/ops/providers/:provider/resume", h.ResumeProvider)
 		protected.GET("/ops/ai-content-reports", h.ListAIContentReports)
 		protected.PATCH("/ops/ai-content-reports/:id", h.UpdateAIContentReport)
 	}

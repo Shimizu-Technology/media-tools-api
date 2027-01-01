@@ -15,6 +15,7 @@ import (
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/providerguard"
 )
 
 const evidenceBatchCharacterBudget = 42_000
@@ -145,7 +146,7 @@ func (s *Service) summarizeEvidence(ctx context.Context, segments []EvidenceSegm
 	var firstErr error
 	var errMu sync.Mutex
 
-	batchCtx, cancel := context.WithCancel(ctx)
+	batchCtx, cancel := context.WithCancel(providerguard.WithJob(ctx))
 	defer cancel()
 	for index, batch := range batches {
 		index, batch := index, batch
@@ -383,19 +384,13 @@ func (s *Service) sendJSONCompletion(
 	reqBody chatRequest,
 ) (completion completionResult, status int, responseBody []byte, err error) {
 	if s.useDirectRoute() {
-		completion, status, responseBody, err = s.sendOpenAICompletion(ctx, reqBody)
-		if IsOutOfCredits(err) {
-			// Nothing is left on this route, so stop skipping OpenRouter. If
-			// credits were added there, the next attempt can use them.
-			s.resumeOpenRouter()
-		}
-		return completion, status, responseBody, err
+		return s.sendOpenAICompletion(ctx, reqBody)
 	}
 
 	completion, status, responseBody, err = s.sendProviderCompletion(
 		ctx,
 		reqBody,
-		"OpenRouter",
+		providerguard.OpenRouter,
 		"https://openrouter.ai/api/v1/chat/completions",
 		s.apiKey,
 	)
@@ -409,12 +404,7 @@ func (s *Service) sendJSONCompletion(
 		// not turn a retryable primary failure into a terminal refusal.
 		return completion, status, responseBody, err
 	}
-	fallbackStatus := status
-	var providerErr *ProviderError
-	if errors.As(err, &providerErr) {
-		fallbackStatus = providerErr.StatusCode
-	}
-	log.Printf("OpenRouter completion failed with status %d; retrying with direct OpenAI model %s", fallbackStatus, s.openAIFallbackModel)
+	log.Printf("OpenRouter did not answer (%v); using direct OpenAI model %s", err, s.openAIFallbackModel)
 	fallback, code, body, fallbackErr := s.sendOpenAICompletion(ctx, reqBody)
 	// The cutoff can pass between the precheck and the dispatch guard.
 	// Only a refusal of the fallback itself leaves the primary retryable.
@@ -422,17 +412,10 @@ func (s *Service) sendJSONCompletion(
 	if errors.As(fallbackErr, &refused) && !refused.ExplicitSelection {
 		return completion, status, responseBody, err
 	}
-	if IsOutOfCredits(fallbackErr) {
-		// Say "out of credits" only when both accounts are. An outage of a
-		// funded primary is still worth retrying.
-		if !IsOutOfCredits(err) {
-			return completion, status, responseBody, err
-		}
-	}
-	// Send later requests straight to the fallback only if it can serve them.
-	// Otherwise credits added to OpenRouter would go unused until the skip ends.
-	if fallbackStatus == http.StatusPaymentRequired && fallbackStillUsable(fallbackErr) {
-		s.deferOpenRouterAfterPaymentFailure()
+	// Say "out of credits" only when both accounts are. An outage of a funded
+	// primary is still worth retrying.
+	if IsOutOfCredits(fallbackErr) && !IsOutOfCredits(err) {
+		return completion, status, responseBody, err
 	}
 	return fallback, code, body, fallbackErr
 }
@@ -449,13 +432,43 @@ func (s *Service) sendOpenAICompletion(
 	return s.sendProviderCompletion(
 		ctx,
 		reqBody,
-		"OpenAI",
+		providerguard.OpenAI,
 		"https://api.openai.com/v1/chat/completions",
 		s.openAIAPIKey,
 	)
 }
 
+// sendProviderCompletion sends one request unless the provider is out of credits.
 func (s *Service) sendProviderCompletion(
+	ctx context.Context,
+	reqBody chatRequest,
+	account providerguard.Provider,
+	endpoint string,
+	apiKey string,
+) (completion completionResult, status int, responseBody []byte, err error) {
+	// Ask before anything is charged, so a paused account costs the user nothing.
+	permit, err := s.Guard.Acquire(ctx, account)
+	if err != nil {
+		return completionResult{}, 0, nil, err
+	}
+	name := "OpenAI"
+	if account == providerguard.OpenRouter {
+		name = "OpenRouter"
+	}
+	completion, status, responseBody, err = s.dispatchCompletion(ctx, reqBody, name, endpoint, apiKey)
+	outcome := providerguard.Unproven
+	switch {
+	case err == nil:
+		outcome = providerguard.Succeeded
+	case IsOutOfCredits(err):
+		outcome = providerguard.OutOfCredits
+	}
+	permit.Done(ctx, outcome)
+	return completion, status, responseBody, err
+}
+
+// dispatchCompletion makes one request that the provider guard has admitted.
+func (s *Service) dispatchCompletion(
 	ctx context.Context,
 	reqBody chatRequest,
 	provider string,

@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/providerguard"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/providerguard/guardtest"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -134,7 +136,11 @@ func TestCompleteJSONMessagesFallsBackToOpenAIAndBypassesKnownPaymentFailure(t *
 	service := NewWithModels("openrouter-key", "test/model", "test/model", "throughput").
 		WithOpenAIFallback("openai-key", "gpt-4.1-mini")
 	service.Policy.Now = func() time.Time { return time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC) }
-	service.httpClient = &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+	service.Guard = providerguard.New(guardtest.NewStore(), map[providerguard.Provider]string{providerguard.OpenRouter: "openrouter-key"})
+	useTransport(t, func(request *http.Request) (*http.Response, error) {
+		if request.URL.Path == "/api/v1/key" {
+			return completionStatus(http.StatusOK, `{"data":{"limit":null,"limit_remaining":null}}`), nil
+		}
 		body, err := io.ReadAll(request.Body)
 		if err != nil {
 			t.Fatalf("read request body: %v", err)
@@ -171,7 +177,8 @@ func TestCompleteJSONMessagesFallsBackToOpenAIAndBypassesKnownPaymentFailure(t *
 			t.Fatalf("unexpected provider host: %s", request.URL.Host)
 			return nil, nil
 		}
-	})}
+	})
+	defer service.Guard.Wait()
 
 	for attempt := 0; attempt < 2; attempt++ {
 		completion, err := service.completeJSONMessages(
@@ -619,9 +626,6 @@ func TestFallbackCutoffAtFinalDispatch(t *testing.T) {
 				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":"ok"}}]}`))}, nil
 			})}
 			_, status, body, err := service.sendJSONCompletion(ctx, chatRequest{Model: "fixture/primary"})
-			if service.shouldBypassOpenRouter() {
-				t.Fatal("expired fallback was selected for future attempts")
-			}
 			var primary *ProviderError
 			var retired *modelpolicy.Unavailable
 			switch tc {

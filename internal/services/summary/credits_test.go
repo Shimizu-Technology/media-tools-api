@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestProviderErrorReadsBothProvidersShapes(t *testing.T) {
@@ -95,84 +96,50 @@ func TestBothProvidersOutOfCredits(t *testing.T) {
 	}
 }
 
-// After OpenRouter reports no credits, later requests go straight to OpenAI for
-// five minutes. That must end as soon as OpenAI cannot serve them (#155).
-func TestOpenRouterIsSkippedOnlyWhileOpenAICanAnswer(t *testing.T) {
-	const noCredits = `{"error":{"type":"insufficient_quota","code":"credit_balance_exhausted"}}`
-	type step struct {
-		openRouter, openAI int // Status each provider answers with.
-		body               string
-		asked              string
-	}
-	const both, direct, primary = "openrouter.ai,api.openai.com", "api.openai.com", "openrouter.ai"
-	for name, steps := range map[string][]step{
-		"OpenAI runs out during the skip, then OpenRouter is topped up": {
-			{402, 200, "", both}, {402, 429, noCredits, direct}, {200, 429, noCredits, primary},
-		},
-		"OpenAI works":                   {{402, 200, "", both}, {200, 200, "", direct}},
-		"OpenAI is busy":                 {{402, 429, "{}", both}, {200, 200, "", direct}},
-		"OpenAI is down":                 {{402, 503, "{}", both}, {200, 200, "", direct}},
-		"a busy OpenAI keeps the skip":   {{402, 200, "", both}, {200, 429, "{}", direct}, {200, 200, "", direct}},
-		"OpenAI rejects the key":         {{402, 401, "{}", both}, {200, 401, "{}", primary}},
-		"OpenAI refuses the key's scope": {{402, 403, "{}", both}, {200, 403, "{}", primary}},
-		"OpenAI is empty too":            {{402, 429, noCredits, both}, {200, 429, noCredits, primary}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			service := New("fixture-key", "fixture/primary").WithOpenAIFallback("fixture-key", "fixture-fallback")
-			var now step
-			var hosts []string
-			service.httpClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				hosts = append(hosts, r.URL.Hostname())
-				status, body := now.openRouter, "{}"
-				if r.URL.Hostname() == "api.openai.com" {
-					status, body = now.openAI, now.body
-				}
-				if status == 200 {
-					body = `{"choices":[{"message":{"content":"ok"}}]}`
-				}
-				return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
-			})}
-			for i, next := range steps {
-				now, hosts = next, nil
-				_, _, _, err := service.sendJSONCompletion(context.Background(), chatRequest{Model: "fixture/primary"})
-				if got := strings.Join(hosts, ","); got != next.asked {
-					t.Fatalf("request %d asked %q, want %q (err %v)", i+1, got, next.asked, err)
-				}
-			}
-			if last := steps[len(steps)-1]; last.asked == primary && service.shouldBypassOpenRouter() {
-				t.Fatal("a working OpenRouter is still skipped")
-			}
-		})
-	}
-}
-
-// One empty batch of a long summary cancels the others. Their unfinished
-// requests must not start the skip, because OpenAI never answered them.
-func TestAnUnansweredFallbackDoesNotSkipOpenRouter(t *testing.T) {
+// A paused OpenRouter is asked again after its wait, whatever OpenAI answered
+// in the meantime, so credits added there are never left unused (#155).
+func TestOpenRouterIsAskedAgainWhateverOpenAIAnswers(t *testing.T) {
+	const router, openAI = "openrouter.ai", "api.openai.com"
 	for name, tc := range map[string]struct {
-		cause error
-		skip  bool
+		status int
+		body   string
+		paused string // Asked while OpenRouter is paused.
 	}{
-		"canceled":           {context.Canceled, false},
-		"timed out":          {context.DeadlineExceeded, false},
-		"connection refused": {errors.New("connection refused"), true},
+		"OpenAI works":           {200, `{"choices":[{"message":{"content":"ok"}}]}`, openAI},
+		"OpenAI is busy":         {429, "{}", openAI},
+		"OpenAI is down":         {503, "{}", openAI},
+		"OpenAI rejects the key": {401, "{}", openAI},
+		"OpenAI is empty too":    {429, emptyOpenAI, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
-			service := New("fixture-key", "fixture/primary").WithOpenAIFallback("fixture-key", "fixture-fallback")
-			service.httpClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				if r.URL.Hostname() == "api.openai.com" {
-					return nil, tc.cause
+			service, _, store := guardedService(t)
+			routerStatus := 402
+			var hosts []string
+			useTransport(t, func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/api/v1/key" {
+					return completionStatus(200, `{"data":{}}`), nil
 				}
-				return &http.Response{StatusCode: 402, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{}"))}, nil
-			})}
-			_, _, _, err := service.sendJSONCompletion(context.Background(), chatRequest{Model: "fixture/primary"})
-			var transportErr *ProviderTransportError
-			if !errors.As(err, &transportErr) || !errors.Is(err, tc.cause) {
-				t.Fatalf("error = %v, want a transport failure caused by %v", err, tc.cause)
+				hosts = append(hosts, r.URL.Hostname())
+				if r.URL.Hostname() == openAI {
+					return completionStatus(tc.status, tc.body), nil
+				}
+				return completionStatus(routerStatus, `{"choices":[{"message":{"content":"ok"}}]}`), nil
+			})
+			t.Cleanup(service.Guard.Wait) // Before the transport is put back.
+			ask := func(want string) {
+				t.Helper()
+				hosts = nil
+				_, _, _, err := service.sendJSONCompletion(t.Context(), chatRequest{Model: "fixture/primary"})
+				if got := strings.Join(hosts, ","); got != want {
+					t.Fatalf("asked %q, want %q (err %v)", got, want, err)
+				}
 			}
-			if got := service.shouldBypassOpenRouter(); got != tc.skip {
-				t.Fatalf("OpenRouter skipped = %v, want %v", got, tc.skip)
-			}
+			ask(router + "," + openAI)
+			routerStatus = 200 // Credits are added.
+			ask(tc.paused)
+			store.Advance(6 * time.Minute)
+			ask(router)
+			ask(router)
 		})
 	}
 }

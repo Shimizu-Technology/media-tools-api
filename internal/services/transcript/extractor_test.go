@@ -503,12 +503,15 @@ func TestBuildBaseArgs_IncludesCookiesAndProxy(t *testing.T) {
 
 type fakeVideoSpeech struct {
 	availability func() error
+	paused       error
 	calls        int
 }
 
 func (f *fakeVideoSpeech) CheckAvailability() error {
 	return f.availability()
 }
+
+func (f *fakeVideoSpeech) CheckPaused(context.Context) error { return f.paused }
 
 func (f *fakeVideoSpeech) TranscribeForYouTube(ctx context.Context, _ io.Reader, _ string) (*WhisperResult, error) {
 	if err := f.CheckAvailability(); err != nil {
@@ -610,5 +613,52 @@ func TestModelRetirementVideoKeepsCaptionsWithoutSpeech(t *testing.T) {
 	}
 	if charges != 2 || speech.calls != 1 {
 		t.Fatalf("captioned video usage: charges=%d, speech calls=%d", charges, speech.calls)
+	}
+}
+
+// An empty speech account must not stop videos that have captions, or cost a
+// download and a charge for those that do not (#155).
+func TestPausedSpeechAccountOnlyStopsVideosWithoutCaptions(t *testing.T) {
+	paused := errors.New("speech is paused")
+	speech := &fakeVideoSpeech{availability: func() error { return nil }, paused: paused}
+	charges := 0
+	ctx := WithDurationGuard(t.Context(), func(_ context.Context, _ float64, preview bool) error {
+		if !preview {
+			charges++
+		}
+		return nil
+	})
+
+	captioned := fakeVideoExtractor(t, true)
+	captioned.SetWhisperFallback(speech)
+	if result, err := captioned.ExtractFromURL(ctx, "https://example.invalid/video", "test"); err != nil || result.Transcript != "Synthetic captions" {
+		t.Fatalf("captioned video = %+v, %v", result, err)
+	}
+
+	charges = 0
+	captionless := fakeVideoExtractor(t, false)
+	captionless.SetWhisperFallback(speech)
+	downloaded := filepath.Join(t.TempDir(), "downloaded")
+	script, err := os.ReadFile(captionless.ytDlpPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script = append(script, []byte("\n[ \"$1\" = --extract-audio ] && touch '"+downloaded+"'\nexit 0\n")...)
+	if err := os.WriteFile(captionless.ytDlpPath, script, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := captionless.ExtractFromURL(ctx, "https://example.invalid/video", "test"); !errors.Is(err, paused) {
+		t.Fatalf("captionless video err = %v", err)
+	}
+	if _, err := os.Stat(downloaded); err == nil || charges != 0 || speech.calls != 0 {
+		t.Fatalf("downloaded=%v charges=%d speech calls=%d, want nothing spent", err == nil, charges, speech.calls)
+	}
+
+	speech.paused = nil
+	if _, err := captionless.ExtractFromURL(ctx, "https://example.invalid/video", "test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(downloaded); err != nil || charges != 1 || speech.calls != 1 {
+		t.Fatalf("after recovery: downloaded=%v charges=%d speech calls=%d", err == nil, charges, speech.calls)
 	}
 }

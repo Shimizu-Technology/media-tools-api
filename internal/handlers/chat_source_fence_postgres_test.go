@@ -20,6 +20,8 @@ import (
 	"github.com/Shimizu-Technology/media-tools-api/internal/database"
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/providerguard"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/providerguard/guardtest"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/summary"
 )
 
@@ -592,6 +594,61 @@ func TestChatRefusesAnswerWhenTranscriptIsReplacedMidAnswer(t *testing.T) {
 					t.Errorf("asking again: %d %s", code, body)
 				}
 			})
+		}
+	})
+
+	// A paused provider is not asked, so a question costs nothing when both are
+	// paused and one request when the other one answers.
+	t.Run("paused", func(t *testing.T) {
+		for _, kind := range []string{"item", "collection"} {
+			for _, paused := range []string{"openrouter", "openai", "both"} {
+				t.Run(paused+", "+kind, func(t *testing.T) {
+					ctx := deadline(t)
+					owner, _, path := ownedChat(t, kind)
+					guard := providerguard.New(guardtest.NewStore(), map[providerguard.Provider]string{
+						providerguard.OpenRouter: "fake-key", providerguard.OpenAI: "fake-key",
+					})
+					h.Summarizer = summary.New("fake-key", "fake/model").WithOpenAIFallback("fake-key", "fake-fallback")
+					h.Summarizer.Guard = guard
+					keyChecks := http.DefaultTransport
+					http.DefaultTransport = pipelineTransport(func(r *http.Request) (*http.Response, error) {
+						if r.URL.Path == "/api/v1/key" {
+							return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"data":{}}`))}, nil
+						}
+						return keyChecks.RoundTrip(r)
+					})
+					defer func() { guard.Wait(); http.DefaultTransport = keyChecks }()
+					for _, provider := range []providerguard.Provider{providerguard.OpenRouter, providerguard.OpenAI} {
+						if paused != "both" && paused != string(provider) {
+							continue
+						}
+						permit, err := guard.Acquire(ctx, provider)
+						must(t, err)
+						permit.Done(ctx, providerguard.OutOfCredits)
+					}
+
+					hosts = nil
+					code, _, failure, body := call(http.MethodPost, path, "When do we ship?")
+					wantCode, wantHosts, wantCharged := http.StatusOK, "openrouter.ai", 1
+					switch paused {
+					case "openrouter":
+						wantHosts = "api.openai.com"
+					case "both":
+						wantCode, wantHosts, wantCharged = http.StatusServiceUnavailable, "", 0
+						if failure.Error != "provider_out_of_credits" || !strings.Contains(failure.Message, "run out of AI credits") {
+							t.Errorf("refusal = %s", body)
+						}
+					}
+					if got := strings.Join(hosts, ","); code != wantCode || got != wantHosts {
+						t.Errorf("%d from %q, want %d from %q: %s", code, got, wantCode, wantHosts, body)
+					}
+					var charged int
+					must(t, db.GetContext(ctx, &charged, `SELECT COALESCE(SUM(ai_requests),0) FROM account_monthly_usage WHERE user_id=$1`, owner))
+					if charged != wantCharged {
+						t.Errorf("ai_requests = %d, want %d", charged, wantCharged)
+					}
+				})
+			}
 		}
 	})
 
