@@ -8,6 +8,7 @@ struct ChatView: View {
     @State private var model: ChatViewModel
     /// Whether the end was the last thing scrolled to, and not by hand.
     @State private var keepsEndInView = false
+    @State private var readerIsDragging = false
     @State private var reportTarget: AIContentReportTarget?
 
     init(itemType: String, itemId: String, onCitationTap: ((Citation) -> Void)? = nil) {
@@ -86,7 +87,17 @@ struct ChatView: View {
                     scroll(proxy, to: model.refreshFailed ? Self.refreshFailedID : model.messages.last?.stableId)
                 }
                 .onScrollPhaseChange { _, phase in
-                    if phase == .interacting { keepsEndInView = false }
+                    switch phase {
+                    case .interacting:
+                        readerIsDragging = true
+                        keepsEndInView = false
+                    case .idle, .decelerating:
+                        readerIsDragging = false
+                    default:
+                        // A scroll of our own during a drag reports `.animating`
+                        // while the finger is still down.
+                        break
+                    }
                 }
             }
 
@@ -112,7 +123,8 @@ struct ChatView: View {
     private static let refreshFailedID = "refresh-failed"
 
     private func scroll(_ proxy: ScrollViewProxy, to id: String?) {
-        keepsEndInView = true
+        // A drag goes on after this scroll, and where it ends is the reader's choice.
+        keepsEndInView = !readerIsDragging
         withMotion(Theme.quick) { proxy.scrollTo(id, anchor: .bottom) }
     }
 

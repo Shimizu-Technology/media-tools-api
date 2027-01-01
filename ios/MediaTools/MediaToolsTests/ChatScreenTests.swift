@@ -182,18 +182,55 @@ final class ChatScreenTests: XCTestCase {
         _ = try await waitUntilRestingAtTheEnd("The note is still in view")
     }
 
-    func testAKeyboardDoesNotMoveAReaderWhoScrolledAway() async throws {
-        let (_, scroll) = try await showAFailedRefresh()
-        // SwiftUI learns from this call that a finger moves the conversation.
-        try XCTUnwrap(scroll.delegate).scrollViewWillBeginDragging?(scroll)
-        let start = -scroll.adjustedContentInset.top
-        scroll.setContentOffset(CGPoint(x: 0, y: start), animated: false)
-        try await raiseAKeyboard(over: scroll)
-        // As long as the other test needs to see the chat at rest.
+    private func waitForScreenRefreshes(_ count: Int) async {
         let refreshes = ScreenRefreshes()
         defer { refreshes.stop() }
-        for _ in 0..<30 { await refreshes.next() }
-        XCTAssertEqual(scroll.contentOffset.y, start, accuracy: 1)
+        for _ in 0..<count { await refreshes.next() }
+    }
+
+    /// SwiftUI learns from these calls that a finger moves the conversation. It
+    /// needs a few screen refreshes to see each one.
+    private func putAFingerDown(on scroll: UIScrollView) async throws {
+        try XCTUnwrap(scroll.delegate).scrollViewWillBeginDragging?(scroll)
+        await waitForScreenRefreshes(5)
+    }
+
+    private func liftTheFinger(from scroll: UIScrollView) async {
+        scroll.delegate?.scrollViewDidEndDragging?(scroll, willDecelerate: false)
+        await waitForScreenRefreshes(5)
+    }
+
+    private func assertAKeyboardDoesNotScroll(_ scroll: UIScrollView, line: UInt = #line) async throws {
+        let before = scroll.contentOffset.y
+        try await raiseAKeyboard(over: scroll, line: line)
+        // As long as the other tests need to see the chat at rest.
+        await waitForScreenRefreshes(30)
+        XCTAssertEqual(scroll.contentOffset.y, before, accuracy: 1, line: line)
+    }
+
+    func testAKeyboardDoesNotMoveAReaderWhoScrolledAway() async throws {
+        let (_, scroll) = try await showAFailedRefresh()
+        try await putAFingerDown(on: scroll)
+        scroll.setContentOffset(CGPoint(x: 0, y: -scroll.adjustedContentInset.top), animated: false)
+        await liftTheFinger(from: scroll)
+        XCTAssertGreaterThan(distanceFromEnd(scroll), 100)
+        try await assertAKeyboardDoesNotScroll(scroll)
+    }
+
+    /// Where a drag ends is the reader's choice, even if the chat scrolled by
+    /// itself meanwhile. Twice, because SwiftUI stops reporting the drag after
+    /// the first time. Without a real finger the conversation stays where that
+    /// scroll put it, so this checks that the keyboard does not add another.
+    func testScrollsDuringADragDoNotHoldTheReaderAtTheEnd() async throws {
+        let (model, scroll) = try await showAFailedRefresh()
+        try await putAFingerDown(on: scroll)
+        for spoken in 2...3 {
+            await model.load()
+            try await waitUntil("Note \(spoken) is spoken") { announcements.count == spoken }
+            _ = try await waitUntilRestingAtTheEnd("Note \(spoken) is in view")
+        }
+        await liftTheFinger(from: scroll)
+        try await assertAKeyboardDoesNotScroll(scroll)
     }
 
     /// Every answer is laid out at once, so drawing them all again for each
