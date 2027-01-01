@@ -79,12 +79,16 @@ Issue: [#151](https://github.com/Shimizu-Technology/media-tools-api/issues/151) 
 - **A request for a new summary** writes the handler's earlier copy of the row, including the previous summary text. It now requires the same revision, so it cannot put old text back.
 - **Generated titles** return to the original file name on replacement. A name a person chose (`title_manually_set`) is never changed.
 - **Item and collection answers** are saved with `SaveChatTurn`, which takes a shared lock on every recording the question covered and refuses if any revision moved. The API answers 409 `source_changed` and saves nothing. A check before each provider call avoids paying for an answer that could not be saved.
-- **The covered revisions** are read in the same query as the title and words the prompt uses. `LoadChatConversation` refuses if one has moved since, and keeps a recording as a source even if it has left the collection in the meantime.
+- **The covered revisions** are read in the same query as the title and words the prompt uses. `LoadChatConversation` refuses if one has moved since, and keeps a recording as a source even if it has left the collection in the meantime. The sources of a collection answer are its members, whatever was read for the question, and the recordings behind the answers that are still current. A recording that left stops counting once the answers about it are set aside.
 - **Earlier answers are kept** and returned in `superseded_messages`. They are never sent to the model.
 
 ### How an answer remembers its transcript
 
-`SaveChatTurn` records the revision of every recording the question covered, in the `citations` column of the **question** row, together with the ID of the answer. Questions never had citations. The server removes the records before it returns a message. An answer is out of date when any recorded revision differs from the current one. Timestamps and passages play no part, so a replacement with no passages is handled like any other.
+`SaveChatTurn` records the revision of every recording the question covered, in the `citations` column of the **question** row, together with the ID of the answer. Questions never had citations. The server removes the records before it returns a message. An answer is out of date when any recorded revision differs from the current one. Timestamps and passages play no part, so a replacement with no passages is handled like any other. An answer that used no recording, only PDFs or videos, gets a marker that holds just the answer ID, so it is never mistaken for an answer without a record.
+
+**Deleting a recording also sets aside the answers that covered it.** Its revision is deleted with it, so nobody can tell any more whether it had been replaced first. This includes answers about a recording that was deleted without being replaced.
+
+The record is read from the question, so history is loaded in whole turns. When the message limit cuts off a question, its answer is left out too.
 
 A separate column would need a migration. Servers from before this change also read `transcript_chat_messages` with `SELECT *` and fail on a column they do not know, which would break chat during a rolling deploy or after a code rollback. Those servers and their web and iOS clients ignore a question's citations.
 
@@ -92,14 +96,19 @@ A separate column would need a migration. Servers from before this change also r
 
 ### Answers without a record
 
-Older answers have no record, and neither do answers that an old instance saves during a rolling deploy. An old instance can read the old words and save its answer after a new instance has published new ones, so its timestamp proves nothing. The rule therefore errs on the safe side: **once a recording has been replaced (revision 2 or more), an answer without a record that covered it is out of date.** No rollout step or maintenance window is needed.
+Older answers have no record, and neither do answers that an old instance saves during a rolling deploy. An old instance can read the old words and save its answer after a new instance has published new ones, so its timestamp proves nothing. The rule therefore errs on the safe side: **once a recording has been replaced (revision 2 or more) or deleted, an answer without a record that covered it is out of date.** No rollout step or maintenance window is needed.
+
+Revision 0 or 1 can hide a replacement: one from before migration 061 left the revision at 0, and an old instance that replaces such a transcript sets it to 1. For collection answers the cited passages settle it. Only publishing a transcript replaces a recording's passages, and it gives each one a new ID, so **an answer that cites a passage that no longer exists is out of date.** This compares no times, so it also catches an answer that was being written during the replacement. Layout, title, summary and a rejected retry leave the passages alone, and filling in missing passages cannot affect an answer that cited none. Item chats are not checked this way: older servers deleted the conversation when a transcript was retried or replaced, so only an answer caught in that moment could be left.
 
 The cost is that a correct answer from before this release is also set aside if its recording had already been replaced. The reader sees it greyed out with **Ask again**.
 
-Two cases during the overlap cannot be detected, because the old instance leaves no trace of them. Both concern collection answers only:
+**What cannot be detected.** These concern only collection answers without a record (saved before this release or by an old instance) that used a recording *without citing it*:
 
-- The old instance's answer used a recording without citing it, and that recording left the collection before it was replaced.
-- An *old* instance publishes the first replacement of a transcript from before migration 061, while another old instance is answering. The revision becomes 1, like a first result. Current servers already have this race, and it ends with the last old instance.
+- The recording was replaced while its revision stayed at 0 or became 1, as above.
+- The recording is no longer in the collection. An answer that was set aside because of it becomes current again when the recording is removed from the collection.
+- The answer repeats an earlier answer in the conversation that is now out of date.
+
+They stay visible as current and can be sent to the model as context. An answer saved by this release always has a record, but it can repeat one of these while it is still in the conversation.
 
 ### Lock order
 

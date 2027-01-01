@@ -308,6 +308,48 @@ func TestChatRefusesAnswerWhenTranscriptIsReplacedMidAnswer(t *testing.T) {
 		refused(t, path, code, failure, body)
 	})
 
+	t.Run("deleted after it was replaced", func(t *testing.T) {
+		doomed, other := recording(t), recording(t)
+		path := "/collections/" + collect(t, doomed, other) + "/chat"
+		if code, _, _, body := call(http.MethodPost, path, "When do we ship, take one?"); code != http.StatusOK {
+			t.Fatalf("first answer: %d %s", code, body)
+		}
+		first := fmt.Sprintf("Answer %d", len(prompts))
+		must(replace(doomed, "We ship on Friday. Ana owns the launch."))
+		must(db.DeleteAudioTranscriptionForActor(ctx, doomed, nil, &keyID))
+		if _, saved, _, body := call(http.MethodGet, path, ""); len(saved.Messages) != 0 || len(saved.SupersededMessages) != 2 {
+			t.Fatalf("conversation after deletion: %s", body)
+		}
+		code, _, _, body := call(http.MethodPost, path, "Who owns the launch?")
+		last := prompts[len(prompts)-1]
+		if code != http.StatusOK || strings.Contains(last, "take one") || strings.Contains(last, first) {
+			t.Fatalf("replaced answer was sent to the model again: %d %s\n%s", code, body, last)
+		}
+	})
+
+	t.Run("collection of PDFs only", func(t *testing.T) {
+		pdf := &models.PDFExtraction{Filename: uuid.NewString(), OriginalName: "Plan.pdf", PageCount: 1,
+			TextContent: "Ana owns the launch.", WordCount: 4, Status: "completed", APIKeyID: &keyID}
+		page := 1
+		must(db.CreatePDFExtractionWithSegments(ctx, pdf, []models.MediaSegment{{PageNumber: &page, Text: pdf.TextContent}}))
+		t.Cleanup(func() {
+			if _, err := db.ExecContext(context.Background(), `DELETE FROM pdf_extractions WHERE id=$1`, pdf.ID); err != nil {
+				t.Errorf("clean up PDF: %v", err)
+			}
+		})
+		collectionID := collect(t)
+		_, err := db.ExecContext(ctx, `INSERT INTO collection_items(collection_id,item_type,item_id) VALUES($1,'pdf',$2)`, collectionID, pdf.ID)
+		must(err)
+		path := "/collections/" + collectionID + "/chat"
+		for _, method := range []string{http.MethodPost, http.MethodGet} {
+			code, got, _, body := call(method, path, "Who owns the launch?")
+			if code != http.StatusOK || len(got.Messages) != 2 || string(got.Messages[0].Citations) != "[]" ||
+				strings.Contains(body, "answer_id") || strings.Contains(body, "source_revision") {
+				t.Errorf("%s exposes the source record: %d %s", method, code, body)
+			}
+		}
+	})
+
 	// With OpenRouter down, the same question goes to OpenAI directly.
 	t.Run("direct OpenAI fallback", func(t *testing.T) {
 		h.Summarizer = summary.New("fake-key", "fake/model").WithOpenAIFallback("fake-key", "fake-fallback")

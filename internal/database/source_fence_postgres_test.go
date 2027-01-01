@@ -626,14 +626,11 @@ func TestAnswerWithoutRecordedSourcesFailsSafe(t *testing.T) {
 			f := *f
 			f.t = t
 			id := f.recording()
-			session := f.collection(id)
-			f.saveUnrecorded(f.answer(session, "Monday", id))
-			tx, err := f.db.BeginTxx(f.ctx, nil)
-			f.must(err)
-			defer tx.Rollback()
-			f.must(replaceMediaSegmentsTx(f.ctx, tx, "audio", id, []models.MediaSegment{{Text: secondWords}}))
-			f.must(tx.Commit())
-			f.expect(session, "", "Q: Monday|Monday")
+			for _, session := range []*models.TranscriptChatSession{f.session("audio", id), f.collection(id)} {
+				f.saveUnrecorded(f.answer(session, "Monday", id))
+				f.replacePassages(id, secondWords)
+				f.expect(session, "", "Q: Monday|Monday")
+			}
 		})
 		t.Run("old answer between a recorded question and its answer", func(t *testing.T) {
 			// The sources of a turn must not vouch for a stranger.
@@ -914,5 +911,245 @@ func TestCollectionAnswerSourceRules(t *testing.T) {
 			f.replace(removed, secondWords)
 			f.expect(session, "", "Q: Ana|Ana")
 		})
+	})
+}
+
+// replacePassages is what is left of a replacement published before revisions
+// were tracked: new passages, and a revision that says nothing.
+func (f *fenceFixture) replacePassages(id, words string) {
+	f.t.Helper()
+	tx, err := f.db.BeginTxx(f.ctx, nil)
+	f.must(err)
+	defer tx.Rollback()
+	f.must(replaceMediaSegmentsTx(f.ctx, tx, "audio", id, []models.MediaSegment{{Text: words}}))
+	f.must(tx.Commit())
+}
+
+func (f *fenceFixture) leave(session *models.TranscriptChatSession, audioID string) {
+	f.t.Helper()
+	f.exec(`DELETE FROM collection_items WHERE collection_id=$1 AND item_id=$2`, session.ItemID, audioID)
+}
+
+// A replacement sets an answer aside. Deleting the recording afterwards takes
+// its revision with it, and must not bring the answer back (#151).
+func TestDeletingARecordingDoesNotRestoreItsAnswers(t *testing.T) {
+	forEachFenceProtocol(t, func(f *fenceFixture) {
+		for _, c := range []struct {
+			name               string
+			unrecorded, leaves bool
+			cites              bool
+		}{
+			{name: "recorded", cites: true},
+			{name: "recorded without a citation"},
+			{name: "recorded, then left the collection", leaves: true},
+			{name: "unrecorded", unrecorded: true, cites: true},
+			{name: "unrecorded, then left the collection", unrecorded: true, cites: true, leaves: true},
+			{name: "unrecorded without a citation", unrecorded: true},
+		} {
+			f.t.Run(c.name, func(t *testing.T) {
+				f := *f
+				f.t = t
+				doomed, other := f.recording(), f.recording()
+				session := f.collection(doomed, other)
+				cite := other
+				if c.cites {
+					cite = doomed
+				}
+				if c.unrecorded {
+					f.saveUnrecorded(f.answer(session, "Monday", cite))
+				} else {
+					f.ask(session, "Monday", cite)
+				}
+				f.expect(session, "Q: Monday|Monday", "")
+				f.replace(doomed, secondWords)
+				f.expect(session, "", "Q: Monday|Monday")
+				if c.leaves {
+					f.leave(session, doomed)
+				}
+				f.must(f.db.DeleteAudioTranscriptionForActor(f.ctx, doomed, &f.user, nil))
+				f.expect(session, "", "Q: Monday|Monday")
+
+				// The collection still works, and the deletion is settled.
+				f.ask(session, "Ana", other)
+				f.expect(session, "Q: Ana|Ana", "Q: Monday|Monday")
+			})
+		}
+		f.t.Run("answers that never covered it", func(t *testing.T) {
+			f := *f
+			f.t = t
+			first, doomed := f.recording(), f.recording()
+			recorded, unrecorded := f.collection(first), f.collection(first)
+			f.ask(recorded, "Ana", first)
+			f.saveUnrecorded(f.answer(unrecorded, "Ana", first))
+			for _, session := range []*models.TranscriptChatSession{recorded, unrecorded} {
+				f.exec(`INSERT INTO collection_items(collection_id,item_type,item_id,added_at) VALUES($1,'audio',$2,clock_timestamp())`, session.ItemID, doomed)
+			}
+			f.must(f.db.DeleteAudioTranscriptionForActor(f.ctx, doomed, &f.user, nil))
+			f.expect(recorded, "Q: Ana|Ana", "")
+			f.expect(unrecorded, "Q: Ana|Ana", "")
+		})
+	})
+}
+
+// Citations are older than revisions. A recording replaced before migration
+// 061 still has revision 0, so only the cited passages can tell.
+func TestCitedPassagesRevealUntrackedReplacement(t *testing.T) {
+	forEachFenceProtocol(t, func(f *fenceFixture) {
+		untracked := func(f *fenceFixture) string {
+			id := f.recording()
+			f.exec(`UPDATE audio_transcriptions SET source_revision=0 WHERE id=$1`, id)
+			return id
+		}
+		for _, timing := range []string{"before", "after"} {
+			f.t.Run("answer saved "+timing+" the replacement", func(t *testing.T) {
+				f := *f
+				f.t = t
+				id, other := untracked(&f), untracked(&f)
+				session, unrelated := f.collection(id, other), f.collection(id, other)
+				question, answer := f.answer(session, "Monday", other, id)
+				f.saveUnrecorded(f.answer(unrelated, "Ana", other))
+				if timing == "before" {
+					f.saveUnrecorded(question, answer)
+					f.expect(session, "Q: Monday|Monday", "")
+				}
+				f.replacePassages(id, secondWords)
+				if timing == "after" {
+					// It read the old words and is newer than the new passages,
+					// so comparing times would call it current.
+					f.saveUnrecorded(question, answer)
+				}
+				f.expect(session, "", "Q: Monday|Monday")
+				f.expect(unrelated, "Q: Ana|Ana", "")
+
+				f.ask(session, "Friday", id)
+				f.expect(session, "Q: Friday|Friday", "Q: Monday|Monday")
+			})
+		}
+		f.t.Run("passages filled in later", func(t *testing.T) {
+			f := *f
+			f.t = t
+			id := untracked(&f)
+			tx, err := f.db.BeginTxx(f.ctx, nil)
+			f.must(err)
+			defer tx.Rollback()
+			f.must(replaceMediaSegmentsTx(f.ctx, tx, "audio", id, nil))
+			f.must(tx.Commit())
+			item, both := f.session("audio", id), f.collection(id)
+			f.saveUnrecorded(f.answer(item, "Monday"))
+			f.saveUnrecorded(f.answer(both, "Monday"))
+			f.must(f.db.EnsureLegacyMediaSegments(f.ctx, "audio", id, firstWords, []models.MediaSegment{{Text: firstWords}}, nil))
+			f.expect(item, "Q: Monday|Monday", "")
+			f.expect(both, "Q: Monday|Monday", "")
+		})
+		f.t.Run("other changes to the recording", func(t *testing.T) {
+			f := *f
+			f.t = t
+			id := untracked(&f)
+			session := f.collection(id)
+			f.saveUnrecorded(f.answer(session, "Monday", id))
+			layout := f.claim("audio_transcript_formatting", id, `{}`)
+			f.must(f.db.CompleteAudioTranscriptFormattingWithLease(f.ctx, layout, id, 0, firstWords, "local", "v1"))
+			_, err := f.db.RenameAudioTranscriptionForActor(f.ctx, id, &f.user, nil, "Board review")
+			f.must(err)
+			f.must(f.db.EnsureLegacyMediaSegments(f.ctx, "audio", id, firstWords, []models.MediaSegment{{Text: firstWords}}, nil))
+			lease := f.retry(id)
+			_, err = f.db.RejectAudioReplacementWithLease(f.ctx, lease, id, "Some speech was missing.")
+			f.must(err)
+			f.expect(session, "Q: Monday|Monday", "")
+		})
+	})
+}
+
+// A recording that left the collection matters only while an answer about it
+// is still part of the conversation.
+func TestRecordingThatLeftStopsCountingOnceItsAnswersAreSetAside(t *testing.T) {
+	forEachFenceProtocol(t, func(f *fenceFixture) {
+		for _, first := range []string{"recorded", "recorded without a citation", "unrecorded"} {
+			removed, kept := f.recording(), f.recording()
+			session := f.collection(removed, kept)
+			switch first {
+			case "recorded":
+				f.ask(session, "Monday", removed)
+			case "recorded without a citation":
+				f.ask(session, "Monday", kept)
+			default:
+				f.saveUnrecorded(f.answer(session, "Monday", removed))
+			}
+			f.leave(session, removed)
+
+			// The model still sees the first answer, so the second rests on it.
+			f.ask(session, "As I said, Monday", kept)
+			f.replace(removed, secondWords)
+			f.expect(session, "", "Q: Monday|Monday|Q: As I said, Monday|As I said, Monday")
+
+			if sources := f.conversation(session).Sources; len(sources) != 1 || sources[kept] != 1 {
+				f.t.Fatalf("sources = %v, want only the recording still in the collection", sources)
+			}
+			f.ask(session, "Ana", kept)
+			f.replace(removed, firstWords)
+			f.expect(session, "Q: Ana|Ana", "Q: Monday|Monday|Q: As I said, Monday|As I said, Monday")
+		}
+	})
+}
+
+// An answer that used only PDFs or videos says so, instead of looking like one
+// from before sources were recorded.
+func TestAnswerWithoutRecordingsIsNotBlamedOnOne(t *testing.T) {
+	forEachFenceProtocol(t, func(f *fenceFixture) {
+		pending := f.pendingRecording()
+		session := f.collection(pending)
+		question, answer := f.answer(session, "From the PDF")
+		f.must(f.db.SaveChatTurn(f.ctx, f.conversation(session).Sources, question, answer))
+
+		var stored json.RawMessage
+		f.must(f.db.GetContext(f.ctx, &stored, `SELECT citations FROM transcript_chat_messages WHERE id=$1`, question.ID))
+		var records []map[string]string
+		f.must(json.Unmarshal(stored, &records))
+		if len(records) != 1 || records[0]["answer_id"] != answer.ID || records[0]["item_id"] != "" {
+			f.t.Fatalf("stored record = %s", stored)
+		}
+		// A server from before this change reads the same column as citations.
+		var old []models.Citation
+		f.must(json.Unmarshal(stored, &old))
+		for _, message := range append(f.conversation(session).Current, *question) {
+			if string(message.Citations) != "[]" {
+				f.t.Errorf("%s message exposes %s", message.Role, message.Citations)
+			}
+		}
+
+		f.must(f.publish(pending, f.claimTranscription(pending), firstWords))
+		f.expect(session, "Q: From the PDF|From the PDF", "")
+		f.replace(pending, secondWords)
+		f.expect(session, "Q: From the PDF|From the PDF", "")
+	})
+}
+
+// The record sits with the question. When the limit falls between the two,
+// the answer alone cannot be judged, in either direction.
+func TestHistoryLimitDoesNotSplitATurn(t *testing.T) {
+	forEachFenceProtocol(t, func(f *fenceFixture) {
+		kept, removed := f.recording(), f.recording()
+		load := func(session *models.TranscriptChatSession, limit int) string {
+			conversation, err := f.db.LoadChatConversation(f.ctx, session, limit, nil)
+			f.must(err)
+			var out []string
+			for _, message := range append(conversation.Current, conversation.Superseded...) {
+				out = append(out, message.Content)
+			}
+			return strings.Join(out, "|")
+		}
+		session := f.collection(kept, removed)
+		f.ask(session, "Monday", kept)
+		f.leave(session, removed)
+		// Without its record nothing links the first answer to this one.
+		f.replace(removed, secondWords)
+		f.ask(session, "Ana", kept)
+		for limit, want := range map[int]string{
+			1: "", 2: "Q: Ana|Ana", 3: "Q: Ana|Ana", 4: "Q: Ana|Ana|Q: Monday|Monday",
+		} {
+			if got := load(session, limit); got != want {
+				f.t.Errorf("limit %d returns %q, want %q", limit, got, want)
+			}
+		}
 	})
 }
