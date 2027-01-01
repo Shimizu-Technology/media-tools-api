@@ -520,11 +520,19 @@ func (db *DB) DeleteChatSessionForActor(ctx context.Context, itemType, itemID st
 	return nil
 }
 
+// normalizeChatMessageLimit is the number of messages a query will really
+// return at most. LoadChatConversation needs the same number to tell whether
+// history was cut off.
+func normalizeChatMessageLimit(limit int) int {
+	if limit <= 0 || limit > 200 {
+		return 50
+	}
+	return limit
+}
+
 // ListChatMessages returns chat messages for a session.
 func (db *DB) ListChatMessages(ctx context.Context, sessionID string, limit int) ([]models.TranscriptChatMessage, error) {
-	if limit <= 0 || limit > 200 {
-		limit = 50
-	}
+	limit = normalizeChatMessageLimit(limit)
 	var messages []models.TranscriptChatMessage
 	err := db.SelectContext(ctx, &messages,
 		`SELECT * FROM (

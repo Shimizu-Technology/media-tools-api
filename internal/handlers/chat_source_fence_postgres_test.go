@@ -19,6 +19,7 @@ import (
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/database"
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/summary"
 )
 
@@ -116,8 +117,22 @@ func TestChatRefusesAnswerWhenTranscriptIsReplacedMidAnswer(t *testing.T) {
 	t.Cleanup(func() { http.DefaultTransport = original })
 
 	h := &Handler{DB: db, Summarizer: summary.New("fake-key", "fake/model")}
+	// Requests come from the key, which has no account to charge, unless a
+	// test signs someone in.
+	signedIn := ""
+	var beforeDispatch func(context.Context) error
 	router := gin.New()
-	router.Use(func(c *gin.Context) { c.Set("api_key", &models.APIKey{ID: keyID}) })
+	router.Use(func(c *gin.Context) {
+		if beforeDispatch != nil {
+			// An outer guard runs just before the handler's own one.
+			c.Request = c.Request.WithContext(modelpolicy.WithDispatchGuard(c.Request.Context(), beforeDispatch))
+		}
+		if signedIn != "" {
+			c.Set("user", &models.User{ID: signedIn})
+			return
+		}
+		c.Set("api_key", &models.APIKey{ID: keyID})
+	})
 	router.GET("/audio/transcriptions/:id/chat", h.GetAudioChat)
 	router.POST("/audio/transcriptions/:id/chat", h.PostAudioChat)
 	router.GET("/collections/:id/chat", h.GetCollectionChat)
@@ -420,6 +435,88 @@ func TestChatRefusesAnswerWhenTranscriptIsReplacedMidAnswer(t *testing.T) {
 		refused(t, path, code, failure, body)
 		if strings.Join(hosts, ",") != "openrouter.ai,api.openai.com" {
 			t.Errorf("fallback was not reached: %v", hosts)
+		}
+	})
+
+	// A refused question costs one AI request if a provider was asked, however
+	// many providers that took, and nothing if none was.
+	t.Run("account usage of a refused question", func(t *testing.T) {
+		change := func(audioID string) error { return replace(audioID, "We ship on Friday. Ana owns the launch.") }
+		// Every provider request is checked twice, before the charge and after
+		// it. atCheck replaces the transcript just ahead of the given one.
+		atCheck := func(n int) func(string) {
+			return func(audioID string) {
+				checks := 0
+				beforeDispatch = func(context.Context) error {
+					if checks++; checks == n {
+						return change(audioID)
+					}
+					return nil
+				}
+			}
+		}
+		for _, tc := range []struct {
+			name    string
+			arrange func(audioID string)
+			hosts   string
+			charged int
+		}{
+			{"replaced before the charge", atCheck(1), "", 0},
+			{"replaced after the charge and before the request", atCheck(2), "", 0},
+			{"replaced mid-answer", func(audioID string) {
+				duringAnswer = func() error { return change(audioID) }
+			}, "openrouter.ai", 1},
+			{"replaced during the OpenAI fallback", func(audioID string) {
+				openRouterDown = true
+				duringFallback = func() error { return change(audioID) }
+			}, "openrouter.ai,api.openai.com", 1},
+		} {
+			for _, kind := range []string{"item", "collection"} {
+				t.Run(tc.name+", "+kind, func(t *testing.T) {
+					owner := uuid.NewString()
+					_, err := db.ExecContext(ctx, `INSERT INTO users(id,email,password_hash) VALUES($1,$2,'unused')`, owner, owner+"@example.invalid")
+					must(err)
+					t.Cleanup(func() {
+						signedIn, beforeDispatch, duringAnswer, duringFallback, openRouterDown = "", nil, nil, nil, false
+						cleanup, done := context.WithTimeout(context.Background(), 5*time.Second)
+						defer done()
+						for _, query := range []string{
+							`DELETE FROM transcript_chat_sessions WHERE user_id=$1`, `DELETE FROM collections WHERE user_id=$1`, `DELETE FROM users WHERE id=$1`,
+						} {
+							if _, err := db.ExecContext(cleanup, query, owner); err != nil {
+								t.Errorf("clean up chat account: %v", err)
+							}
+						}
+					})
+					must(db.EnsureUsagePolicy(ctx, owner, 300, 10, "", ""))
+
+					audioID := recording(t)
+					_, err = db.ExecContext(ctx, `UPDATE audio_transcriptions SET user_id=$2 WHERE id=$1`, audioID, owner)
+					must(err)
+					path := "/audio/transcriptions/" + audioID + "/chat"
+					if kind == "collection" {
+						collectionID := collect(t, audioID)
+						_, err = db.ExecContext(ctx, `UPDATE collections SET user_id=$2 WHERE id=$1`, collectionID, owner)
+						must(err)
+						path = "/collections/" + collectionID + "/chat"
+					}
+					signedIn = owner
+					h.Summarizer = summary.New("fake-key", "fake/model").WithOpenAIFallback("fake-key", "fake-fallback")
+					hosts = nil
+					tc.arrange(audioID)
+
+					code, _, failure, body := call(http.MethodPost, path, "When do we ship?")
+					refused(t, path, code, failure, body)
+					if got := strings.Join(hosts, ","); got != tc.hosts {
+						t.Errorf("providers asked = %q, want %q", got, tc.hosts)
+					}
+					var charged int
+					must(db.GetContext(ctx, &charged, `SELECT COALESCE(SUM(ai_requests),0) FROM account_monthly_usage WHERE user_id=$1`, owner))
+					if charged != tc.charged {
+						t.Errorf("ai_requests = %d, want %d", charged, tc.charged)
+					}
+				})
+			}
 		}
 	})
 

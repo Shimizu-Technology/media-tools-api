@@ -825,6 +825,14 @@ func TestRollbackCleanupRemovesOutOfDateAnswers(t *testing.T) {
 			}
 		}
 
+		citations := func(tx *sqlx.Tx, role string, session *models.TranscriptChatSession) string {
+			f.t.Helper()
+			var out string
+			f.must(tx.GetContext(f.ctx, &out, `SELECT COALESCE(string_agg(citations::text, '|' ORDER BY created_at), '')
+				FROM transcript_chat_messages WHERE session_id=$1 AND role=$2`, session.ID, role))
+			return out
+		}
+
 		replaced, steady := f.recording(), f.recording()
 		item, kept, both := f.session("audio", replaced), f.session("audio", steady), f.collection(replaced)
 		f.ask(item, "Monday", replaced)
@@ -833,7 +841,36 @@ func TestRollbackCleanupRemovesOutOfDateAnswers(t *testing.T) {
 		f.ask(both, "Monday", replaced)
 		f.replaceKeepingChat(replaced, secondWords)
 		f.ask(item, "Friday", replaced)
+		// Only a question carries records. An answer that happens to hold the
+		// same fields is not one, and its citations are never cleared.
+		f.exec(`UPDATE transcript_chat_messages SET citations=jsonb_set(citations, '{0,source_revision}', '0')
+			WHERE session_id=$1 AND role='assistant' AND content='Ana'`, kept.ID)
+		sessions := []*models.TranscriptChatSession{item, kept, both}
+		before, err := f.db.BeginTxx(f.ctx, nil)
+		f.must(err)
+		defer before.Rollback()
+		answers := map[string]string{}
+		for _, session := range sessions {
+			if stored := citations(before, "user", session); !strings.Contains(stored, "answer_id") {
+				f.t.Fatalf("fixture has no source record to clear: %s", stored)
+			}
+			answers[session.ID] = citations(before, "assistant", session)
+		}
+		f.must(before.Rollback())
+		// The cleanup deletes the first answer in item, so only its second
+		// one has citations to keep.
+		_, answers[item.ID], _ = strings.Cut(answers[item.ID], "|")
 		clean(func(tx *sqlx.Tx) {
+			// The older server returns this column as it is stored.
+			for session, want := range map[*models.TranscriptChatSession]string{item: "[]", kept: "[]|[]", both: "[]"} {
+				if got := citations(tx, "user", session); got != want {
+					f.t.Errorf("%s questions keep %s, want %s", session.ItemType, got, want)
+				}
+				got := citations(tx, "assistant", session)
+				if got != answers[session.ID] || !strings.Contains(got, "segment_id") {
+					f.t.Errorf("%s answers cite %s, want %s", session.ItemType, got, answers[session.ID])
+				}
+			}
 			expect(tx, "replaced recording", item, "Q: Friday|Friday")
 			expect(tx, "unchanged recording", kept, "Q: Ana|Ana|Q: Older server|Older server")
 			expect(tx, "collection", both, "Q: Monday|Monday")
@@ -1229,5 +1266,27 @@ func TestHistoryLimitDoesNotSplitATurn(t *testing.T) {
 				f.t.Errorf("limit %d returns %q, want %q", limit, got, want)
 			}
 		}
+
+		// A limit out of range means 50, and the same rule holds there.
+		long := f.collection(kept)
+		f.ask(long, "Monday", kept)
+		f.exec(`INSERT INTO transcript_chat_messages(session_id,role,content,created_at)
+			SELECT $1,'user','later',clock_timestamp()+n*INTERVAL '1 millisecond' FROM generate_series(1,49) n`, long.ID)
+		for _, limit := range []int{0, -1, 201, 50} {
+			if got := load(long, limit); strings.Contains(got, "Monday") || strings.Count(got, "later") != 49 {
+				f.t.Errorf("limit %d returns an answer without its question: %q", limit, got)
+			}
+			if listed, err := f.db.ListChatMessages(f.ctx, long.ID, limit); err != nil || len(listed) != 50 {
+				f.t.Errorf("limit %d lists %d messages, want 50: %v", limit, len(listed), err)
+			}
+		}
 	})
+}
+
+func TestNormalizeChatMessageLimit(t *testing.T) {
+	for limit, want := range map[int]int{-1: 50, 0: 50, 1: 1, 50: 50, 200: 200, 201: 50} {
+		if got := normalizeChatMessageLimit(limit); got != want {
+			t.Errorf("limit %d becomes %d, want %d", limit, got, want)
+		}
+	}
 }

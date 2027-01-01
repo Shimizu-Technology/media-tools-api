@@ -92,6 +92,12 @@ Reading already handles an item answer whose transcript was replaced: it is set 
 - Item chats: the conversation is gone when the replacement commits. An old instance that finishes an answer after that cannot save it.
 - Collection chats: until the last old instance stops, it keeps showing and reusing out-of-date collection answers. It did so before this release, and this release does not make it worse.
 
+Three more effects can show while old and new instances run together. All of them are short-lived:
+
+- An old instance can read a recording, then open a new conversation after the replacement and save its answer there. If a new instance published the replacement, new instances set that answer aside. An old instance that serves `GET .../chat` shows it as current until the old instances stop.
+- A replacement published by an old worker keeps the automatic title of the earlier transcript in `original_name`, until a new instance replaces the transcript again or a person renames the recording.
+- An old instance does not remove the source records described below. An API client that reads `GET .../chat` directly can briefly see `source_revision`, `answer_id` and the item IDs in the `citations` of a question, until the old instances have drained. The web and iOS apps ignore them.
+
 **The follow-up** that stops deleting item conversations must merge only after every running instance has this release. It must also extend the cleanup below to answers without a record.
 
 ### How an answer remembers its transcript
@@ -102,7 +108,7 @@ Reading already handles an item answer whose transcript was replaced: it is set 
 
 The record is read from the question, so history is loaded in whole turns. When the message limit cuts off a question, its answer is left out too.
 
-A separate column would need a migration. Servers from before this change also read `transcript_chat_messages` with `SELECT *` and fail on a column they do not know, which would break chat during a rolling deploy or after a code rollback. Those servers and their web and iOS clients ignore a question's citations.
+A separate column would need a migration. Servers from before this change also read `transcript_chat_messages` with `SELECT *` and fail on a column they do not know, which would break chat during a rolling deploy or after a code rollback. Those servers pass a question's citations through, and their web and iOS clients ignore them.
 
 `source_revision` now also counts a transcript from before migration 061. When this release publishes, 1 always means a first result, and 2 or more always means a replacement.
 
@@ -127,10 +133,12 @@ The cost is that every collection answer from before this release is greyed out 
 No schema change is involved, but an older server reads every saved message as current and sends it to the model. So no older server may serve chat until publishing has stopped and the cleanup is done. This follows the same order as the schema rollback above.
 
 1. Close admission, including chat reads and questions, and stop automatic restarts of this release. Drain or stop every instance and worker that can publish a transcript, and confirm that each has exited. A replacement published after the cleanup could leave an answer the cleanup did not see.
-2. Keep the older build out of service. With the target database confirmed, run the statement below once.
+2. Keep the older build out of service. With the target database confirmed, run the two statements below once, in this order. The first one needs the records that the second one clears.
 3. Start the older build, confirm readiness, and only then reopen admission.
 
-The statement removes item answers whose recorded revision is no longer current. This release deletes those conversations itself, so expect `DELETE 0`. Any other count means something kept a conversation across a replacement.
+The `DELETE` removes item answers whose recorded revision is no longer current. This release deletes those conversations itself, so expect `DELETE 0`. Any other count means something kept a conversation across a replacement.
+
+The `UPDATE` clears the source records from every question. The older server returns `citations` as stored, so without this step `GET .../chat` would show internal fields to API clients. Questions have no citations of their own, and the citations of answers are not touched. Expect one row for every question saved by this release that is still there.
 
 <!-- rollback-cleanup: TestRollbackCleanupRemovesOutOfDateAnswers runs this block -->
 ```sql
@@ -140,8 +148,14 @@ USING transcript_chat_messages q
   JOIN audio_transcriptions a ON a.id = s.item_id
   CROSS JOIN LATERAL jsonb_array_elements(q.citations) r
 WHERE m.session_id = q.session_id
+  AND q.role = 'user'
   AND m.id::text IN (q.id::text, r->>'answer_id')
   AND (r->>'source_revision')::bigint <> a.source_revision;
+
+UPDATE transcript_chat_messages SET citations = '[]'::jsonb
+WHERE role = 'user' AND citations <> '[]'::jsonb;
 ```
 
-Collection conversations are left alone. The older server never separated them, so they return to how they worked before: it shows out-of-date collection answers as current and sends them to the model.
+No collection message is removed. The older server never separated out-of-date answers, so they return to how they worked before: it shows out-of-date collection answers as current and sends them to the model.
+
+**Rolling forward again is safe.** The cleared answers no longer have a record, so the rules for [answers without a record](#answers-without-a-record) apply. Every collection answer from before the rollback comes back as `source_untracked`, greyed out with **Ask again**, even if it is correct. Item answers are judged by the revision of their recording, so a correct answer about a recording that had been replaced before is set aside too.

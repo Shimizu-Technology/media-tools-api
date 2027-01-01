@@ -60,9 +60,10 @@ type ChatConversation struct {
 // chatSourceRecord is how a saved turn remembers one of its sources. The
 // records live in the citations of the question, which has none of its own.
 // A new column would need a migration and would break servers from before this
-// change, which read the table with SELECT *. They and their clients ignore a
-// question's citations. SegmentID stays empty so the record still decodes as
-// a citation there.
+// change, which read the table with SELECT *. Those servers return the records
+// from GET .../chat, and their web and iOS clients ignore them, so a rollback
+// clears them (docs/PROCESSING_LEASE_FENCING.md). SegmentID stays empty so the
+// record still decodes as a citation there.
 type chatSourceRecord struct {
 	SegmentID string `json:"segment_id"`
 	ItemType  string `json:"item_type"`
@@ -113,6 +114,7 @@ type chatSourceState struct {
 // must read evidence after this returns, so that Sources is never newer than
 // the evidence it vouches for.
 func (db *DB) LoadChatConversation(ctx context.Context, session *models.TranscriptChatSession, limit int, read ChatSources) (*ChatConversation, error) {
+	limit = normalizeChatMessageLimit(limit)
 	messages, err := db.ListChatMessages(ctx, session.ID, limit)
 	if err != nil {
 		return nil, err
