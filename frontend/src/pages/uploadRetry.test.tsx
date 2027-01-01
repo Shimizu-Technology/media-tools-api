@@ -12,6 +12,7 @@ const recording: PendingRecording = { id: 'draft-1', blob: new Blob(['audio'], {
 
 vi.mock('../lib/recordingStore', () => ({
   deleteRecordingDraft: async () => undefined,
+  isRecordingDraftGone: async () => false,
   listRecordingDrafts: async () => [recording],
   recoverInterruptedRecordings: async () => 0,
 }));
@@ -53,7 +54,7 @@ describe('trying a failed upload again', () => {
   }
 
   it('keeps a chosen file on the Add page', async () => {
-    server.queues.storage.push('network-error');
+    server.queues.storage.push(503);
     await open(CapturePage);
     const input = dom.container.querySelector<HTMLInputElement>('input[type="file"]')!;
     Object.defineProperty(input, 'files', { value: [new File(['audio'], 'lecture.m4a', { type: 'audio/mp4' })] });
@@ -63,7 +64,7 @@ describe('trying a failed upload again', () => {
   });
 
   it('keeps a recording on the Add page', async () => {
-    server.queues.storage.push('network-error');
+    server.queues.storage.push(503);
     await open(CapturePage);
     await act(async () => button('Upload')!.click());
     await until(() => expect(alert()).toContain('The recording is still saved on this device.'));
@@ -71,10 +72,26 @@ describe('trying a failed upload again', () => {
   });
 
   it('keeps a recording on Home', async () => {
-    server.queues.storage.push('network-error');
+    server.queues.storage.push(503);
     await open(HomePage);
     await act(async () => button('Transcribe')!.click());
     await until(() => expect(alert()).toContain('The recording is still saved on this device.'));
     await expectRetryToFinish();
+  });
+
+  it('does not offer to delete a recording while Home uploads it', async () => {
+    let finish = () => {};
+    const sending = new Promise<void>((resolve) => { finish = resolve; });
+    const answer = fetch;
+    vi.stubGlobal('fetch', async (...args: Parameters<typeof fetch>) => { if (String(args[0]).endsWith('/presign')) await sending; return answer(...args); });
+    await open(HomePage);
+    const deleteItem = () => Array.from(dom.container.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find((node) => node.textContent?.trim() === 'Delete');
+    await act(async () => dom.container.querySelector<HTMLButtonElement>('button[aria-label^="Options for the"]')!.click());
+    expect(deleteItem()?.disabled).toBe(false);
+    await act(async () => button('Transcribe')!.click());
+    await until(() => expect(dom.container.textContent).toContain('Uploading'));
+    expect(deleteItem()?.disabled).toBe(true);
+    await act(async () => finish());
+    await until(() => expect(dom.container.textContent).toContain('item page'));
   });
 });

@@ -12,7 +12,7 @@ import { isAbortError, recordingFileName, uploadFailureMessage } from '../lib/me
 import { greeting, limitNeedsYou, selectNeedsYou, type NeedsYouEntry } from '../lib/needsYou';
 import { createOperationSlot } from '../lib/operation';
 import { listRecordingDrafts, recoverInterruptedRecordings, type PendingRecording } from '../lib/recordingStore';
-import { discardRecording, uploadRecording } from '../lib/recordingUpload';
+import { discardRecording, RecordingGoneError, uploadRecording } from '../lib/recordingUpload';
 import { useAIProcessingConsent } from '../contexts/useAIProcessingConsent';
 import { useLibraryActivity } from '../contexts/useLibraryActivity';
 import { RecordCard } from '../components/home/RecordCard';
@@ -94,6 +94,11 @@ export function HomePage() {
     } catch (err) {
       if (!operation.live() || isAbortError(err)) return;
       setUpload(null);
+      if (err instanceof RecordingGoneError) {
+        setError(err.message);
+        await refreshRecordings();
+        return;
+      }
       setFailedUpload({ recording, message: `${uploadFailureMessage(err)} The recording is still saved on this device.` });
     }
   };
@@ -252,7 +257,7 @@ function NeedsYouRow({ entry, upload, retrying, onTranscribe, onDelete, onRetry 
           { label: 'Play or review', icon: <Play />, onSelect: () => navigate(APP_ROUTES.add) },
           { label: 'Download', icon: <Download />, onSelect: () => downloadBlob(recording.blob, recordingFileName(recording.mimeType, recording.createdAt)) },
           { kind: 'separator' },
-          { label: 'Delete', icon: <Trash2 />, tone: 'danger', onSelect: () => onDelete(recording) },
+          { label: 'Delete', icon: <Trash2 />, tone: 'danger', disabled: uploading, onSelect: () => onDelete(recording) },
         ]}
       />
     </AttentionRow>

@@ -9,7 +9,7 @@ import { formatClock, formatItemDate } from '../lib/format';
 import { addPDF, addVideoLink, classifyFile, isAbortError, looksLikeURL, recordingFileName, uploadAudio, uploadFailureMessage } from '../lib/mediaUpload';
 import { createOperationSlot } from '../lib/operation';
 import { listRecordingDrafts, recoverInterruptedRecordings, type PendingRecording } from '../lib/recordingStore';
-import { discardRecording, uploadRecording } from '../lib/recordingUpload';
+import { discardRecording, RecordingGoneError, uploadRecording } from '../lib/recordingUpload';
 import { recorderSupported, useRecorder } from '../hooks/useRecorder';
 import { useAIProcessingConsent } from '../contexts/useAIProcessingConsent';
 import { RecorderScreen } from '../components/capture/RecorderScreen';
@@ -143,7 +143,7 @@ export function CapturePage() {
     busyRef.current = true;
     setUpload({ label: 'Uploading your recording', progress: 0 });
     try {
-      const transcription = await uploadRecording(draft, (percent) => { if (operation.live()) setUpload((current) => current && { ...current, progress: percent < 0 ? null : percent }); }, operation.signal);
+      const transcription = await uploadRecording(draft, (percent) => { if (operation.live()) setUpload((current) => current && { ...current, progress: percent < 0 ? null : percent }); }, operation.signal, context.savedOnDevice);
       if (!operation.live()) return;
       release(draft.id);
       finishedOn(itemDetailPath('audio', transcription.id));
@@ -152,6 +152,12 @@ export function CapturePage() {
       if (!operation.live() || isAbortError(err)) return;
       busyRef.current = false;
       setUpload(null);
+      if (err instanceof RecordingGoneError) {
+        release(draft.id);
+        setError(err.message);
+        await refreshDrafts();
+        return;
+      }
       setFailedUpload({ held: { recording: draft, warning: context.warning ?? '', savedOnDevice: context.savedOnDevice } });
       setError(`${uploadFailureMessage(err)} ${context.savedOnDevice
         ? 'The recording is still saved on this device.'

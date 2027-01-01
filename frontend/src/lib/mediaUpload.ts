@@ -5,6 +5,7 @@ import {
   getErrorMessage,
   isAPIError,
   presignAudioUpload,
+  StorageUnreachableError,
   transcribeAudio,
   uploadAudioToPresignedUrl,
   type AudioTranscription,
@@ -62,20 +63,29 @@ export interface UploadMemory {
   recall(): StoredUpload | null;
   remember(stored: StoredUpload): void;
   forget(): void;
+  /** Whether this file already had its one attempt through the API. */
+  triedAPI(): boolean;
+  setTriedAPI(tried: boolean): void;
 }
 
 const storedByFile = new WeakMap<File, StoredUpload>();
+const triedAPIFiles = new WeakSet<File>();
 
 function memoryFor(file: File): UploadMemory {
   return {
     recall: () => storedByFile.get(file) ?? null,
     remember: (stored) => { storedByFile.set(file, stored); },
     forget: () => { storedByFile.delete(file); },
+    triedAPI: () => triedAPIFiles.has(file),
+    setTriedAPI: (tried) => { if (tried) triedAPIFiles.add(file); else triedAPIFiles.delete(file); },
   };
 }
 
+/** Its message already says everything the person needs, so nothing is added in front. */
+export class UploadStateError extends Error {}
+
 /** The whole file is in storage; only the server's confirmation is missing. */
-export class UnconfirmedUploadError extends Error {
+export class UnconfirmedUploadError extends UploadStateError {
   constructor(cause: unknown) {
     super('The file was sent, but Media Tools could not confirm it. Try again to finish. It will not be sent twice.', { cause });
     this.name = 'UnconfirmedUploadError';
@@ -84,7 +94,7 @@ export class UnconfirmedUploadError extends Error {
 
 /** What to tell the person, with the reason when there is one. */
 export function uploadFailureMessage(error: unknown): string {
-  if (error instanceof UnconfirmedUploadError) return error.message;
+  if (error instanceof UploadStateError) return error.message;
   if (isAPIError(error) && error.error === 'upload_already_completed') return 'This was already added. Look for it in your library.';
   // fetch reports every network failure as a TypeError with a browser-specific message.
   const reason = error instanceof TypeError ? 'The connection was lost. Check your internet connection.' : getErrorMessage(error);
@@ -92,12 +102,36 @@ export function uploadFailureMessage(error: unknown): string {
 }
 
 /**
- * Only a server that cannot take a direct upload at all gets the file through
- * the API (iOS has the same rule). In production that path is a proxy that gives
- * up after about 26 seconds, so a long file sent there always fails.
+ * A server that cannot take a direct upload at all gets the file through the API
+ * (iOS has the same rule). In production that path is a proxy that gives up after
+ * about 26 seconds, so a long file sent there always fails.
  */
 function needsUploadThroughAPI(error: unknown): boolean {
   return isAPIError(error) && (error.code === 404 || error.error === 'storage_unavailable');
+}
+
+/**
+ * Some networks reach Media Tools but block storage. A file this small can go
+ * through the proxy instead: 10 MB needs about 3 Mbps to arrive within its 26
+ * seconds, and is about ten minutes of speech recorded in a browser.
+ */
+export const MAX_API_FALLBACK_BYTES = 10 * 1024 * 1024;
+
+/**
+ * At most one attempt per file. If its answer is lost, the item may exist, and a
+ * second attempt could add it twice.
+ */
+async function sendThroughAPIOnce(file: File, memory: UploadMemory, signal?: AbortSignal): Promise<AudioTranscription> {
+  memory.setTriedAPI(true);
+  try {
+    return await transcribeAudio(file, signal);
+  } catch (error) {
+    if (signal?.aborted || isAbortError(error)) throw error;
+    if (isUnanswered(error)) throw new UploadStateError('Media Tools did not answer in time. Check your library before you try again, because the file may have been added.', { cause: error });
+    // A clear refusal added nothing, so a later try may come this way again.
+    memory.setTriedAPI(false);
+    throw error;
+  }
 }
 
 // About half a minute in total: long enough for an API restart.
@@ -108,10 +142,14 @@ function isUnanswered(error: unknown): boolean {
   return !isAPIError(error) || error.code >= 500;
 }
 
-/** The server no longer accepts this stored file, and no item was made from it, so it has to be sent again. */
+/**
+ * The only answers that mean "send it again": storage does not have the file, the
+ * server just deleted it for having the wrong size, or the server has neither an
+ * upload nor an item for it. Anything less certain, such as storage_error, keeps
+ * the stored file and asks again.
+ */
 function isStoredUploadGone(error: unknown): boolean {
-  const reason = error instanceof UnconfirmedUploadError ? error.cause : error;
-  return isAPIError(reason) && ['forbidden', 'invalid_upload_completion', 'invalid_upload_size', 'storage_error'].includes(reason.error);
+  return isAPIError(error) && ['upload_not_found', 'invalid_upload_size', 'forbidden'].includes(error.error);
 }
 
 function wait(ms: number, signal?: AbortSignal): Promise<void> {
@@ -142,7 +180,8 @@ async function confirmUpload(stored: StoredUpload, sizeBytes: number, signal?: A
   }
 }
 
-async function sendAudio(file: File, memory: UploadMemory, onProgress?: (percent: number) => void, signal?: AbortSignal): Promise<AudioTranscription> {
+/** The caller forgets the stored file once nothing could send it again. */
+export async function sendAudio(file: File, memory: UploadMemory, onProgress?: (percent: number) => void, signal?: AbortSignal): Promise<AudioTranscription> {
   const earlier = memory.recall();
   if (earlier) {
     onProgress?.(-1);
@@ -162,11 +201,23 @@ async function sendAudio(file: File, memory: UploadMemory, onProgress?: (percent
     onProgress?.(-1);
     return transcribeAudio(file, signal);
   }
-  await uploadAudioToPresignedUrl(presign.upload_url, file, { onProgress, signal });
+  try {
+    await uploadAudioToPresignedUrl(presign.upload_url, file, { onProgress, signal });
+  } catch (error) {
+    if (signal?.aborted || !(error instanceof StorageUnreachableError) || earlier || file.size > MAX_API_FALLBACK_BYTES || memory.triedAPI()) throw error;
+    onProgress?.(-1);
+    return sendThroughAPIOnce(file, memory, signal);
+  }
   const stored = { objectKey: presign.object_key, name: file.name };
   memory.remember(stored);
   onProgress?.(-1);
-  return confirmUpload(stored, file.size, signal);
+  try {
+    return await confirmUpload(stored, file.size, signal);
+  } catch (error) {
+    // Sending again waits for the person, so a file that is refused every time cannot loop.
+    if (isStoredUploadGone(error)) memory.forget();
+    throw error;
+  }
 }
 
 /**
@@ -179,8 +230,8 @@ export async function uploadAudio(
   file: File,
   onProgress?: (percent: number) => void,
   signal?: AbortSignal,
-  memory: UploadMemory = memoryFor(file),
 ): Promise<AudioTranscription> {
+  const memory = memoryFor(file);
   const transcription = await sendAudio(file, memory, onProgress, signal);
   memory.forget();
   notifyLibraryActivityChanged();

@@ -57,7 +57,7 @@ a real phone.
 - Request and response body size limits and the proxy timeout for large
   multipart uploads. The 3 MB test is small; the app uses a direct presigned
   S3 upload and sends the file through the API only when the server has no
-  storage configured.
+  storage configured, or once for a file up to 10 MB when storage is unreachable.
 - That real `X-Nf-Sign` / `X-Nf-Client-Connection-Ip` values validate against
   `NETLIFY_PROXY_SIGNATURE_SECRET`. The stand-in signs with the same HS256 shape,
   and the server accepted every call, but client-IP effects were not observed.

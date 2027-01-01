@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -22,9 +23,23 @@ import (
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/storage"
 )
 
-// The web and iOS clients repeat a completion whose reply was lost. That is only
-// safe while every repeat with the same object key returns the same item.
-func TestDirectUploadReportsItsLinkLifetimeAndCompletesOnce(t *testing.T) {
+const uploadFixtureSize = 1234
+
+// uploadFixture is a real database with two actors and a fake S3.
+type uploadFixture struct {
+	db *database.DB
+	// head answers every check of a stored file.
+	head  func() (*http.Response, error)
+	actor string
+}
+
+func headStatus(status int) func() (*http.Response, error) {
+	return func() (*http.Response, error) {
+		return &http.Response{StatusCode: status, ContentLength: uploadFixtureSize, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}, nil
+	}
+}
+
+func newUploadFixture(t *testing.T) (*uploadFixture, func(path string, body any, wantStatus int, out any), func() string) {
 	databaseURL := os.Getenv("TEST_DATABASE_URL")
 	if databaseURL == "" {
 		t.Skip("TEST_DATABASE_URL is not set")
@@ -33,25 +48,33 @@ func TestDirectUploadReportsItsLinkLifetimeAndCompletesOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	t.Cleanup(func() { db.Close() })
 	if err := db.RunMigrations(filepath.Join("..", "..", "migrations")); err != nil {
 		t.Fatal(err)
 	}
-	keyID := uuid.NewString()
-	if _, err := db.Exec(`INSERT INTO api_keys(id,key_hash,key_prefix,name) VALUES($1,$2,'test','Upload fixture')`, keyID, uuid.NewString()); err != nil {
-		t.Fatal(err)
+	f := &uploadFixture{db: db, head: headStatus(http.StatusOK)}
+	newActor := func() string {
+		keyID := uuid.NewString()
+		if _, err := db.Exec(`INSERT INTO api_keys(id,key_hash,key_prefix,name) VALUES($1,$2,'test','Upload fixture')`, keyID, uuid.NewString()); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			db.Exec(`DELETE FROM background_jobs WHERE resource_id IN (SELECT id FROM audio_transcriptions WHERE api_key_id=$1)`, keyID)
+			db.Exec(`DELETE FROM audio_transcriptions WHERE api_key_id=$1`, keyID)
+			db.Exec(`DELETE FROM api_keys WHERE id=$1`, keyID)
+		})
+		return keyID
 	}
-	defer db.Exec(`DELETE FROM api_keys WHERE id=$1`, keyID)
+	f.actor = newActor()
 
-	const size = 1234
 	original := http.DefaultTransport
 	http.DefaultTransport = pipelineTransport(func(r *http.Request) (*http.Response, error) {
 		if r.Method != http.MethodHead {
 			return nil, fmt.Errorf("unexpected %s to storage", r.Method)
 		}
-		return &http.Response{StatusCode: 200, ContentLength: size, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}, nil
+		return f.head()
 	})
-	defer func() { http.DefaultTransport = original }()
+	t.Cleanup(func() { http.DefaultTransport = original })
 
 	h := &Handler{
 		DB:               db,
@@ -59,7 +82,7 @@ func TestDirectUploadReportsItsLinkLifetimeAndCompletesOnce(t *testing.T) {
 		AudioStorage:     storage.NewS3("synthetic", "synthetic", "", "test-region", "test-bucket", "", 15),
 	}
 	router := gin.New()
-	router.Use(func(c *gin.Context) { c.Set("api_key", &models.APIKey{ID: keyID}) })
+	router.Use(func(c *gin.Context) { c.Set("api_key", &models.APIKey{ID: f.actor}) })
 	router.POST("/presign", h.PresignAudioUpload)
 	router.POST("/complete", h.CompleteAudioUpload)
 	post := func(path string, body any, wantStatus int, out any) {
@@ -76,13 +99,27 @@ func TestDirectUploadReportsItsLinkLifetimeAndCompletesOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	return f, post, newActor
+}
 
-	var presign struct {
-		UploadURL string `json:"upload_url"`
-		ObjectKey string `json:"object_key"`
-		ExpiresIn string `json:"expires_in"`
-	}
-	post("/presign", AudioUploadPresignRequest{Filename: "long.m4a", ContentType: "audio/mp4", SizeBytes: size}, http.StatusOK, &presign)
+type presignReply struct {
+	UploadURL string `json:"upload_url"`
+	ObjectKey string `json:"object_key"`
+	ExpiresIn string `json:"expires_in"`
+}
+
+var uploadFixtureRequest = AudioUploadPresignRequest{Filename: "long.m4a", ContentType: "audio/mp4", SizeBytes: uploadFixtureSize}
+
+func completionOf(objectKey string) AudioUploadCompleteRequest {
+	return AudioUploadCompleteRequest{ObjectKey: objectKey, OriginalName: "long.m4a", SizeBytes: uploadFixtureSize}
+}
+
+// The web and iOS clients repeat a completion whose reply was lost. That is only
+// safe while every repeat with the same object key returns the same item.
+func TestDirectUploadReportsItsLinkLifetimeAndCompletesOnce(t *testing.T) {
+	f, post, _ := newUploadFixture(t)
+	var presign presignReply
+	post("/presign", uploadFixtureRequest, http.StatusOK, &presign)
 	link, err := url.Parse(presign.UploadURL)
 	if err != nil {
 		t.Fatal(err)
@@ -91,17 +128,71 @@ func TestDirectUploadReportsItsLinkLifetimeAndCompletesOnce(t *testing.T) {
 		t.Errorf("reported lifetime %q, signed for %ss; want 360m and 21600s", presign.ExpiresIn, link.Query().Get("X-Amz-Expires"))
 	}
 
-	completion := AudioUploadCompleteRequest{ObjectKey: presign.ObjectKey, OriginalName: "long.m4a", SizeBytes: size}
+	completion := completionOf(presign.ObjectKey)
 	var first, second models.AudioTranscription
 	post("/complete", completion, http.StatusAccepted, &first)
-	defer db.Exec(`DELETE FROM background_jobs WHERE resource_id=$1`, first.ID)
-	defer db.Exec(`DELETE FROM audio_transcriptions WHERE audio_s3_key=$1`, presign.ObjectKey)
 	post("/complete", completion, http.StatusAccepted, &second)
 	var items int
-	if err := db.Get(&items, `SELECT count(*) FROM audio_transcriptions WHERE audio_s3_key=$1`, presign.ObjectKey); err != nil {
+	if err := f.db.Get(&items, `SELECT count(*) FROM audio_transcriptions WHERE audio_s3_key=$1`, presign.ObjectKey); err != nil {
 		t.Fatal(err)
 	}
 	if first.ID == "" || second.ID != first.ID || items != 1 {
 		t.Errorf("repeat completion returned %q after %q with %d items; want one item", second.ID, first.ID, items)
 	}
+}
+
+// Clients send the whole recording again after upload_not_found, so only S3's own
+// "not found" may produce it. S3 answers 403 for a missing object when the
+// credentials may not list the bucket, which is why a 403 proves nothing.
+func TestOnlyAMissingFileIsReportedAsMissing(t *testing.T) {
+	f, post, _ := newUploadFixture(t)
+	var presign presignReply
+	post("/presign", uploadFixtureRequest, http.StatusOK, &presign)
+	timeout := func() (*http.Response, error) { return nil, context.DeadlineExceeded }
+
+	for _, test := range []struct {
+		name   string
+		head   func() (*http.Response, error)
+		status int
+		code   string
+	}{
+		{"timeout", timeout, http.StatusBadGateway, "storage_error"},
+		{"403", headStatus(http.StatusForbidden), http.StatusBadGateway, "storage_error"},
+		{"503", headStatus(http.StatusServiceUnavailable), http.StatusBadGateway, "storage_error"},
+		{"404", headStatus(http.StatusNotFound), http.StatusNotFound, "upload_not_found"},
+	} {
+		f.head = test.head
+		var reply models.ErrorResponse
+		post("/complete", completionOf(presign.ObjectKey), test.status, &reply)
+		if reply.Error != test.code {
+			t.Errorf("%s: error = %q, want %q", test.name, reply.Error, test.code)
+		}
+	}
+
+	// None of those answers used up the upload.
+	f.head = headStatus(http.StatusOK)
+	var item models.AudioTranscription
+	post("/complete", completionOf(presign.ObjectKey), http.StatusAccepted, &item)
+}
+
+func TestAnExpiredUploadStillReturnsTheItemItMade(t *testing.T) {
+	f, post, newActor := newUploadFixture(t)
+	var used, unused presignReply
+	post("/presign", uploadFixtureRequest, http.StatusOK, &used)
+	post("/presign", uploadFixtureRequest, http.StatusOK, &unused)
+	var first, late models.AudioTranscription
+	post("/complete", completionOf(used.ObjectKey), http.StatusAccepted, &first)
+	if _, err := f.db.Exec(`UPDATE audio_upload_sessions SET expires_at = NOW() - INTERVAL '1 day' WHERE api_key_id=$1`, f.actor); err != nil {
+		t.Fatal(err)
+	}
+
+	post("/complete", completionOf(used.ObjectKey), http.StatusAccepted, &late)
+	if first.ID == "" || late.ID != first.ID {
+		t.Errorf("late completion returned %q, want the first item %q", late.ID, first.ID)
+	}
+
+	var refused models.ErrorResponse
+	post("/complete", completionOf(unused.ObjectKey), http.StatusForbidden, &refused)
+	f.actor = newActor()
+	post("/complete", completionOf(used.ObjectKey), http.StatusForbidden, &refused)
 }

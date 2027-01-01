@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -43,6 +44,12 @@ const (
 	// controlRequestTimeout covers requests that carry no recording data.
 	controlRequestTimeout = 2 * time.Minute
 )
+
+// ErrObjectNotFound means S3 answered that the object does not exist. Clients send
+// a recording again because of it, so nothing less certain may be reported as it.
+// In particular, S3 answers 403 for a missing object when the credentials may not
+// list the bucket, and a 403 can also mean the object is there but unreadable.
+var ErrObjectNotFound = errors.New("object not found")
 
 type S3 struct {
 	accessKey  string
@@ -198,6 +205,9 @@ func (s *S3) HeadObject(ctx context.Context, key string) (*ObjectInfo, error) {
 		return nil, fmt.Errorf("head request failed: %w", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, ErrObjectNotFound
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("head failed: status %d", resp.StatusCode)
 	}

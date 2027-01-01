@@ -145,3 +145,16 @@ func TestUploadLinksOutlivePlaybackLinks(t *testing.T) {
 		t.Errorf("UploadURLExpiry with a session token = %s, want 1h", got)
 	}
 }
+
+func TestHeadObjectReportsOnlyA404AsMissing(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError} {
+		s := testS3("")
+		s.client.Transport = fakeTransport(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: status, Header: make(http.Header), Body: http.NoBody}, nil
+		})
+		_, err := s.HeadObject(context.Background(), "key")
+		if err == nil || errors.Is(err, ErrObjectNotFound) != (status == http.StatusNotFound) {
+			t.Errorf("status %d: error = %v", status, err)
+		}
+	}
+}

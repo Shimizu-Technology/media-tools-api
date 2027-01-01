@@ -30,6 +30,7 @@ import (
 	"github.com/Shimizu-Technology/media-tools-api/internal/middleware"
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/diagnostics"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/storage"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/worker"
 )
 
@@ -448,6 +449,20 @@ func (h *Handler) CompleteAudioUpload(c *gin.Context) {
 			return
 		}
 
+		// An expired session can still have made an item. A client whose reply was
+		// lost may ask days later, and a refusal would make it send the file again.
+		existing, findErr := h.DB.GetAudioTranscriptionByS3KeyForActor(
+			c.Request.Context(), req.ObjectKey, actor.UserID, actor.APIKeyID,
+		)
+		if findErr == nil {
+			c.JSON(http.StatusAccepted, existing)
+			return
+		}
+		if !errors.Is(findErr, sql.ErrNoRows) {
+			c.JSON(http.StatusServiceUnavailable, models.ErrorResponse{Error: "database_unavailable", Message: "Please try again shortly", Code: http.StatusServiceUnavailable})
+			return
+		}
+
 		c.JSON(http.StatusForbidden, models.ErrorResponse{
 			Error:   "forbidden",
 			Message: "Upload session not found, expired, or not owned by you",
@@ -475,7 +490,17 @@ func (h *Handler) CompleteAudioUpload(c *gin.Context) {
 	}
 
 	objectInfo, err := h.AudioStorage.HeadObject(c.Request.Context(), req.ObjectKey)
+	if errors.Is(err, storage.ErrObjectNotFound) {
+		// The only answer that tells a client to send the file again.
+		c.JSON(http.StatusNotFound, models.ErrorResponse{
+			Error:   "upload_not_found",
+			Message: "The uploaded file is not in storage. Send it again.",
+			Code:    http.StatusNotFound,
+		})
+		return
+	}
 	if err != nil {
+		log.Printf("⚠️  Could not verify upload %s: %v", req.ObjectKey, err)
 		c.JSON(http.StatusBadGateway, models.ErrorResponse{
 			Error:   "storage_error",
 			Message: "Uploaded object could not be verified",

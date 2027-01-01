@@ -21,7 +21,7 @@
 # Security headers for the served app. The API keeps its own policy.
 # - style-src-attr: components set inline style attributes.
 # - connect-src amazonaws.com: audio uploads PUT straight to a presigned S3 URL
-#   (without this origin every audio upload fails; the app does not send the file
+#   (without this origin uploads over 10 MB fail; the app sends only smaller files
 #   through the Netlify proxy instead, which times out on long recordings).
 # - frame-src youtube.com: the source-video player on transcript pages.
 # No Clerk origins: the web app no longer loads Clerk.
