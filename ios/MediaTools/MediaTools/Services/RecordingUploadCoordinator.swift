@@ -42,13 +42,18 @@ protocol RecordingUploadServicing: AnyObject {
 
 extension MediaToolsService: RecordingUploadServicing {}
 
+@MainActor
+protocol BackgroundTimeHolding: AnyObject {
+    func end()
+}
+
 /// Finishing a request after the app leaves the foreground needs a little time
 /// from iOS. Without this, stopping from the lock screen or a Live Activity can
 /// suspend the app before the presigned request hands off to the background
 /// session. The recording stays safe either way; this only avoids waiting for
 /// the next time the app opens.
 @MainActor
-private final class BackgroundTimeLease {
+private final class BackgroundTimeLease: BackgroundTimeHolding {
     private var identifier: UIBackgroundTaskIdentifier = .invalid
 
     init(name: String) {
@@ -116,6 +121,20 @@ final class RecordingUploadCoordinator: BackgroundUploadEventReceiving {
     private var undeterminedClaimRetries = 0
     private let undeterminedClaimRetryDelay: Duration
     static let maximumUndeterminedClaimRetries = 5
+    /// iOS gives an app about 30 seconds after waking it or leaving the foreground.
+    /// A retry due within this time can still start; a later one waits until the
+    /// app next runs, because shortening the wait would break the backoff.
+    static let longestBackgroundRetryWait: TimeInterval = 20
+    private let beginBackgroundTime: @MainActor (String) -> any BackgroundTimeHolding
+    /// Retries short enough to hold background time for. Entries outlive their retry.
+    private var urgentRetries: Set<UUID> = []
+
+    private enum RetryStep {
+        case send
+        case complete
+        /// iOS has no transfer and no result was seen, so ask the server.
+        case checkMissedResult
+    }
 
     /// `token` lets a cancelled send finish without clearing the send that
     /// replaced it after the same account signed back in.
@@ -135,7 +154,10 @@ final class RecordingUploadCoordinator: BackgroundUploadEventReceiving {
         isForeground: @escaping @MainActor () -> Bool = {
             UIApplication.shared.applicationState == .active
         },
-        undeterminedClaimRetryDelay: Duration = .seconds(5)
+        undeterminedClaimRetryDelay: Duration = .seconds(5),
+        beginBackgroundTime: @escaping @MainActor (String) -> any BackgroundTimeHolding = {
+            BackgroundTimeLease(name: $0)
+        }
     ) {
         self.recorder = recorder ?? .shared
         self.service = service
@@ -154,6 +176,7 @@ final class RecordingUploadCoordinator: BackgroundUploadEventReceiving {
         #endif
         self.isForeground = isForeground
         self.undeterminedClaimRetryDelay = undeterminedClaimRetryDelay
+        self.beginBackgroundTime = beginBackgroundTime
         watches = (try? self.watchStore?.load()) ?? []
         transport.receiver = self
         self.recorder.onSavedRecordingsChanged = { [weak self] in
@@ -388,7 +411,7 @@ final class RecordingUploadCoordinator: BackgroundUploadEventReceiving {
 
     private func sendSharedDocument(_ item: ShareInboxStore.Item, ownerID: String) {
         guard sharedDocumentSends[item.id] == nil, item.ownerID == ownerID else { return }
-        let lease = BackgroundTimeLease(name: "share-\(item.id.uuidString)")
+        let lease = beginBackgroundTime("share-\(item.id.uuidString)")
         let token = UUID()
         let task = Task { [weak self] in
             defer { lease.end() }
@@ -702,6 +725,13 @@ final class RecordingUploadCoordinator: BackgroundUploadEventReceiving {
                     recordingID: recording.id,
                     expectedOwnerID: reconciledOwnerID
                 ) else { continue }
+                // After a restart and before the first unlock, this app cannot read its
+                // recordings, so the result of a finished upload goes unheard. The
+                // server can say whether the file arrived. A share has its own claim.
+                if recording.shareUploadSessionIdentifier == nil, recording.uploadObjectKey != nil {
+                    self.finalize(recordingID: recording.id, afterMissedResult: true)
+                    continue
+                }
                 switch self.recorder.takeOverShareUpload(recording) {
                 case .finishedByExtension:
                     self.recorder.markUploadFinalizing(recording.id)
@@ -817,6 +847,7 @@ final class RecordingUploadCoordinator: BackgroundUploadEventReceiving {
         case .completed(let metadata):
             retryTasks[metadata.recordingID]?.cancel()
             retryTasks[metadata.recordingID] = nil
+            retryAttempts[metadata.recordingID] = nil
             recorder.markUploadFinalizing(metadata.recordingID)
             finalize(recordingID: metadata.recordingID)
         case .failed(let metadata, let message, let shouldRetry):
@@ -824,6 +855,10 @@ final class RecordingUploadCoordinator: BackgroundUploadEventReceiving {
             // already returned to the saved state, and must stay there.
             guard recorder.recording(withID: metadata.recordingID)?.state != .ready else { return }
             if shouldRetry {
+                retryAttempts[metadata.recordingID] = max(
+                    retryAttempts[metadata.recordingID] ?? 0,
+                    metadata.retryAttempt ?? 0
+                )
                 recorder.markWaitingForUpload(
                     metadata.recordingID,
                     message: "Upload paused. Media Tools will retry automatically."
@@ -846,7 +881,7 @@ final class RecordingUploadCoordinator: BackgroundUploadEventReceiving {
               let fileURL = recorder.fileURL(for: recording)
         else { return }
 
-        let lease = BackgroundTimeLease(name: "upload-\(recordingID.uuidString)")
+        let lease = beginBackgroundTime("upload-\(recordingID.uuidString)")
         uploadTasks[recordingID] = Task { [weak self] in
             defer { lease.end() }
             guard let self else { return }
@@ -884,7 +919,8 @@ final class RecordingUploadCoordinator: BackgroundUploadEventReceiving {
                     objectKey: presign.objectKey,
                     sizeBytes: size.int64Value,
                     mimeType: mimeType,
-                    contentType: recording.contentType
+                    contentType: recording.contentType,
+                    retryAttempt: self.retryAttempts[recordingID]
                 )
                 try self.transport.enqueue(
                     fileURL: fileURL,
@@ -899,7 +935,8 @@ final class RecordingUploadCoordinator: BackgroundUploadEventReceiving {
                         taskIdentifier: taskIdentifier
                     )
                 }
-                self.retryAttempts[recordingID] = 0
+                // The attempt count stays until the file arrives. Resetting it here
+                // would send a file that storage keeps refusing every two seconds.
                 self.statusMessage = "Uploading in the background"
             } catch let apiError as APIError where apiError.permitsMultipartUploadFallback {
                 guard self.isActiveOwner(
@@ -950,22 +987,34 @@ final class RecordingUploadCoordinator: BackgroundUploadEventReceiving {
         }
     }
 
-    private func finalize(recordingID: UUID) {
+    /// Turns a stored file into an item. The server answers repeats with the same item.
+    ///
+    /// With `afterMissedResult`, nobody knows yet whether the file arrived. The
+    /// recording stays `.uploading` while the server is asked, so ending the app
+    /// midway asks again, and only a clear no sends the file a second time.
+    private func finalize(recordingID: UUID, afterMissedResult: Bool = false) {
         guard uploadTasks[recordingID] == nil,
               let recording = recorder.recording(withID: recordingID),
               let ownerID = recording.ownerID,
               aiProcessingConsent.hasConsent(ownerID: ownerID),
               isActiveOwner(recordingID: recordingID, expectedOwnerID: ownerID),
-              recording.state == .finalizingUpload,
+              recording.state == (afterMissedResult ? .uploading : .finalizingUpload),
               let objectKey = recording.uploadObjectKey,
               let sizeBytes = recording.uploadSizeBytes
         else { return }
 
-        let lease = BackgroundTimeLease(name: "finalize-\(recordingID.uuidString)")
+        let lease = beginBackgroundTime("finalize-\(recordingID.uuidString)")
         uploadTasks[recordingID] = Task { [weak self] in
             defer { lease.end() }
             guard let self else { return }
-            defer { self.uploadTasks[recordingID] = nil }
+            var mustSendAgain = false
+            defer {
+                self.uploadTasks[recordingID] = nil
+                if mustSendAgain { self.process(recordingID: recordingID) }
+            }
+            if afterMissedResult, await self.transport.activeRecordingIDs().contains(recordingID) {
+                return
+            }
             guard self.isActiveOwner(
                 recordingID: recordingID,
                 expectedOwnerID: ownerID
@@ -991,11 +1040,24 @@ final class RecordingUploadCoordinator: BackgroundUploadEventReceiving {
                     recordingID: recordingID,
                     expectedOwnerID: ownerID
                 ), !Task.isCancelled else { return }
-                if Self.isAuthenticationFailure(error) {
+                if afterMissedResult, Self.saysFileIsNotStored(error) {
+                    self.recorder.markWaitingForUpload(
+                        recordingID,
+                        message: "The interrupted upload will resume automatically."
+                    )
+                    self.retryTasks[recordingID]?.cancel()
+                    self.retryTasks[recordingID] = nil
+                    mustSendAgain = true
+                } else if afterMissedResult, Self.isAuthenticationFailure(error) {
+                    // Signing in looks for unfinished transfers again.
+                    self.statusMessage = "Recording is safe on this iPhone. Sign in to finish sending it."
+                } else if afterMissedResult, Self.isRetryable(error) {
+                    self.scheduleRetry(recordingID: recordingID, step: .checkMissedResult, after: error)
+                } else if Self.isAuthenticationFailure(error) {
                     self.pauseForAuthentication(recordingID: recordingID, finalizing: true)
                 } else if Self.isRetryable(error) {
                     self.statusMessage = "Upload is safe. Finishing will retry automatically."
-                    self.scheduleRetry(recordingID: recordingID, finalizing: true, after: error)
+                    self.scheduleRetry(recordingID: recordingID, step: .complete, after: error)
                 } else {
                     self.recorder.markUploadFailed(recordingID, message: error.localizedDescription)
                     self.statusMessage = error.localizedDescription
@@ -1229,21 +1291,54 @@ final class RecordingUploadCoordinator: BackgroundUploadEventReceiving {
 
     /// `error` is what made this retry necessary. A 429 says how long the server
     /// wants to be left alone, and retrying before then only earns another 429.
-    private func scheduleRetry(recordingID: UUID, finalizing: Bool = false, after error: Error? = nil) {
+    ///
+    /// A short wait holds background time, so the retry starts even if the person has
+    /// left the app or iOS only woke it to report the failure.
+    private func scheduleRetry(recordingID: UUID, step: RetryStep = .send, after error: Error? = nil) {
         guard retryTasks[recordingID] == nil else { return }
         let attempt = (retryAttempts[recordingID] ?? 0) + 1
         retryAttempts[recordingID] = attempt
         let delay = Self.retryDelay(attempt: attempt, serverWait: error.flatMap(Self.serverRequestedWait))
+        let isUrgent = delay <= Self.longestBackgroundRetryWait
+        let lease = isUrgent ? beginBackgroundTime("retry-\(recordingID.uuidString)") : nil
+        if isUrgent {
+            urgentRetries.insert(recordingID)
+        } else {
+            urgentRetries.remove(recordingID)
+        }
         retryTasks[recordingID] = Task { [weak self] in
+            // The step below takes its own lease before this one ends.
+            defer { lease?.end() }
             try? await Task.sleep(for: .seconds(delay))
             guard let self, !Task.isCancelled else { return }
             self.retryTasks[recordingID] = nil
-            if finalizing {
-                self.finalize(recordingID: recordingID)
-            } else {
+            switch step {
+            case .send:
                 self.process(recordingID: recordingID)
+            case .complete:
+                self.finalize(recordingID: recordingID)
+            case .checkMissedResult:
+                self.finalize(recordingID: recordingID, afterMissedResult: true)
             }
         }
+    }
+
+    /// iOS suspends the app once it hears that background events are handled. Waiting
+    /// here first lets a short retry reach iOS as a new transfer.
+    func finishUrgentUploadWork() async {
+        let deadline = ContinuousClock.now + .seconds(Self.longestBackgroundRetryWait)
+        while ContinuousClock.now < deadline, !Task.isCancelled,
+              !uploadTasks.isEmpty || urgentRetries.contains(where: { retryTasks[$0] != nil }) {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+    }
+
+    /// Nothing was made from this upload, and the server cannot find its file or no
+    /// longer accepts it.
+    private static func saysFileIsNotStored(_ error: Error) -> Bool {
+        guard case APIError.httpError(_, let code?, _) = error else { return false }
+        return ["storage_error", "invalid_upload_size", "invalid_upload_completion", "forbidden"]
+            .contains(code)
     }
 
     private static func isRetryable(_ error: Error) -> Bool {

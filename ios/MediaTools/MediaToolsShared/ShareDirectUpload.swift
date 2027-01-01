@@ -47,6 +47,9 @@ struct BackgroundUploadMetadata: Codable, Equatable, Sendable {
     let sizeBytes: Int64
     let mimeType: String
     let contentType: String
+    /// How many retries came before this transfer. iOS may end the app while the
+    /// transfer runs, and the backoff must not start over when it comes back.
+    let retryAttempt: Int?
 
     init(
         recordingID: UUID,
@@ -55,7 +58,8 @@ struct BackgroundUploadMetadata: Codable, Equatable, Sendable {
         objectKey: String,
         sizeBytes: Int64,
         mimeType: String,
-        contentType: String
+        contentType: String,
+        retryAttempt: Int? = nil
     ) {
         self.recordingID = recordingID
         self.ownerID = ownerID
@@ -64,6 +68,7 @@ struct BackgroundUploadMetadata: Codable, Equatable, Sendable {
         self.sizeBytes = sizeBytes
         self.mimeType = mimeType
         self.contentType = contentType
+        self.retryAttempt = retryAttempt
     }
 }
 
