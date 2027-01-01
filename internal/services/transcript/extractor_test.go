@@ -504,6 +504,8 @@ func TestBuildBaseArgs_IncludesCookiesAndProxy(t *testing.T) {
 type fakeVideoSpeech struct {
 	availability func() error
 	calls        int
+	result       *WhisperResult
+	timeLeft     time.Duration
 }
 
 func (f *fakeVideoSpeech) CheckAvailability() error {
@@ -518,6 +520,12 @@ func (f *fakeVideoSpeech) TranscribeForYouTube(ctx context.Context, _ io.Reader,
 		return nil, err
 	}
 	f.calls++
+	if deadline, ok := ctx.Deadline(); ok {
+		f.timeLeft = time.Until(deadline)
+	}
+	if f.result != nil {
+		return f.result, nil
+	}
 	return &WhisperResult{Text: "Synthetic video speech", Duration: 5}, nil
 }
 
@@ -573,6 +581,57 @@ func TestDurationGuardRejectsBeforeWhisperFallback(t *testing.T) {
 	}
 	if calls != 1 || speech.calls != 0 {
 		t.Fatalf("guard calls=%d, speech calls=%d", calls, speech.calls)
+	}
+}
+
+func TestVideoSpeechKeepsRepeatedWordsAndCloseCitations(t *testing.T) {
+	segments := []Segment{
+		{StartMS: 0, EndMS: 9_000, Text: "For help you should Call Guam"},
+		{StartMS: 9_000, EndMS: 15_000, Text: "Call Guam now"},
+		{StartMS: 15_000, EndMS: 30_000, Text: "now"},
+	}
+	for name, test := range map[string]struct {
+		maxPassage time.Duration
+		want       int
+	}{"whisper-1": {0, 1}, "pieces": {15 * time.Second, 2}} {
+		speech := &fakeVideoSpeech{
+			availability: func() error { return nil },
+			result:       &WhisperResult{Duration: 30, Segments: segments, MaxPassage: test.maxPassage},
+		}
+		extractor := fakeVideoExtractor(t, false)
+		extractor.SetWhisperFallback(speech)
+		got, err := extractor.ExtractFromURL(t.Context(), "https://example.invalid/video", "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Transcript != "For help you should Call Guam Call Guam now now" || len(got.Segments) != test.want {
+			t.Errorf("%s: %q in %d citations, want every spoken word in %d", name, got.Transcript, len(got.Segments), test.want)
+		}
+	}
+	// Rolling captions repeat themselves, so they still lose the repeated words.
+	if got := groupTimedSegments(segments, 30*time.Second, 700, appendNovelCaptionText); len(got) != 1 || got[0].Text != "For help you should Call Guam now" {
+		t.Errorf("captions = %+v", got)
+	}
+}
+
+func TestVideoSpeechDeadlineGrowsWithTheAudio(t *testing.T) {
+	speech := &fakeVideoSpeech{availability: func() error { return nil }}
+	extractor := fakeVideoExtractor(t, false)
+	extractor.SetWhisperFallback(speech)
+	// Two hours at 64 kbps, as a file without content that takes no disk space.
+	script, err := os.ReadFile(extractor.ytDlpPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	long := strings.Replace(string(script), `printf '%s' 'synthetic audio' > "$output"`, `dd if=/dev/zero of="$output" bs=1 count=0 seek=57600000 2>/dev/null`, 1)
+	if err := os.WriteFile(extractor.ytDlpPath, []byte(long), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := extractor.ExtractFromURL(t.Context(), "https://example.invalid/video", "test"); err != nil {
+		t.Fatal(err)
+	}
+	if speech.timeLeft < 64*time.Minute || speech.timeLeft > 65*time.Minute {
+		t.Errorf("two hours of audio got %v, want about 65 minutes", speech.timeLeft)
 	}
 }
 

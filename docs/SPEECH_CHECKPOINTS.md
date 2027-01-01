@@ -116,13 +116,38 @@ so a citation can start up to 15 seconds before its words.
   fingerprint, so pieces and `whisper-1` chunks are never joined. A recording in
   progress during a switch starts over with the new model. Its older chunks stay
   saved, and are used again if the switch is undone before it finishes.
-- A piece without words is often an ordinary pause. It is reported as silence
-  only when a whole minute of the recording had no words, as with 60-second
-  chunks. Uncertain pieces are always reported.
-- The model returns none of Whisper's confidence values. Only the checks for
-  repeated text can mark its pieces as uncertain.
+- The model returns none of Whisper's confidence values. We use the loudness
+  that we measured for the cuts instead. A piece is silent when no part of it is
+  louder than -55 dBFS.
+
+  | Answer | Silent piece | Piece with sound |
+  | --- | --- | --- |
+  | Blank | silence | sent once more, then reported as a gap, however short |
+  | Words | left out and reported as a gap | kept |
+
+  Music or noise without words is therefore reported as a gap too. The checks
+  for repeated text still apply to recordings.
+- Silence is reported only when a whole minute of the recording had no words, as
+  with 60-second chunks. Ordinary pauses are not gaps.
+- The pieces are WAV, because cutting an MP3 lost about 0.1 seconds at every cut.
+  They take about 2 MB a minute of temporary disk space and upload.
 - An hour of audio is about 360 requests, where `whisper-1` needs 60.
-- If speech has no pause for 15 seconds, a cut can split a word.
+- If speech has no pause for 15 seconds, a cut can split a word between two
+  pieces. No sound is lost.
+
+### Videos without captions
+
+- Videos have no field for gaps, so the transcript shows `[unclear audio]` there.
+- Passages are joined into citations of up to 15 seconds for this model and 30
+  for `whisper-1`. Repeated words stay, because speech does not repeat itself as
+  rolling captions do.
+- The download has five minutes. Speech then has its own limit of five minutes
+  plus half the length of the audio, so 65 minutes for a two-hour video. The job
+  has no limit of its own, because the worker renews its lease while it runs. So
+  with this model the longest video is the one that downloads in five minutes.
+  `whisper-1` gets the audio in one request of at most 25 MB, about 54 minutes.
+- Finished pieces are not saved. A restart or a retry sends the whole video
+  again.
 
 Change `AlignmentPauseCuts` when the way we cut changes.
 

@@ -2,6 +2,7 @@ package audio
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +38,11 @@ const (
 	levelSamples      = 800  // The same step in samples at 16 kHz.
 	quietWindowLevels = 6    // 0.3s, longer than the gaps inside a word.
 
+	// A step louder than -55 dBFS counts as sound. That is above digital silence
+	// and a quiet microphone, and well below distant speech. When in doubt we
+	// prefer sound, because then a blank answer is reported and not hidden.
+	soundLevel = 32768.0 * 32768.0 / 316228
+
 	pieceParagraphSeconds = 60.0 // About one paragraph per old 60-second chunk.
 
 	// The video path has no worker semaphore, so it needs a limit of its own.
@@ -50,6 +57,42 @@ const (
 type Piece struct {
 	Path       string
 	Start, End float64
+	Sound      Sound
+}
+
+// Sound says whether we heard anything in a piece ourselves. The model gives no
+// confidence values, so this is our only check on a blank or invented answer.
+type Sound int8
+
+const (
+	SoundNotMeasured Sound = iota // Chunks for whisper-1, which has its own checks.
+	SoundSilent                   // Silent from start to end.
+	SoundHeard
+)
+
+// Problem explains why an answer for this piece cannot be trusted, or returns "".
+func (p Piece) Problem(result *TranscriptionResult) string {
+	switch blank := isBlank(result); {
+	case p.Sound == SoundHeard && blank:
+		return "no words came back, but this part is not silent"
+	case p.Sound == SoundSilent && !blank:
+		return "words came back for a silent part"
+	}
+	return ""
+}
+
+// Ask sends a piece, and sends it once more if the answer is blank although the
+// piece is not silent.
+func (p Piece) Ask(send func() (*TranscriptionResult, error)) (*TranscriptionResult, error) {
+	result, err := send()
+	if err == nil && p.Sound == SoundHeard && isBlank(result) {
+		return send()
+	}
+	return result, err
+}
+
+func isBlank(result *TranscriptionResult) bool {
+	return result == nil || strings.TrimSpace(result.Text) == "" && len(result.Segments) == 0
 }
 
 // TimesByPiece reports whether this model returns no times, so recordings have
@@ -58,8 +101,8 @@ func (t *Transcriber) TimesByPiece() bool {
 	return t != nil && t.model == GPTTranscribe
 }
 
-// SplitAtPauses cuts an MP3 into pieces of 5 to 15 seconds, next to the original
-// file. A recording of 15 seconds or less stays whole.
+// SplitAtPauses cuts a recording into pieces of 5 to 15 seconds, next to the
+// original file. A recording of 15 seconds or less stays whole.
 func SplitAtPauses(ctx context.Context, path string) ([]Piece, error) {
 	ctx, cancel := context.WithTimeout(ctx, pieceFFmpegTimeout)
 	defer cancel()
@@ -70,12 +113,22 @@ func SplitAtPauses(ctx context.Context, path string) ([]Piece, error) {
 	if len(levels) == 0 {
 		return nil, errors.New("the recording has no audio to split")
 	}
-	return SplitAt(ctx, path, quietCuts(levels), float64(len(levels))*levelSeconds)
+	pieces, err := splitAt(ctx, path, quietCuts(levels), float64(len(levels))*levelSeconds)
+	for i := range pieces {
+		from, to := int(math.Round(pieces[i].Start/levelSeconds)), int(math.Round(pieces[i].End/levelSeconds))
+		pieces[i].Sound = SoundSilent
+		if slices.Max(levels[from:to]) > soundLevel {
+			pieces[i].Sound = SoundHeard
+		}
+	}
+	return pieces, err
 }
 
-// SplitAt cuts an MP3 at the given times without encoding it again. MP3 packets
-// are about 36 ms long here, so a cut can land that much late.
-func SplitAt(ctx context.Context, path string, cuts []float64, duration float64) ([]Piece, error) {
+// splitAt cuts a recording at the given times. The pieces are WAV, because an
+// MP3 packet needs the packets before it: cutting between packets lost about
+// 0.1 seconds of every piece. ffmpeg decodes in blocks of 36 ms, so a cut can
+// land that much late, but the next piece starts exactly where it ends.
+func splitAt(ctx context.Context, path string, cuts []float64, duration float64) ([]Piece, error) {
 	if len(cuts) == 0 {
 		return []Piece{{Path: path, End: duration}}, nil
 	}
@@ -85,14 +138,15 @@ func SplitAt(ctx context.Context, path string, cuts []float64, duration float64)
 	}
 	base := strings.TrimSuffix(path, filepath.Ext(path)) + ".piece-"
 	cmd := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-		"-i", path, "-map", "0:a:0", "-c", "copy", "-f", "segment", "-segment_format", "mp3",
-		"-segment_times", strings.Join(times, ","), "-reset_timestamps", "1", base+"%05d.mp3")
+		"-i", path, "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-bitexact",
+		"-f", "segment", "-segment_format", "wav",
+		"-segment_times", strings.Join(times, ","), "-reset_timestamps", "1", base+"%05d.wav")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("ffmpeg could not split the recording: %w (%s)", err, out)
 	}
 	pieces := make([]Piece, len(cuts)+1)
 	for i := range pieces {
-		pieces[i] = Piece{Path: fmt.Sprintf("%s%05d.mp3", base, i), End: duration}
+		pieces[i] = Piece{Path: fmt.Sprintf("%s%05d.wav", base, i), End: duration}
 		if i > 0 {
 			pieces[i].Start = cuts[i-1]
 			pieces[i-1].End = cuts[i-1]
@@ -195,10 +249,17 @@ func JoinPieces(segments []TranscriptionSegment) string {
 	return strings.TrimSpace(strings.Join(append(paragraphs, joinSpeech(parts)), "\n\n"))
 }
 
+// Gap is a part of the recording without words we can trust.
+type Gap struct {
+	Start, End float64
+	Reason     string
+}
+
 // TranscribePieces sends each piece with send and joins the answers on the
 // recording's own timeline. One failed piece fails the whole recording, because
-// a transcript with a hole in it would look complete.
-func TranscribePieces(ctx context.Context, pieces []Piece, concurrency int, send func(context.Context, Piece) (*TranscriptionResult, error)) (*TranscriptionResult, error) {
+// a transcript with a hole in it would look complete. Words from a piece with a
+// Problem are left out and returned as a gap.
+func TranscribePieces(ctx context.Context, pieces []Piece, concurrency int, send func(context.Context, Piece) (*TranscriptionResult, error)) (*TranscriptionResult, []Gap, error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	results := make([]*TranscriptionResult, len(pieces))
@@ -216,7 +277,7 @@ func TranscribePieces(ctx context.Context, pieces []Piece, concurrency int, send
 		go func() {
 			defer wg.Done()
 			defer func() { <-slots }()
-			result, err := send(ctx, piece)
+			result, err := piece.Ask(func() (*TranscriptionResult, error) { return send(ctx, piece) })
 			if err != nil {
 				cancel(err) // Only the first cause is kept, so siblings cannot hide it.
 				return
@@ -226,12 +287,17 @@ func TranscribePieces(ctx context.Context, pieces []Piece, concurrency int, send
 	}
 	wg.Wait()
 	if err := context.Cause(ctx); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
+	var gaps []Gap
 	joined := &TranscriptionResult{}
 	languages := map[string]int{}
 	for i, result := range results {
+		if problem := pieces[i].Problem(result); problem != "" {
+			gaps = append(gaps, Gap{Start: pieces[i].Start, End: pieces[i].End, Reason: problem})
+			result = &TranscriptionResult{Model: result.Model}
+		}
 		joined.Segments = append(joined.Segments, CapSegments(ShiftSegments(result.Segments, pieces[i].Start, i+1), pieces[i].End)...)
 		joined.Duration = pieces[i].End
 		if joined.Model == "" {
@@ -246,12 +312,34 @@ func TranscribePieces(ctx context.Context, pieces []Piece, concurrency int, send
 		}
 	}
 	joined.Text = JoinPieces(joined.Segments)
-	return joined, nil
+	return joined, gaps, nil
+}
+
+// unclearAudio stands in a video's transcript where words may be missing. Videos
+// have no field for gaps, so without it the transcript would look complete.
+const unclearAudio = "[unclear audio]"
+
+// showGaps puts a note in the transcript for each gap, in order of time.
+func showGaps(result *TranscriptionResult, gaps []Gap) {
+	if len(result.Segments) == 0 {
+		return // No words at all. An empty transcript already says that.
+	}
+	var notes []TranscriptionSegment
+	for _, gap := range gaps {
+		if last := len(notes) - 1; last >= 0 && notes[last].End == gap.Start {
+			notes[last].End = gap.End
+			continue
+		}
+		notes = append(notes, TranscriptionSegment{Text: unclearAudio, Start: gap.Start, End: gap.End})
+	}
+	result.Segments = append(result.Segments, notes...)
+	slices.SortStableFunc(result.Segments, func(a, b TranscriptionSegment) int { return cmp.Compare(a.Start, b.Start) })
+	result.Text = JoinPieces(result.Segments)
 }
 
 // transcribeInPieces is the captionless video path. Recordings go through the
 // worker instead, which saves each finished piece.
-func (t *Transcriber) transcribeInPieces(ctx context.Context, audioData io.Reader, filename string) (*TranscriptionResult, error) {
+func (t *Transcriber) transcribeInPieces(ctx context.Context, audioData io.Reader, _ string) (*TranscriptionResult, error) {
 	if err := t.CheckAvailability(); err != nil {
 		return nil, err
 	}
@@ -273,20 +361,24 @@ func (t *Transcriber) transcribeInPieces(ctx context.Context, audioData io.Reade
 	if err != nil {
 		return nil, err
 	}
-	return TranscribePieces(ctx, pieces, videoPieceConcurrency, func(ctx context.Context, piece Piece) (*TranscriptionResult, error) {
-		return t.sendPiece(ctx, piece, filename)
-	})
+	result, gaps, err := TranscribePieces(ctx, pieces, videoPieceConcurrency, t.sendPiece)
+	if err != nil {
+		return nil, err
+	}
+	showGaps(result, gaps)
+	return result, nil
 }
 
 // sendPiece repeats a request that failed for a passing reason. Without this,
 // one dropped connection would pay for hundreds of pieces again.
-func (t *Transcriber) sendPiece(ctx context.Context, piece Piece, filename string) (*TranscriptionResult, error) {
+func (t *Transcriber) sendPiece(ctx context.Context, piece Piece) (*TranscriptionResult, error) {
 	for attempt := 1; ; attempt++ {
 		file, err := os.Open(piece.Path)
 		if err != nil {
 			return nil, err
 		}
-		result, err := t.Transcribe(ctx, file, filename)
+		// The name tells OpenAI the format.
+		result, err := t.Transcribe(ctx, file, "audio"+filepath.Ext(piece.Path))
 		file.Close()
 		if err == nil || attempt == videoPieceAttempts || !passing(err) {
 			return result, err

@@ -148,6 +148,31 @@ func TestShortRecordingGetsTimesFromTheReplacement(t *testing.T) {
 	}
 }
 
+// The recording has sound, then silence from 13 to 26 seconds, then sound.
+func TestReplacementNeverHidesMissingOrInventedWords(t *testing.T) {
+	db := backfillDB(t)
+	source := filepath.Join(t.TempDir(), "memo.mp3")
+	generateAudio(t.Context(), t, source, "sine=frequency=330:sample_rate=16000:duration=39,volume=0:enable='between(t,12,27)'", "-b:a", "64k")
+	_, id := ownedAudio(t.Context(), t, db, "memo.mp3")
+	// One request at a time keeps the pieces in order: sound, silence, sound.
+	// The first piece stays blank, so it is asked twice.
+	answers := []string{"", "", "Thank you for watching.", distinctWords(0, 20)}
+	fake := useFakeSpeech(t, func(call int, _ *http.Request, _ []byte) (int, string) {
+		return 200, fmt.Sprintf(`{"text":%q}`, answers[min(call, len(answers))-1])
+	})
+	got := runRecordingWith(t, db, id, source, audio.TranscriberOptions{Model: audio.GPTTranscribe})
+	if got.Status != "completed" || got.TranscriptText != distinctWords(0, 20) || fake.calls() != 4 {
+		t.Fatalf("status=%q text=%q calls=%d error=%q", got.Status, got.TranscriptText, fake.calls(), got.ErrorMessage)
+	}
+	var gaps []omittedAudioRange
+	if err := json.Unmarshal(got.OmittedRanges, &gaps); err != nil {
+		t.Fatal(err)
+	}
+	if len(gaps) != 2 || gaps[0].Kind != audio.SpeechUncertain || gaps[1].Kind != audio.SpeechUncertain || gaps[0].End-gaps[0].Start > audio.MaxPieceSeconds {
+		t.Fatalf("gaps = %s, want the blank piece and the invented one", got.OmittedRanges)
+	}
+}
+
 func TestPieceGapsMatchWhatMinuteChunksReported(t *testing.T) {
 	silence := func(start, end float64) omittedAudioRange {
 		return omittedAudioRange{Start: start, End: end, Kind: audio.SpeechSilence}

@@ -1,25 +1,28 @@
 // speechtrial compares whisper-1 with gpt-transcribe on approved recordings,
 // through the same code the server uses, inside a hard spending cap.
 //
-//	speechtrial plan --pack <dir> --approval-ref <text> --cap-usd 2
-//	speechtrial run  --pack <dir> --pin <sha256> --balance-usd 5 --allow-network
+//	speechtrial plan   --pack <dir> --approval-ref <text> --cap-usd 2
+//	speechtrial run    --pack <dir> --pin <sha256> --balance-usd 5 --allow-network
 //	speechtrial report --pack <dir> --pin <sha256>
 //
-// plan sends nothing. It writes trial.json and score.json and prints a pin for
-// each, the minutes and the cost.
+// plan sends nothing. It checks the recordings, writes trial.json and prints its
+// pin, the minutes and the cost.
 //
-// run sends audio to OpenAI and costs money. It needs the key in
-// OPENAI_TRIAL_API_KEY. The cap covers one plan, and a new plan starts a new
-// cap, so set a hard monthly limit on that key in the OpenAI dashboard as well.
-// Each answer is recorded in the pack.
+// run sends audio to OpenAI and costs money. It uses the key in
+// OPENAI_TRIAL_API_KEY, or with --use-app-key the one in OPENAI_API_KEY. The
+// spending record of a plan is always in the same place, so running again never
+// starts a new cap. A new plan does, so also set a hard monthly limit on the key
+// in the OpenAI dashboard.
 //
-// report sends nothing. It scores the recorded answers with the pin of
-// score.json. mtbench leaves these runs out of its own summary, because OpenAI's
-// answers do not name the model that ran. Use mtbench show to read the words.
+// report sends nothing. It scores the recorded answers, and fails unless every
+// recording has a complete answer and a reference that a person checked.
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -31,6 +34,9 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/benchmark"
@@ -39,11 +45,14 @@ import (
 
 const (
 	trialKeyVariable = "OPENAI_TRIAL_API_KEY"
+	appKeyVariable   = "OPENAI_API_KEY"
+	planFile         = "trial.json"
 	stepName         = "speech"
 	pieceConcurrency = 3 // The worker's default for one recording.
 	attempts         = 3 // The same number as the server.
-	whisperChunk     = 60.0
-	whisperWhole     = 90.0 // The worker sends anything shorter in one request.
+	whisperChunk     = 60
+	whisperWhole     = 90 // The worker sends anything shorter in one request.
+	sampleRate       = 16000
 )
 
 // List prices in millionths of a dollar per minute, read on January 1, 2027.
@@ -68,43 +77,44 @@ func command(ctx context.Context, args []string, out io.Writer) error {
 	approval := flags.String("approval-ref", "", "where the owner approved this trial")
 	capUSD := flags.Float64("cap-usd", 0, "hard cap for the whole trial")
 	repeats := flags.Int("repeats", 3, "times each recording is sent to each model")
-	pin := flags.String("pin", "", "the pin that plan printed: of trial.json for run, of score.json for report")
+	pin := flags.String("pin", "", "the pin that plan printed")
 	balance := flags.Float64("balance-usd", 0, "prepaid balance shown in the OpenAI dashboard")
 	network := flags.Bool("allow-network", false, "really send audio and spend money")
-	ledger := flags.String("ledger", "", "private directory for the spending record (default: in your user config directory)")
+	appKey := flags.Bool("use-app-key", false, "use the key in "+appKeyVariable+" instead of a separate one")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
 	switch args[0] {
 	case "plan":
-		return plan(*pack, *approval, *capUSD, *repeats, out)
-	case "report":
-		return report(*pack, *pin, out)
+		return plan(ctx, *pack, *approval, *capUSD, *repeats, out)
 	case "run":
-		key := os.Getenv(trialKeyVariable)
-		if key == "" || key == os.Getenv("OPENAI_API_KEY") {
-			return fmt.Errorf("%s must hold a key made for this trial, not the app's key", trialKeyVariable)
+		return run(ctx, *pack, *pin, *appKey, micro(*balance), *network, out)
+	case "report":
+		err := report(ctx, *pack, *pin, out)
+		if err != nil {
+			fmt.Fprintln(out, "NOT A PASS")
 		}
-		if *ledger == "" {
-			config, err := os.UserConfigDir()
-			if err != nil {
-				return err
-			}
-			*ledger = filepath.Join(config, "media-tools-speech-trial")
-		}
-		if err := os.MkdirAll(*ledger, 0o700); err != nil {
-			return err
-		}
-		return run(ctx, *pack, *pin, *ledger, key, micro(*balance), *network, out)
+		return err
 	}
 	return fmt.Errorf("unknown command %q", args[0])
 }
 
 func micro(usd float64) int64 { return int64(math.Round(usd * 1e6)) }
 
-// plan turns a sample pack into two manifests: trial.json allows the live run,
-// and score.json lets mtbench replay what it recorded.
-func plan(pack, approval string, capUSD float64, repeats int, out io.Writer) error {
+func chooseKey(useAppKey bool) (string, error) {
+	trial, app := os.Getenv(trialKeyVariable), os.Getenv(appKeyVariable)
+	switch {
+	case useAppKey && app == "":
+		return "", fmt.Errorf("%s is empty", appKeyVariable)
+	case useAppKey:
+		return app, nil
+	case trial == "" || trial == app:
+		return "", fmt.Errorf("%s must hold a key made for this trial, not the app's key. To use the app's key anyway, add --use-app-key", trialKeyVariable)
+	}
+	return trial, nil
+}
+
+func plan(ctx context.Context, pack, approval string, capUSD float64, repeats int, out io.Writer) error {
 	raw, err := os.ReadFile(filepath.Join(pack, "manifest.json"))
 	if err != nil {
 		return err
@@ -115,7 +125,7 @@ func plan(pack, approval string, capUSD float64, repeats int, out io.Writer) err
 	}
 	now := time.Now().UTC()
 	m.TrialID, m.Revision, m.ApprovalRef = "speech-switch-"+now.Format("20060102-150405"), 1, approval
-	m.Evidence, m.ExpiresAt = benchmark.EvidenceLive, now.Add(7*24*time.Hour).Truncate(time.Second)
+	m.Evidence, m.Mode, m.ExpiresAt = benchmark.EvidenceLive, benchmark.ModeLive, now.Add(7*24*time.Hour).Truncate(time.Second)
 	m.Repeats, m.MaxAttempts = repeats, attempts
 	m.Budget = benchmark.Budget{CapMicroUSD: micro(capUSD), Currency: "USD", LeaseSeconds: 600}
 
@@ -126,7 +136,7 @@ func plan(pack, approval string, capUSD float64, repeats int, out io.Writer) err
 		price := prices[model]
 		ids = append(ids, model)
 		m.Candidates = append(m.Candidates, benchmark.Candidate{
-			ID: model, Kind: "speech", Provider: "openai", Model: model, Version: model,
+			ID: model, Kind: "speech", Adapter: "openai", Provider: "openai", Model: model, Version: model,
 			Preprocess: "64k mono 16 kHz mp3", Outputs: "recorded/" + model,
 			Capabilities: benchmark.Capabilities{Timestamps: true},
 			Steps: []benchmark.Step{{Name: stepName, Host: "api.openai.com", Pricing: benchmark.Pricing{
@@ -134,49 +144,72 @@ func plan(pack, approval string, capUSD float64, repeats int, out io.Writer) err
 			}}},
 		})
 	}
-	seconds := 0.0
+	m.Dir = pack
+	seconds, unchecked := 0.0, 0
 	for i := range m.Samples {
 		sample := &m.Samples[i]
 		sample.Destinations = ids
 		seconds += sample.DurationSec
-		// A reviewer may have corrected a reference since the pack was made.
-		if sample.SHA256, sample.SizeBytes, err = benchmark.DigestFile(packPath(pack, sample.Path)); err != nil {
-			return err
-		}
-		if sample.ReferenceSHA256, _, err = benchmark.DigestFile(packPath(pack, sample.Reference)); err != nil {
-			return err
-		}
-	}
-
-	for _, file := range []struct{ name, mode, adapter string }{
-		{"score.json", benchmark.ModeOffline, benchmark.AdapterFixture}, {"trial.json", benchmark.ModeLive, "openai"},
-	} {
-		m.Mode = file.mode
-		for i := range m.Candidates {
-			m.Candidates[i].Adapter = file.adapter
-		}
-		if err := m.Validate(now); err != nil {
-			return err
-		}
-		encoded, err := json.MarshalIndent(m, "", "  ")
+		digest, size, err := benchmark.DigestFile(m.Resolve(sample.Path))
 		if err != nil {
 			return err
 		}
-		if err := os.WriteFile(filepath.Join(pack, file.name), encoded, 0o600); err != nil {
+		// An approval is for the recording the manifest names, not for another
+		// file that has taken its place.
+		if sample.SHA256 != "" && sample.SHA256 != digest {
+			return fmt.Errorf("recording %s is not the file in manifest.json: its SHA-256 differs", sample.Code)
+		}
+		sample.SHA256, sample.SizeBytes = digest, size
+		// A reviewer may have corrected the reference, so that is pinned now.
+		if sample.ReferenceSHA256, _, err = benchmark.DigestFile(m.Resolve(sample.Reference)); err != nil {
 			return err
 		}
-		fmt.Fprintf(out, "%s pin %s\n", file.name, benchmark.DigestBytes(encoded))
+		reference, err := benchmark.LoadReference(&m, sample)
+		if err != nil {
+			return err
+		}
+		if !reference.Checked {
+			unchecked++
+		}
+		if err := tryPrepare(ctx, &m, sample); err != nil {
+			return err
+		}
+	}
+	if err := m.Validate(now); err != nil {
+		return err
+	}
+	encoded, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(pack, planFile), encoded, 0o600); err != nil {
+		return err
 	}
 	minutes, cost := seconds/60*float64(repeats), 0.0
 	for _, model := range ids {
 		cost += minutes * float64(prices[model]) / 1e6
 	}
-	fmt.Fprintf(out, "%d recordings, %.1f minutes to each model over %d repeats, about $%.2f in total, cap $%.2f\n",
-		len(m.Samples), minutes, repeats, cost, capUSD)
+	fmt.Fprintf(out, "pin %s\n%d recordings, %.1f minutes to each model over %d repeats, about $%.2f in total, cap $%.2f\n",
+		benchmark.DigestBytes(encoded), len(m.Samples), minutes, repeats, cost, capUSD)
+	if unchecked > 0 {
+		fmt.Fprintf(out, "%d references are not checked by a person, so the report cannot pass. Check them, then plan again.\n", unchecked)
+	}
 	return nil
 }
 
-func packPath(pack, relative string) string { return filepath.Join(pack, filepath.Clean(relative)) }
+// openLedger finds the spending record by the plan's pin alone. Nobody can
+// choose the place, so nobody can start a second cap for one plan by accident.
+func openLedger(m *benchmark.Manifest) (*benchmark.Ledger, error) {
+	config, err := os.UserConfigDir()
+	if err != nil {
+		return nil, err
+	}
+	dir := filepath.Join(config, "media-tools-speech-trial", m.Digest)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	return benchmark.OpenLedger(dir, m.TrialID, benchmark.SystemClock{})
+}
 
 // statedBalance is the balance the operator read from the dashboard, less what
 // this trial has settled. OpenAI has no endpoint that reports it.
@@ -190,9 +223,51 @@ func (b statedBalance) Available(ctx context.Context, _ string) (int64, bool, er
 	return b.micro - status.SettledMicro, err == nil && b.micro > 0, err
 }
 
-func run(ctx context.Context, pack, pin, ledgerDir, key string, balance int64, network bool, out io.Writer) error {
+// receipt ties a recorded answer to the plan and the recording it came from.
+type receipt struct {
+	Plan         string `json:"plan"`
+	SampleSHA256 string `json:"sample_sha256"`
+	AnswerSHA256 string `json:"answer_sha256"`
+	AppKey       bool   `json:"app_key"`
+}
+
+func answerPath(m *benchmark.Manifest, candidate *benchmark.Candidate, sample *benchmark.Sample, repeat int, suffix string) string {
+	return m.Resolve(filepath.Join(candidate.Outputs, sample.Code, fmt.Sprintf("r%d%s.json", repeat, suffix)))
+}
+
+// finished returns the receipt of a completed answer for exactly this plan and
+// recording, or nil.
+func finished(m *benchmark.Manifest, candidate *benchmark.Candidate, sample *benchmark.Sample, repeat int) *receipt {
+	rawAnswer, answerErr := os.ReadFile(answerPath(m, candidate, sample, repeat, "-a1"))
+	rawReceipt, receiptErr := os.ReadFile(answerPath(m, candidate, sample, repeat, "-receipt"))
+	var answer benchmark.AttemptOutput
+	var r receipt
+	if answerErr != nil || receiptErr != nil || json.Unmarshal(rawAnswer, &answer) != nil || json.Unmarshal(rawReceipt, &r) != nil ||
+		answer.Status != benchmark.AttemptCompleted || r.Plan != m.Digest || r.SampleSHA256 != sample.SHA256 ||
+		r.AnswerSHA256 != benchmark.DigestBytes(rawAnswer) {
+		return nil
+	}
+	return &r
+}
+
+func writeJSON(path string, value any) (digest string, err error) {
+	encoded, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return "", err
+	}
+	return benchmark.DigestBytes(encoded), os.WriteFile(path, encoded, 0o600)
+}
+
+func run(ctx context.Context, pack, pin string, useAppKey bool, balance int64, network bool, out io.Writer) error {
+	key, err := chooseKey(useAppKey)
+	if err != nil {
+		return err
+	}
 	clock := benchmark.SystemClock{}
-	m, err := benchmark.LoadManifest(filepath.Join(pack, "trial.json"), pin, clock.Now())
+	m, err := benchmark.LoadManifest(filepath.Join(pack, planFile), pin, clock.Now())
 	if err != nil {
 		return err
 	}
@@ -201,7 +276,7 @@ func run(ctx context.Context, pack, pin, ledgerDir, key string, balance int64, n
 	if err != nil {
 		return err
 	}
-	ledger, err := benchmark.OpenLedger(ledgerDir, m.TrialID, clock)
+	ledger, err := openLedger(m)
 	if err != nil {
 		return err
 	}
@@ -223,22 +298,23 @@ func run(ctx context.Context, pack, pin, ledgerDir, key string, balance int64, n
 			for i := range m.Candidates {
 				candidate := &m.Candidates[i]
 				sample, _ := m.Sample(code)
-				path := m.Resolve(filepath.Join(candidate.Outputs, code, fmt.Sprintf("r%d-a1.json", repeat)))
-				if _, err := os.Stat(path); err == nil {
-					continue // Recorded by an earlier run.
+				if finished(m, candidate, sample, repeat) != nil {
+					continue
 				}
-				answer, runErr := transcribe(ctx, gate, candidate, sample, repeat, key)
-				if errors.Is(runErr, benchmark.ErrNetworkDisabled) {
-					return runErr
-				}
-				encoded, err := json.MarshalIndent(answer, "", "  ")
-				if err == nil {
-					err = errors.Join(os.MkdirAll(filepath.Dir(path), 0o700), os.WriteFile(path, encoded, 0o600))
-				}
-				if err := errors.Join(runErr, err); err != nil {
-					// Stop, so that a wrong key or an empty balance does not
-					// use up the cap. Running again goes on with the next one.
+				answer, err := transcribe(ctx, gate, candidate, sample, repeat, key)
+				if err != nil {
+					// Stop, so that a wrong key or an empty balance does not use
+					// up the cap. Running again sends this recording again.
 					return fmt.Errorf("%s, recording %s, repeat %d: %w", candidate.ID, code, repeat, err)
+				}
+				digest, err := writeJSON(answerPath(m, candidate, sample, repeat, "-a1"), answer)
+				if err != nil {
+					return err
+				}
+				if _, err := writeJSON(answerPath(m, candidate, sample, repeat, "-receipt"), receipt{
+					Plan: m.Digest, SampleSHA256: sample.SHA256, AnswerSHA256: digest, AppKey: useAppKey,
+				}); err != nil {
+					return err
 				}
 				fmt.Fprintf(out, "%-15s %-8s repeat %d  %.1fs\n", candidate.ID, code, repeat, float64(*answer.ElapsedMs)/1000)
 			}
@@ -248,101 +324,268 @@ func run(ctx context.Context, pack, pin, ledgerDir, key string, balance int64, n
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "spent about $%.4f of $%.2f at list prices; compare it with the key's usage in the OpenAI dashboard\n",
-		float64(status.CommittedMicro)/1e6, float64(status.CapMicro)/1e6)
+	fmt.Fprintf(out, "spent about $%.4f of $%.2f at list prices\n", float64(status.CommittedMicro)/1e6, float64(status.CapMicro)/1e6)
 	return nil
 }
 
-func transcribe(ctx context.Context, gate *benchmark.Gate, candidate *benchmark.Candidate, sample *benchmark.Sample, repeat int, key string) (benchmark.AttemptOutput, error) {
-	output := benchmark.AttemptOutput{Status: benchmark.AttemptFailed, ErrorCategory: "stopped"}
+// tryPrepare finds a bad recording while planning, before anything is paid for.
+func tryPrepare(ctx context.Context, m *benchmark.Manifest, sample *benchmark.Sample) error {
 	dir, err := os.MkdirTemp("", "speechtrial-*")
 	if err != nil {
-		return output, err
+		return err
 	}
 	defer os.RemoveAll(dir)
+	_, err = prepare(ctx, m, sample, dir)
+	return err
+}
 
-	started := time.Now()
-	// The same preparation as transcodeForWhisper in the worker.
+// prepare makes the same MP3 as transcodeForWhisper in the worker. It works on a
+// private copy whose content matches the plan, so the file cannot change between
+// the check and the use.
+func prepare(ctx context.Context, m *benchmark.Manifest, sample *benchmark.Sample, dir string) (string, error) {
+	source, err := os.OpenInRoot(m.Dir, sample.Path)
+	if err != nil {
+		return "", err
+	}
+	defer source.Close()
+	copied := filepath.Join(dir, "source")
+	target, err := os.OpenFile(copied, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", err
+	}
+	hash := sha256.New()
+	_, copyErr := io.Copy(io.MultiWriter(target, hash), source)
+	if err := errors.Join(copyErr, target.Close()); err != nil {
+		return "", err
+	}
+	if hex.EncodeToString(hash.Sum(nil)) != sample.SHA256 {
+		return "", fmt.Errorf("recording %s is not the file in the plan: its SHA-256 differs", sample.Code)
+	}
+
+	// Playlists and similar formats can make ffmpeg open other files. Only plain
+	// audio containers are allowed, and only from disk.
 	prepared := filepath.Join(dir, "recording.mp3")
-	if message, err := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-v", "error", "-i", gate.Manifest.Resolve(sample.Path),
-		"-map", "0:a:0", "-ac", "1", "-ar", "16000", "-c:a", "libmp3lame", "-b:a", "64k", prepared).CombinedOutput(); err != nil {
-		return output, fmt.Errorf("prepare the recording: %w (%s)", err, message)
+	if message, err := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-v", "error",
+		"-protocol_whitelist", "file", "-format_whitelist", "wav,mp3,mov,aac,flac,ogg,matroska", "-i", "file:"+copied,
+		"-map", "0:a:0", "-ac", "1", "-ar", fmt.Sprint(sampleRate), "-c:a", "libmp3lame", "-b:a", "64k", prepared).CombinedOutput(); err != nil {
+		return "", fmt.Errorf("recording %s is not a plain audio file that ffmpeg can read: %w (%s)", sample.Code, err, bytes.TrimSpace(message))
+	}
+	data, err := os.ReadFile(prepared)
+	if err != nil {
+		return "", err
+	}
+	seconds, err := measure(ctx, data)
+	if err != nil {
+		return "", err
+	}
+	if math.Abs(seconds-sample.DurationSec) > 1 {
+		return "", fmt.Errorf("recording %s lasts %.1f seconds, but the manifest says %.1f", sample.Code, seconds, sample.DurationSec)
+	}
+	return prepared, nil
+}
+
+// measure decodes audio and counts its samples. A header can be wrong.
+func measure(ctx context.Context, data []byte) (float64, error) {
+	cmd := exec.CommandContext(ctx, "ffmpeg", "-v", "error", "-i", "pipe:0", "-ac", "1", "-ar", fmt.Sprint(sampleRate), "-f", "s16le", "pipe:1")
+	cmd.Stdin = bytes.NewReader(data)
+	var decoded counter
+	cmd.Stdout = &decoded
+	if err := cmd.Run(); err != nil || decoded == 0 {
+		return 0, fmt.Errorf("measure the audio: %d bytes decoded, %v", decoded, err)
+	}
+	return float64(decoded) / (2 * sampleRate), nil
+}
+
+type counter int64
+
+func (c *counter) Write(p []byte) (int, error) {
+	*c += counter(len(p))
+	return len(p), nil
+}
+
+// upload is exactly what one request sends.
+type upload struct {
+	audio.Piece
+	data    []byte
+	seconds float64
+}
+
+// whisperChunks cuts like splitAudioForWhisper in the worker.
+func whisperChunks(ctx context.Context, prepared string, seconds float64) ([]audio.Piece, error) {
+	if seconds < whisperWhole {
+		return []audio.Piece{{Path: prepared, End: seconds}}, nil
+	}
+	pattern := strings.TrimSuffix(prepared, ".mp3") + ".part-%04d.mp3"
+	if message, err := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-v", "error", "-i", prepared, "-map", "0:a:0", "-c", "copy",
+		"-f", "segment", "-segment_format", "mp3", "-segment_time", fmt.Sprint(whisperChunk), "-reset_timestamps", "1", pattern).CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("cut the recording: %w (%s)", err, message)
+	}
+	var chunks []audio.Piece
+	for start := 0.0; start < seconds; start += whisperChunk {
+		chunks = append(chunks, audio.Piece{Path: fmt.Sprintf(pattern, len(chunks)), Start: start, End: min(start+whisperChunk, seconds)})
+	}
+	return chunks, nil
+}
+
+func transcribe(ctx context.Context, gate *benchmark.Gate, candidate *benchmark.Candidate, sample *benchmark.Sample, repeat int, key string) (*benchmark.AttemptOutput, error) {
+	dir, err := os.MkdirTemp("", "speechtrial-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+	started := time.Now()
+	prepared, err := prepare(ctx, gate.Manifest, sample, dir)
+	if err != nil {
+		return nil, err
 	}
 	transcriber := audio.NewTranscriberWithOptions(key, audio.TranscriberOptions{Model: candidate.Model})
 	var pieces []audio.Piece
 	if transcriber.TimesByPiece() {
 		pieces, err = audio.SplitAtPauses(ctx, prepared)
 	} else {
-		var cuts []float64
-		for cut := whisperChunk; sample.DurationSec >= whisperWhole && cut < sample.DurationSec; cut += whisperChunk {
-			cuts = append(cuts, cut)
-		}
-		pieces, err = audio.SplitAt(ctx, prepared, cuts, sample.DurationSec)
+		pieces, err = whisperChunks(ctx, prepared, sample.DurationSec)
 	}
 	if err != nil {
-		return output, err
+		return nil, err
 	}
-
+	// The server does not measure its requests, so this time does not count.
+	measuring := time.Now()
 	price := *candidate.Steps[0].Pricing.PerAudioMinuteMicroUSD
-	cost := int64(0)
+	cost, uploads := int64(0), map[string]upload{}
 	for _, piece := range pieces {
-		cost += pieceCost(piece, price)
-	}
-	result, err := audio.TranscribePieces(ctx, pieces, pieceConcurrency, func(ctx context.Context, piece audio.Piece) (*audio.TranscriptionResult, error) {
-		operation := fmt.Sprintf("%s.%s.r%d.at%.2f", candidate.ID, sample.Code, repeat, piece.Start)
-		for attempt := 1; ; attempt++ {
-			var result *audio.TranscriptionResult
-			_, err := gate.Execute(ctx, benchmark.DispatchRequest{
-				Candidate: candidate.ID, Step: stepName, Sample: sample.Code, OpID: operation, Attempt: attempt,
-			}, func(ctx context.Context) (benchmark.Outcome, error) {
-				file, err := os.Open(piece.Path)
-				if err != nil {
-					return benchmark.Outcome{}, err
-				}
-				defer file.Close()
-				result, err = transcriber.Transcribe(ctx, file, "recording.mp3")
-				// An error answer is counted as if it was billed. With no answer
-				// at all the gate keeps the full reservation and allows no retry.
-				var answered *audio.WhisperAPIError
-				return benchmark.Outcome{ActualMicro: pieceCost(piece, price), CostKnown: err == nil || errors.As(err, &answered)}, err
-			})
-			var refused *audio.WhisperAPIError
-			if err == nil || attempt == attempts || !errors.As(err, &refused) || refused.OutOfCredits() ||
-				refused.StatusCode != http.StatusTooManyRequests && refused.StatusCode < 500 {
-				return result, err
-			}
-			select {
-			case <-time.After(max(refused.RetryAfter, time.Duration(attempt)*time.Second)):
-			case <-ctx.Done():
-				return nil, context.Cause(ctx)
-			}
+		u := upload{Piece: piece}
+		if u.data, err = os.ReadFile(piece.Path); err != nil {
+			return nil, err
 		}
-	})
-	elapsed := time.Since(started).Milliseconds()
-	output.ElapsedMs = &elapsed
-	if err != nil {
-		output.ErrorCategory = "provider"
-		return output, err
+		if u.seconds, err = measure(ctx, u.data); err != nil {
+			return nil, err
+		}
+		uploads[piece.Path] = u
+		cost += requestCost(u.seconds, price)
 	}
-	output.Status, output.ErrorCategory, output.CostMicroUSD = benchmark.AttemptCompleted, "", &cost
-	// Neither model names itself in its answers. mtbench marks such a run as
-	// unverifiable, which is the truth, and still scores it.
-	output.ActualModel, output.ActualVersion = result.Model, result.Model
+	started = started.Add(time.Since(measuring))
+
+	// A recording that is sent again needs request names of its own. The
+	// spending record has grown since the last time, so its length is unique.
+	// The counter tells a piece that is asked about twice apart.
+	status, err := gate.Ledger.Status(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var asked atomic.Int64
+	result, gaps, err := audio.TranscribePieces(ctx, pieces, pieceConcurrency, func(ctx context.Context, piece audio.Piece) (*audio.TranscriptionResult, error) {
+		return send(ctx, gate, transcriber, uploads[piece.Path], price, benchmark.DispatchRequest{
+			Candidate: candidate.ID, Step: stepName, Sample: sample.Code,
+			OpID: fmt.Sprintf("%s.%s.r%d.n%d.%d", candidate.ID, sample.Code, repeat, status.Records, asked.Add(1)),
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	elapsed := time.Since(started).Milliseconds()
+	output := &benchmark.AttemptOutput{
+		Status: benchmark.AttemptCompleted, ElapsedMs: &elapsed, CostMicroUSD: &cost,
+		ActualModel: result.Model, ActualVersion: result.Model, // Blank, because the answers do not say.
+	}
 	for _, segment := range result.Segments {
 		output.Segments = append(output.Segments, benchmark.Segment{Start: segment.Start, End: segment.End, Text: segment.Text})
+	}
+	for _, gap := range gaps {
+		output.Gaps = append(output.Gaps, benchmark.Span{Start: gap.Start, End: gap.End, Reason: gap.Reason})
 	}
 	return output, nil
 }
 
-// pieceCost assumes each request is billed in whole seconds, rounded up.
-func pieceCost(piece audio.Piece, perMinute int64) int64 {
-	return int64(math.Ceil(math.Ceil(piece.End-piece.Start) * float64(perMinute) / 60))
+// send reserves, sends and settles one upload.
+func send(ctx context.Context, gate *benchmark.Gate, transcriber *audio.Transcriber, u upload, price int64, request benchmark.DispatchRequest) (*audio.TranscriptionResult, error) {
+	request.DurationSec, request.SizeBytes = u.seconds, int64(len(u.data))
+	for request.Attempt = 1; ; request.Attempt++ {
+		var result *audio.TranscriptionResult
+		_, err := gate.Execute(ctx, request, func(ctx context.Context) (benchmark.Outcome, error) {
+			var err error
+			result, err = transcriber.Transcribe(ctx, bytes.NewReader(u.data), "audio"+filepath.Ext(u.Path))
+			// An error answer is counted as if it was billed. With no answer at
+			// all the gate keeps the full reservation and allows no retry.
+			var answered *audio.WhisperAPIError
+			return benchmark.Outcome{ActualMicro: requestCost(u.seconds, price), CostKnown: err == nil || errors.As(err, &answered)}, err
+		})
+		var refused *audio.WhisperAPIError
+		if !errors.As(err, &refused) {
+			return result, err
+		}
+		if request.Attempt == attempts || refused.OutOfCredits() || refused.StatusCode != http.StatusTooManyRequests && refused.StatusCode < 500 {
+			return nil, describe(refused)
+		}
+		select {
+		case <-time.After(max(refused.RetryAfter, time.Duration(request.Attempt)*time.Second)):
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		}
+	}
 }
 
-func report(pack, pin string, out io.Writer) error {
-	m, err := benchmark.LoadManifest(filepath.Join(pack, "score.json"), pin, time.Now())
+var plainName = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
+
+// describe leaves out the provider's message, which can repeat part of a key or
+// of the request.
+func describe(refused *audio.WhisperAPIError) error {
+	kind, code := refused.TypeAndCode()
+	for _, name := range []*string{&kind, &code} {
+		if !plainName.MatchString(*name) {
+			*name = "unknown"
+		}
+	}
+	return fmt.Errorf("OpenAI answered with status %d, code %s, type %s", refused.StatusCode, code, kind)
+}
+
+// requestCost assumes each request is billed in whole seconds, rounded up.
+func requestCost(seconds float64, perMinute int64) int64 {
+	return int64(math.Ceil(math.Ceil(seconds) * float64(perMinute) / 60))
+}
+
+func report(ctx context.Context, pack, pin string, out io.Writer) error {
+	m, err := benchmark.LoadManifest(filepath.Join(pack, planFile), pin, time.Now())
+	if err != nil {
+		return fmt.Errorf("the plan does not match: %w", err)
+	}
+	ledger, err := openLedger(m)
 	if err != nil {
 		return err
+	}
+	status, err := ledger.Status(ctx)
+	if err != nil {
+		return fmt.Errorf("this computer has no spending record for this plan: %w", err)
+	}
+
+	var missing []string
+	appKey := false
+	for i := range m.Candidates {
+		for _, code := range m.SampleCodes("all") {
+			sample, _ := m.Sample(code)
+			for repeat := 1; repeat <= m.Repeats; repeat++ {
+				if r := finished(m, &m.Candidates[i], sample, repeat); r == nil {
+					missing = append(missing, fmt.Sprintf("%s %s repeat %d has no completed answer for this plan", m.Candidates[i].ID, code, repeat))
+				} else {
+					appKey = appKey || r.AppKey
+				}
+			}
+			// Both models share the references, so look at each one once.
+			if i > 0 {
+				continue
+			}
+			if reference, err := benchmark.LoadReference(m, sample); err != nil {
+				return err
+			} else if !reference.Checked {
+				missing = append(missing, fmt.Sprintf("the reference for %s was not checked by a person", code))
+			}
+		}
+	}
+
+	// The scorer only accepts offline manifests. This copy of the plan replays
+	// the recorded answers and cannot open a connection.
+	m.Mode = benchmark.ModeOffline
+	for i := range m.Candidates {
+		m.Candidates[i].Adapter = benchmark.AdapterFixture
 	}
 	scored, err := benchmark.Run(m, benchmark.RunOptions{Split: "all", UnsealHeldOut: true})
 	if err != nil {
@@ -355,12 +598,8 @@ func report(pack, pin string, out io.Writer) error {
 		var cost int64
 		completed, problems := 0, 0
 		for _, run := range scored.Runs {
-			if run.Candidate != candidate.ID {
-				continue
-			}
-			if run.Score == nil || run.ElapsedSec == nil || run.CostMicro == nil {
-				problems++
-				fmt.Fprintf(out, "  %s %s repeat %d: %s\n", run.Candidate, run.Sample, run.Repeat, run.Status)
+			sample, _ := m.Sample(run.Sample)
+			if run.Candidate != candidate.ID || finished(m, &candidate, sample, run.Repeat) == nil || run.Score == nil || run.ElapsedSec == nil || run.CostMicro == nil {
 				continue
 			}
 			completed++
@@ -385,9 +624,34 @@ func report(pack, pin string, out io.Writer) error {
 			}
 			return fmt.Sprintf("%.1f", sums[category]/counts[category])
 		}
+		minutes := math.Max(1e-9, audioHours*60)
 		fmt.Fprintf(out, "%-15s %d completed, %d problems  words %s  names %s  timing %s  %.1fs and $%.4f per audio minute\n",
 			candidate.ID, completed, problems, mean(benchmark.CatWords), mean(benchmark.CatEntities), mean(benchmark.CatTiming),
-			seconds/math.Max(1e-9, audioHours*60), float64(cost)/1e6/math.Max(1e-9, audioHours*60))
+			seconds/minutes, float64(cost)/1e6/minutes)
+
+		charged := int64(0)
+		for _, reservation := range status.Reservations {
+			if strings.HasPrefix(reservation.OpID, candidate.ID+".") {
+				if reservation.State == benchmark.StateSettled {
+					charged += reservation.ActualMicro
+				} else {
+					charged += reservation.ReservedMicro
+				}
+			}
+		}
+		fmt.Fprintf(out, "%-15s $%.4f charged to the cap, of which $%.4f for retries and for answers that were not kept\n",
+			"", float64(charged)/1e6, float64(charged-cost)/1e6)
 	}
+	fmt.Fprintf(out, "Total $%.4f of $%.2f at list prices.\n", float64(status.CommittedMicro)/1e6, float64(status.CapMicro)/1e6)
+	if appKey {
+		fmt.Fprintln(out, "This trial used the app's own key. The total in the OpenAI dashboard also includes the app's other usage, so it cannot confirm this cost.")
+	} else {
+		fmt.Fprintln(out, "Compare this with the usage of the trial key in the OpenAI dashboard.")
+	}
+	fmt.Fprintln(out, "Neither model names itself in its answers, so this shows which model we asked for, not proof of which one ran. That alone is not a failure.")
+	if len(missing) > 0 {
+		return errors.New(strings.Join(missing, "\n  "))
+	}
+	fmt.Fprintln(out, "The trial is complete. Compare the numbers and problems above with the pass marks.")
 	return nil
 }

@@ -2525,9 +2525,11 @@ func (p *Pool) transcribePieces(
 				}
 				checkpointNanos.Add(time.Since(checkpointStart).Nanoseconds())
 				if result == nil && err == nil {
-					result, err = p.transcribeMeasured(chunkCtx, partPath, partName, func(d time.Duration) {
-						providerCalls.Add(1)
-						providerNanos.Add(d.Nanoseconds())
+					result, err = pieces[index].Ask(func() (*audio.TranscriptionResult, error) {
+						return p.transcribeMeasured(chunkCtx, partPath, partName, func(d time.Duration) {
+							providerCalls.Add(1)
+							providerNanos.Add(d.Nanoseconds())
+						})
 					})
 					// An incomplete fingerprint has no key, and an unexpected model
 					// has no proof. Either way, saving the chunk would leave a row
@@ -2564,6 +2566,9 @@ func (p *Pool) transcribePieces(
 					result = audio.SpanWholePiece(result, chunkLimit-chunkStart)
 				}
 				cleanedText, cleanedSegments, removedSegments, kind, qualityErr := assessTranscriptionChunk(result)
+				if problem := pieces[index].Problem(result); problem != "" {
+					kind, qualityErr = audio.SpeechUncertain, errors.New(problem)
+				}
 				if removedSegments > 0 {
 					log.Printf("🧹 Audio job %s removed %d repeated Whisper segment(s) from chunk %d/%d", audioID, removedSegments, index+1, len(pieces))
 				}

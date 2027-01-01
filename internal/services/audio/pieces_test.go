@@ -1,6 +1,7 @@
 package audio
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -132,6 +133,100 @@ func TestSplitRecordingLosesNoAudioAndKeepsItsTimes(t *testing.T) {
 	}
 }
 
+// Sound without a pause forces the cuts into the middle of speech. Each sample
+// has to be in exactly one piece, or words at the cuts are damaged.
+func TestForcedCutsKeepEverySample(t *testing.T) {
+	path := toneRecording(t, 40, "0")
+	pcm := func(path string) []byte {
+		t.Helper()
+		out, err := exec.CommandContext(t.Context(), "ffmpeg", "-v", "error", "-i", path, "-f", "s16le", "pipe:1").Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	pieces, err := SplitAtPauses(t.Context(), path)
+	if err != nil || len(pieces) != 3 {
+		t.Fatalf("pieces = %+v, %v; want 3", pieces, err)
+	}
+	var joined []byte
+	for _, piece := range pieces {
+		joined = append(joined, pcm(piece.Path)...)
+	}
+	if want := pcm(path); !bytes.Equal(joined, want) {
+		t.Fatalf("the pieces hold %d bytes of sound, the recording %d, or the sound differs", len(joined), len(want))
+	}
+}
+
+// The video is silent from 13 to 39 seconds and has sound around that.
+func TestVideoShowsWhereWordsMayBeMissing(t *testing.T) {
+	path := toneRecording(t, 52, "between(t,13,39)")
+	video := func(answer func(call int) string) (string, int) {
+		t.Helper()
+		calls := 0
+		transcriber := replacementTranscriber(func(call int, _ map[string][]string) (int, string) {
+			calls = call
+			return 200, fmt.Sprintf(`{"text":%q}`, answer(call))
+		})
+		file, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+		result, err := NewWhisperAdapter(transcriber).TranscribeForYouTube(t.Context(), file, "audio.mp3")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, segment := range result.Segments {
+			got = append(got, fmt.Sprintf("%d-%d %s", segment.StartMS/1000, segment.EndMS/1000, segment.Text))
+		}
+		return strings.Join(got, "|"), calls
+	}
+	pieces, err := SplitAtPauses(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sounds []Sound
+	for _, piece := range pieces {
+		sounds = append(sounds, piece.Sound)
+	}
+	if fmt.Sprint(sounds) != fmt.Sprint([]Sound{SoundHeard, SoundSilent, SoundSilent, SoundHeard}) {
+		t.Fatalf("pieces = %+v", pieces)
+	}
+
+	// Invented words for the two silent pieces never become a citation.
+	if got, _ := video(func(int) string { return "Words." }); strings.Count(got, "Words.") != 2 || strings.Count(got, unclearAudio) != 1 {
+		t.Errorf("invented words: %s", got)
+	}
+	// A video without any words stays empty. Each piece with sound is asked twice.
+	if got, calls := video(func(int) string { return "" }); got != "" || calls != 6 {
+		t.Errorf("no words: %q after %d requests, want 6", got, calls)
+	}
+}
+
+func TestBlankAnswerIsAskedOnceMoreAndThenReported(t *testing.T) {
+	pieces := []Piece{{Path: "a", End: 6, Sound: SoundHeard}, {Path: "b", Start: 6, End: 12, Sound: SoundHeard}, {Path: "c", Start: 12, End: 18, Sound: SoundSilent}}
+	calls := map[string]int{}
+	got, gaps, err := TranscribePieces(t.Context(), pieces, 1, func(_ context.Context, piece Piece) (*TranscriptionResult, error) {
+		calls[piece.Path]++
+		if piece.Path == "a" && calls["a"] == 2 {
+			return &TranscriptionResult{Text: "Found."}, nil
+		}
+		return &TranscriptionResult{}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Text != "Found." || fmt.Sprint(calls) != "map[a:2 b:2 c:1]" || len(gaps) != 1 || gaps[0].Start != 6 || gaps[0].End != 12 {
+		t.Fatalf("text %q, calls %v, gaps %+v", got.Text, calls, gaps)
+	}
+	showGaps(got, gaps)
+	if got.Text != "Found. "+unclearAudio {
+		t.Fatalf("video text = %q", got.Text)
+	}
+}
+
 func replacementTranscriber(answer func(call int, form map[string][]string) (int, string)) *Transcriber {
 	transcriber := NewTranscriberWithOptions("synthetic-key", TranscriberOptions{
 		Model: GPTTranscribe, Prompt: "Hagåtña", AcceptedModels: []string{"", GPTTranscribe},
@@ -258,7 +353,7 @@ func TestJoinedPiecesStayInOrderAndSkipSilence(t *testing.T) {
 	for i := range 10 {
 		pieces = append(pieces, Piece{Path: fmt.Sprint(i), Start: float64(i * 15), End: float64(i*15 + 15)})
 	}
-	got, err := TranscribePieces(t.Context(), pieces, 4, func(_ context.Context, piece Piece) (*TranscriptionResult, error) {
+	got, _, err := TranscribePieces(t.Context(), pieces, 4, func(_ context.Context, piece Piece) (*TranscriptionResult, error) {
 		time.Sleep(time.Duration(150-piece.Start) * 50 * time.Microsecond) // Later pieces answer first.
 		if piece.Path == "3" {
 			return &TranscriptionResult{}, nil

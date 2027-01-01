@@ -44,6 +44,11 @@ func (e *WhisperAPIError) Error() string {
 // OutOfCredits reports whether the account has nothing left to spend. OpenAI sends
 // the same 429 for this as for a rate limit, but someone has to add credits to fix it.
 func (e *WhisperAPIError) OutOfCredits() bool {
+	return providercredits.Exhausted(e.TypeAndCode())
+}
+
+// TypeAndCode returns the provider's own names for the error, or "".
+func (e *WhisperAPIError) TypeAndCode() (kind, code string) {
 	var body struct {
 		Error struct {
 			Type string `json:"type"`
@@ -51,10 +56,10 @@ func (e *WhisperAPIError) OutOfCredits() bool {
 		} `json:"error"`
 	}
 	if json.Unmarshal([]byte(e.Body), &body) != nil {
-		return false
+		return "", ""
 	}
-	code, _ := body.Error.Code.(string)
-	return providercredits.Exhausted(body.Error.Type, code)
+	code, _ = body.Error.Code.(string)
+	return body.Error.Type, code
 }
 
 // TranscriptionSegment is returned by Whisper's verbose_json response.
@@ -449,9 +454,10 @@ type WhisperAdapter struct {
 // TranscribeForYouTube implements the transcript.WhisperTranscriber interface.
 // It transcribes audio and returns a result compatible with the transcript package.
 func (a *WhisperAdapter) TranscribeForYouTube(ctx context.Context, audioData io.Reader, filename string) (*transcript.WhisperResult, error) {
-	transcribe := a.Transcriber.Transcribe
+	transcribe, maxPassage := a.Transcriber.Transcribe, time.Duration(0)
 	if a.TimesByPiece() {
-		transcribe = a.transcribeInPieces
+		// Joining two pieces would let a citation start further before its words.
+		transcribe, maxPassage = a.transcribeInPieces, MaxPieceSeconds*time.Second
 	}
 	result, err := transcribe(ctx, audioData, filename)
 	if err != nil {
@@ -462,6 +468,8 @@ func (a *WhisperAdapter) TranscribeForYouTube(ctx context.Context, audioData io.
 		Language: result.Language,
 		Duration: result.Duration,
 		Segments: transcriptionSegmentsToTranscriptSegments(result.Segments),
+
+		MaxPassage: maxPassage,
 	}, nil
 }
 
