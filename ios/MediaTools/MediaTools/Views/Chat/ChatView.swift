@@ -24,6 +24,10 @@ struct ChatView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 16) {
+                        if model.hasSupersededMessages {
+                            SupersededAnswersNote()
+                        }
+
                         ForEach(model.messages, id: \.stableId) { message in
                             ChatBubble(
                                 message: message,
@@ -37,6 +41,11 @@ struct ChatView: View {
                             ProgressNote(text: "Thinking…")
                                 .id("loading")
                         }
+
+                        if model.refreshFailed {
+                            RefreshFailedNote { await model.load() }
+                                .id("refresh-failed")
+                        }
                     }
                     .readingMeasure()
                     .pageMargin()
@@ -46,6 +55,11 @@ struct ChatView: View {
                     withMotion(Theme.quick) {
                         proxy.scrollTo(model.messages.last?.stableId, anchor: .bottom)
                     }
+                }
+                // Earlier answers just left the screen, so the reason must be on it.
+                .onChange(of: model.refreshFailed) { _, failed in
+                    guard failed else { return }
+                    withMotion(Theme.quick) { proxy.scrollTo("refresh-failed", anchor: .bottom) }
                 }
             }
 
@@ -143,6 +157,46 @@ struct ChatView: View {
               let messageID = message.id
         else { return }
         reportTarget = AIContentReportTarget(targetType: .chatMessage, targetId: messageID)
+    }
+}
+
+// MARK: - Notes
+
+/// Explains why an old conversation can look empty.
+struct SupersededAnswersNote: View {
+    var body: some View {
+        Text("Earlier answers may be out of date, so they aren’t shown here. Ask again, or read them on the web.")
+            .font(.footnote)
+            .foregroundStyle(Theme.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityIdentifier("chat.superseded")
+    }
+}
+
+struct RefreshFailedNote: View {
+    let onRetry: () async -> Void
+    @State private var isRetrying = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            InlineError("Couldn’t refresh the conversation. Earlier answers aren’t shown until it loads.")
+            Button {
+                isRetrying = true
+                Task {
+                    await onRetry()
+                    isRetrying = false
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    if isRetrying { ProgressView() }
+                    Text(isRetrying ? "Refreshing…" : "Try again")
+                }
+            }
+            .buttonStyle(QuietButtonStyle())
+            .disabled(isRetrying)
+            .accessibilityIdentifier("chat.refresh")
+        }
     }
 }
 

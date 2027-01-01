@@ -53,6 +53,7 @@ final class ChatSourceChangedTests: XCTestCase {
         await chat.send()
 
         XCTAssertTrue(chat.messages.isEmpty)
+        XCTAssertTrue(chat.refreshFailed)
         XCTAssertEqual(chat.input, "When?")
         XCTAssertEqual(chat.error, refusal)
     }
@@ -60,9 +61,17 @@ final class ChatSourceChangedTests: XCTestCase {
     /// Holds each history request until the test answers it.
     @MainActor
     private final class SlowHistory {
-        private var waiting: [CheckedContinuation<ChatResponse, Never>] = []
+        private var waiting: [CheckedContinuation<ChatResponse?, Never>] = []
         func load() async -> ChatResponse {
-            await withCheckedContinuation { waiting.append($0) }
+            await withCheckedContinuation { waiting.append($0) } ?? ChatResponse(messages: [])
+        }
+        func loadOrFail() async throws -> ChatResponse {
+            guard let response = await withCheckedContinuation({ waiting.append($0) }) else { throw APIError.invalidResponse }
+            return response
+        }
+        func fail(_ index: Int) {
+            guard waiting.indices.contains(index) else { return XCTFail("history was not read \(index + 1) times") }
+            waiting[index].resume(returning: nil)
         }
         func answer(_ index: Int, _ messages: [ChatMessage]) {
             guard waiting.indices.contains(index) else { return XCTFail("history was not read \(index + 1) times") }
@@ -121,5 +130,192 @@ final class ChatSourceChangedTests: XCTestCase {
         XCTAssertEqual(chat.messages.map(\.content), ["Monday"])
         XCTAssertEqual(chat.input, "When?")
         XCTAssertNotNil(chat.error)
+    }
+
+    // MARK: - A failed load after an answer
+
+    func testUncheckedAnswersGoWhenTheReloadAfterAnAnswerFails() async {
+        var loads = 0
+        let chat = ChatViewModel(
+            loadHistory: {
+                loads += 1
+                guard loads != 2 else { throw APIError.invalidResponse }
+                return loads == 1
+                    ? ChatResponse(messages: [self.message("2", "assistant", "Monday")])
+                    : ChatResponse(
+                        messages: [self.message("3", "user", "When?"), self.message("4", "assistant", "Friday")],
+                        supersededMessages: [self.message("2", "assistant", "Monday")]
+                    )
+            },
+            ask: { _ in
+                ChatResponse(messages: [self.message("3", "user", "When?"), self.message("4", "assistant", "Friday")])
+            }
+        )
+        await chat.load()
+        XCTAssertEqual(chat.messages.map(\.content), ["Monday"])
+        chat.input = "When?"
+        await chat.send()
+
+        XCTAssertEqual(chat.messages.map(\.content), ["When?", "Friday"])
+        XCTAssertTrue(chat.refreshFailed)
+        XCTAssertNil(chat.error)
+
+        // Trying again brings back whatever the server still counts as current.
+        await chat.load()
+        XCTAssertEqual(chat.messages.map(\.content), ["When?", "Friday"])
+        XCTAssertFalse(chat.refreshFailed)
+        XCTAssertTrue(chat.hasSupersededMessages)
+    }
+
+    func testAFailedRetryKeepsOnlyTheNewTurn() async {
+        var online = true
+        let chat = ChatViewModel(
+            loadHistory: {
+                guard online else { throw APIError.invalidResponse }
+                return ChatResponse(messages: [self.message("2", "assistant", "Monday")])
+            },
+            ask: { _ in
+                online = false
+                return ChatResponse(messages: [self.message("4", "assistant", "Friday")])
+            }
+        )
+        await chat.load()
+        chat.input = "When?"
+        await chat.send()
+        await chat.load()
+        XCTAssertEqual(chat.messages.map(\.content), ["Friday"])
+        XCTAssertTrue(chat.refreshFailed)
+    }
+
+    func testAnEarlierFailureCannotRemoveAnswersANewerLoadChecked() async {
+        let history = SlowHistory()
+        let answer = [message("3", "user", "Who?"), message("4", "assistant", "Ana")]
+        let chat = ChatViewModel(loadHistory: { try await history.loadOrFail() }, ask: { _ in ChatResponse(messages: answer) })
+        chat.input = "Who?"
+        let sending = Task { await chat.send() }
+        await history.waitForRequests(1)
+        let newer = Task { await chat.load() }
+        await history.waitForRequests(2)
+        history.answer(1, [message("2", "assistant", "Monday")] + answer)
+        await newer.value
+        history.fail(0)
+        await sending.value
+        XCTAssertEqual(chat.messages.map(\.content), ["Monday", "Who?", "Ana"])
+        XCTAssertFalse(chat.refreshFailed)
+    }
+
+    func testAFailedFirstLoadSaysNothing() async {
+        let chat = ChatViewModel(loadHistory: { throw APIError.invalidResponse }, ask: { _ in ChatResponse(messages: []) })
+        await chat.load()
+        XCTAssertTrue(chat.messages.isEmpty)
+        XCTAssertFalse(chat.refreshFailed)
+    }
+
+    // MARK: - Answers the server set aside
+
+    func testSetAsideAnswersAreAnnouncedButNotShown() async throws {
+        let body = #"{"messages":[],"superseded_messages":[{"id":"2","role":"assistant","content":"Monday","citations":[],"source_untracked":true}]}"#
+        let response = try APIClient.makeDecoder().decode(ChatResponse.self, from: Data(body.utf8))
+        let chat = ChatViewModel(loadHistory: { response }, ask: { _ in response })
+        await chat.load()
+        XCTAssertTrue(chat.hasSupersededMessages)
+        XCTAssertTrue(chat.messages.isEmpty)
+    }
+
+    func testNothingIsAnnouncedWhenEveryAnswerIsCurrent() async throws {
+        for body in [#"{"messages":[]}"#, #"{"messages":[],"superseded_messages":[]}"#] {
+            let response = try APIClient.makeDecoder().decode(ChatResponse.self, from: Data(body.utf8))
+            let chat = ChatViewModel(loadHistory: { response }, ask: { _ in response })
+            await chat.load()
+            XCTAssertFalse(chat.hasSupersededMessages, body)
+        }
+    }
+
+    // MARK: - A load that lands while a question is being answered
+
+    private func chatMidSend(_ loaded: ChatResponse?, question: String = "When?") async -> (during: [String], after: [String]) {
+        let history = SlowHistory()
+        let answering = SlowHistory()
+        let turn = [message("3", "user", question), message("4", "assistant", "Friday")]
+        let chat = ChatViewModel(loadHistory: { try await history.loadOrFail() }, ask: { _ in await answering.load() })
+        let first = Task { await chat.load() }
+        await history.waitForRequests(1)
+        chat.input = question
+        let sending = Task { await chat.send() }
+        await answering.waitForRequests(1)
+        if let loaded { history.answer(0, loaded.messages) } else { history.fail(0) }
+        await first.value
+        let during = chat.messages.map(\.content)
+        answering.answer(0, turn)
+        // Before the next load, so nothing but the swap itself is tested.
+        await history.waitForRequests(2)
+        let after = chat.messages.map(\.content)
+        history.answer(1, turn)
+        await sending.value
+        return (during, after)
+    }
+
+    func testALoadDuringASendKeepsTheQuestion() async {
+        let shown = await chatMidSend(ChatResponse(messages: [message("1", "user", "Who?"), message("2", "assistant", "Ana")]))
+        XCTAssertEqual(shown.during, ["Who?", "Ana", "When?"])
+        XCTAssertEqual(shown.after, ["Who?", "Ana", "When?", "Friday"])
+    }
+
+    func testALoadThatAlreadyHasTheTurnDoesNotRepeatIt() async {
+        let shown = await chatMidSend(ChatResponse(messages: [message("3", "user", "When?"), message("4", "assistant", "Friday")]))
+        XCTAssertEqual(shown.during, ["When?", "Friday"])
+        XCTAssertEqual(shown.after, ["When?", "Friday"])
+    }
+
+    func testAskingTheSameQuestionAgainStillShowsIt() async {
+        let earlier = [message("1", "user", "When?"), message("2", "assistant", "Monday")]
+        let history = SlowHistory()
+        let answering = SlowHistory()
+        let chat = ChatViewModel(loadHistory: { await history.load() }, ask: { _ in await answering.load() })
+        let first = Task { await chat.load() }
+        await history.waitForRequests(1)
+        history.answer(0, earlier)
+        await first.value
+        chat.input = "When?"
+        let sending = Task { await chat.send() }
+        await answering.waitForRequests(1)
+        let second = Task { await chat.load() }
+        await history.waitForRequests(2)
+        history.answer(1, earlier)
+        await second.value
+        XCTAssertEqual(chat.messages.map(\.content), ["When?", "Monday", "When?"])
+
+        answering.answer(0, [message("3", "user", "When?"), message("4", "assistant", "Friday")])
+        await history.waitForRequests(3)
+        history.answer(2, earlier)
+        await sending.value
+    }
+
+    func testAFailedLoadDuringASendKeepsTheQuestion() async {
+        let history = SlowHistory()
+        let answering = SlowHistory()
+        let chat = ChatViewModel(loadHistory: { try await history.loadOrFail() }, ask: { _ in await answering.load() })
+        chat.input = "Who?"
+        let first = Task { await chat.send() }
+        await answering.waitForRequests(1)
+        answering.answer(0, [message("2", "assistant", "Ana")])
+        await history.waitForRequests(1)
+        history.fail(0)
+        await first.value
+
+        chat.input = "When?"
+        let second = Task { await chat.send() }
+        await answering.waitForRequests(2)
+        let retry = Task { await chat.load() }
+        await history.waitForRequests(2)
+        history.fail(1)
+        await retry.value
+        XCTAssertEqual(chat.messages.map(\.content), ["Ana", "When?"])
+
+        answering.answer(1, [message("4", "assistant", "Friday")])
+        await history.waitForRequests(3)
+        history.fail(2)
+        await second.value
+        XCTAssertEqual(chat.messages.map(\.content), ["Friday"])
     }
 }

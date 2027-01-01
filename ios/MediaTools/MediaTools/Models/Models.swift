@@ -405,6 +405,8 @@ struct ChatRequest: Codable {
 
 struct ChatResponse: Codable {
     let messages: [ChatMessage]
+    /// Answers the server no longer counts as current. Omitted when there are none.
+    var supersededMessages: [ChatMessage]? = nil
 }
 
 enum AIContentReportTargetType: String, Codable {

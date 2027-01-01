@@ -101,7 +101,9 @@ func openTracedPostgresDB(t *testing.T, databaseURL string, mode pgx.QueryExecMo
 		sqlDB.Close()
 		t.Fatalf("ping traced db: %v", err)
 	}
-	db.SetMaxOpenConns(4)
+	// On a fresh database the migration runner keeps one connection, and a race
+	// test needs four more: gate, publisher, late writer and lock watcher.
+	db.SetMaxOpenConns(6)
 	db.SetMaxIdleConns(2)
 	t.Cleanup(func() {
 		if err := db.Close(); err != nil {
