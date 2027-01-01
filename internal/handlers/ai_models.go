@@ -12,11 +12,13 @@ import (
 )
 
 // Current iOS/web/CLI clients default to the server model (empty override).
-// Keep the documented GPT-4o choices and the configured production defaults.
+// The retiring GPT-4o and GPT-4.1 choices stay listed so an explicit request
+// keeps its model until modelpolicy refuses it with a clear reason.
 // Arbitrary CLI --model overrides are intentionally restricted for capped users.
 // Every request requires zero data retention, so each model here needs a ZDR
 // endpoint on OpenRouter. Without one, OpenRouter answers 404 "No endpoints found".
 var publicAIModels = map[string]bool{
+	"openai/gpt-6-luna":   true,
 	"openai/gpt-4o":       true,
 	"openai/gpt-4o-mini":  true,
 	"openai/gpt-4.1-mini": true,

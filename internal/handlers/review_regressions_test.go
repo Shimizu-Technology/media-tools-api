@@ -55,7 +55,6 @@ func TestReviewDeleteNeverRemovesAudioBeforeOwnedRow(t *testing.T) {
 	if _, err := db.Exec(`UPDATE audio_transcriptions SET user_id=$2 WHERE id=$1`, id, user); err != nil {
 		t.Fatal(err)
 	}
-	h := &Handler{DB: db, AudioStorage: storage.NewS3("synthetic", "synthetic", "", "test-region", "test-bucket", "", 1)}
 	original := http.DefaultTransport
 	deletes := 0
 	http.DefaultTransport = pipelineTransport(func(r *http.Request) (*http.Response, error) {
@@ -74,6 +73,7 @@ func TestReviewDeleteNeverRemovesAudioBeforeOwnedRow(t *testing.T) {
 		return &http.Response{StatusCode: 204, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}, nil
 	})
 	defer func() { http.DefaultTransport = original }()
+	h := &Handler{DB: db, AudioStorage: storage.NewS3("synthetic", "synthetic", "", "test-region", "test-bucket", "", 1)}
 	request := func(audio string, classic bool) *httptest.ResponseRecorder {
 		router := gin.New()
 		router.Use(func(c *gin.Context) {

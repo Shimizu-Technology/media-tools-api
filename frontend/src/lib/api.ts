@@ -836,6 +836,9 @@ export async function presignAudioUpload(file: File, signal?: AbortSignal): Prom
   return handleResponse<AudioUploadPresignResponse>(res);
 }
 
+/** Storage gave no answer, and the browser had not sent the whole file, so storage cannot have kept it. */
+export class StorageUnreachableError extends Error {}
+
 export function uploadAudioToPresignedUrl(
   url: string,
   file: File,
@@ -854,6 +857,7 @@ export function uploadAudioToPresignedUrl(
     }
     const xhr = new XMLHttpRequest();
     let settled = false;
+    let sentEverything = false;
     let stallTimer: ReturnType<typeof setTimeout> | null = null;
 
     const finish = (err?: Error) => {
@@ -869,17 +873,18 @@ export function uploadAudioToPresignedUrl(
     };
 
     // A cancelled upload is reported as an abort, not as a storage failure to retry.
+    // xhr.abort() runs onabort before it returns, so the reason has to be given first.
     const onAbort = () => {
-      xhr.abort();
       finish(new DOMException('The upload was cancelled.', 'AbortError'));
+      xhr.abort();
     };
     options.signal?.addEventListener('abort', onAbort);
 
     const resetStallTimer = () => {
       if (stallTimer) clearTimeout(stallTimer);
       stallTimer = setTimeout(() => {
+        finish(new StorageUnreachableError('Nothing was sent for a minute, so the upload stopped. Check your connection.'));
         xhr.abort();
-        finish(new Error('Storage upload stalled. Retrying through the API.'));
       }, stallTimeoutMs);
     };
 
@@ -888,6 +893,7 @@ export function uploadAudioToPresignedUrl(
         const percent = Math.round((event.loaded / event.total) * 100);
         options.onProgress?.(percent);
         if (event.loaded >= event.total) {
+          sentEverything = true;
           if (stallTimer) clearTimeout(stallTimer);
           stallTimer = null;
           return;
@@ -901,11 +907,14 @@ export function uploadAudioToPresignedUrl(
         options.onProgress?.(100);
         finish();
       } else {
-        finish(new Error(`Storage upload failed: ${xhr.status}`));
+        finish(new Error(`Storage did not accept the file (error ${xhr.status}).`));
       }
     };
-    xhr.onerror = () => finish(new Error('Storage upload failed. Retrying through the API.'));
-    xhr.onabort = () => finish(new Error('Storage upload was interrupted. Retrying through the API.'));
+    xhr.onerror = () => {
+      const message = 'The connection was lost. Check your internet connection.';
+      finish(sentEverything ? new Error(message) : new StorageUnreachableError(message));
+    };
+    xhr.onabort = () => finish(new Error('The upload was interrupted.'));
 
     xhr.open('PUT', url);
     xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
