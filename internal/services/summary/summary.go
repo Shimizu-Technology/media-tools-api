@@ -158,6 +158,10 @@ func fallbackStillUsable(err error) bool {
 	if err == nil {
 		return true
 	}
+	// A request that was canceled or timed out says nothing about the fallback.
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
 	var transportErr *ProviderTransportError
 	if errors.As(err, &transportErr) {
 		return true

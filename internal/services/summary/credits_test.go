@@ -145,3 +145,34 @@ func TestOpenRouterIsSkippedOnlyWhileOpenAICanAnswer(t *testing.T) {
 		})
 	}
 }
+
+// One empty batch of a long summary cancels the others. Their unfinished
+// requests must not start the skip, because OpenAI never answered them.
+func TestAnUnansweredFallbackDoesNotSkipOpenRouter(t *testing.T) {
+	for name, tc := range map[string]struct {
+		cause error
+		skip  bool
+	}{
+		"canceled":           {context.Canceled, false},
+		"timed out":          {context.DeadlineExceeded, false},
+		"connection refused": {errors.New("connection refused"), true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			service := New("fixture-key", "fixture/primary").WithOpenAIFallback("fixture-key", "fixture-fallback")
+			service.httpClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Hostname() == "api.openai.com" {
+					return nil, tc.cause
+				}
+				return &http.Response{StatusCode: 402, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{}"))}, nil
+			})}
+			_, _, _, err := service.sendJSONCompletion(context.Background(), chatRequest{Model: "fixture/primary"})
+			var transportErr *ProviderTransportError
+			if !errors.As(err, &transportErr) || !errors.Is(err, tc.cause) {
+				t.Fatalf("error = %v, want a transport failure caused by %v", err, tc.cause)
+			}
+			if got := service.shouldBypassOpenRouter(); got != tc.skip {
+				t.Fatalf("OpenRouter skipped = %v, want %v", got, tc.skip)
+			}
+		})
+	}
+}
