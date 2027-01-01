@@ -22,6 +22,62 @@ func (fn roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error)
 	return fn(request)
 }
 
+func TestReasoningModelsUseProviderSpecificFields(t *testing.T) {
+	for _, tc := range []struct {
+		router, direct string
+		reasoningOff   bool
+	}{
+		{"openai/gpt-6-luna", "gpt-6-luna", true},
+		{"openai/gpt-6-luna:nitro", "gpt-6-luna", true},
+		{"openai/gpt-6.1-terra", "gpt-6.1-terra", true},
+		// This model rejects effort "none", and older models know neither field.
+		{"openai/gpt-6.2-sol", "gpt-6.2-sol", false},
+		{"fixture/other", "fixture-other", false},
+	} {
+		t.Run(tc.router, func(t *testing.T) {
+			service := New("router-key", tc.router).WithOpenAIFallback("openai-key", tc.direct)
+			var hosts []string
+			service.httpClient = &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+				hosts = append(hosts, request.URL.Host)
+				var body map[string]any
+				if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
+					t.Fatal(err)
+				}
+				limit, unused := "max_tokens", "max_completion_tokens"
+				if tc.reasoningOff {
+					limit, unused = unused, limit
+				}
+				if body[limit] != float64(chatMaxTokens) || body[unused] != nil {
+					t.Fatalf("wrong output limit fields: %v", body)
+				}
+				routerReasoning, _ := body["reasoning"].(map[string]any)
+				response := jsonCompletionResponse("An answer.", "stop", 3)
+				switch request.URL.Host {
+				case "openrouter.ai":
+					if body["model"] != tc.router || (routerReasoning["effort"] == "none") != tc.reasoningOff || body["reasoning_effort"] != nil {
+						t.Fatalf("wrong OpenRouter request: %v", body)
+					}
+					provider, _ := body["provider"].(map[string]any)
+					if provider["zdr"] != true || provider["data_collection"] != "deny" {
+						t.Fatalf("OpenRouter privacy preferences missing: %v", body)
+					}
+					response.StatusCode = http.StatusServiceUnavailable
+				case "api.openai.com":
+					if body["model"] != tc.direct || (body["reasoning_effort"] == "none") != tc.reasoningOff || body["reasoning"] != nil || body["provider"] != nil {
+						t.Fatalf("wrong direct OpenAI request: %v", body)
+					}
+				}
+				return response, nil
+			})}
+			answer, _, err := service.ChatTranscript(context.Background(), "transcript", "Source text",
+				[]ChatMessage{{Role: "user", Content: "What happened?"}}, "")
+			if err != nil || answer != "An answer." || strings.Join(hosts, ",") != "openrouter.ai,api.openai.com" {
+				t.Fatalf("answer=%q err=%v hosts=%v", answer, err, hosts)
+			}
+		})
+	}
+}
+
 func TestValidateCitedOutputDropsInventedAndDuplicateCitationIDs(t *testing.T) {
 	segments := []EvidenceSegment{{ID: "known-1"}, {ID: "known-2"}}
 	output := citedOutput{
@@ -718,9 +774,10 @@ func TestGenerateTitleFollowsQualifiedDefaultsAndPrivacy(t *testing.T) {
 
 	t.Run("retired title model is refused as default unavailable without explicit selection", func(t *testing.T) {
 		service := NewWithModels("fixture-key", "fixture/summary-v2", "fixture/chat-v2", "")
-		if got := service.defaultTitleModel(); got != "openai/gpt-4o-mini" {
+		if got := service.defaultTitleModel(); got != "openai/gpt-6-luna" {
 			t.Fatalf("changing chat switched titles to %q", got)
 		}
+		service.WithTitleModel("openai/gpt-4o-mini")
 		service.Policy.Now = func() time.Time { return cutoff }
 		service.httpClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 			t.Fatal("retired title model dispatched")

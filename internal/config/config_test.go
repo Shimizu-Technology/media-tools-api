@@ -4,6 +4,9 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
 )
 
 func setRequiredReleaseEnv(t *testing.T) {
@@ -155,6 +158,27 @@ func TestLoadRejectsUnknownOpenRouterProviderSort(t *testing.T) {
 	_, err := Load()
 	if err == nil || !strings.Contains(err.Error(), "OPENROUTER_PROVIDER_SORT") {
 		t.Fatalf("Load error = %v, want provider sort validation error", err)
+	}
+}
+
+// A default the retirement guard refuses stops every summary, answer and title.
+func TestDefaultTextModelsOutliveTheJanuary2027Cutoff(t *testing.T) {
+	t.Setenv("YT_DLP_PATH", "/bin/true")
+	for _, name := range []string{"OPENROUTER_MODEL", "OPENROUTER_CHAT_MODEL", "OPENROUTER_TITLE_MODEL", "OPENAI_SUMMARY_FALLBACK_MODEL"} {
+		t.Setenv(name, "") // restores the original value after the test
+		if err := os.Unsetenv(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := modelpolicy.Policy{Now: func() time.Time { return time.Date(2027, 1, 14, 0, 0, 0, 0, time.UTC) }}
+	for _, model := range []string{cfg.OpenRouterModel, cfg.OpenRouterChatModel, cfg.OpenAISummaryFallbackModel} {
+		if model == "" || policy.Check(modelpolicy.Text, model) != nil {
+			t.Errorf("default text model %q is unavailable after the cutoff", model)
+		}
 	}
 }
 

@@ -449,7 +449,7 @@ func (s *Service) sendProviderCompletion(
 	endpoint string,
 	apiKey string,
 ) (completion completionResult, status int, responseBody []byte, err error) {
-	jsonBody, err := json.Marshal(reqBody)
+	jsonBody, err := json.Marshal(reqBody.forProvider(provider))
 	if err != nil {
 		return completionResult{}, 0, nil, fmt.Errorf("marshal %s request: %w", provider, err)
 	}

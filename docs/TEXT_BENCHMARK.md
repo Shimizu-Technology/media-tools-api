@@ -107,6 +107,38 @@ go run ./internal/benchmark/textbench/testdata/synthetic/gen.go
   authorized live evidence separately and require each candidate to pass every
   required task on both splits, including titles and gap abstention.
 
+## Live trial
+
+`mtbench text` never opens a connection. The separate `cmd/texttrial` command
+sends generated sources through the app's own summary, answer and title code. It
+compares the current models, GPT-6 Luna and GPT-6.1 Terra on OpenRouter and on
+the direct OpenAI fallback.
+
+```bash
+# Rehearsal (default): sends nothing, prints the calls and expected cost.
+go run ./cmd/texttrial
+
+# Live: spends money. Needs the owner's approval first.
+TEXT_TRIAL_OPENROUTER_API_KEY=... TEXT_TRIAL_OPENAI_API_KEY=... \
+  go run ./cmd/texttrial -live -cap-usd 2 -out benchmark-private/text-trial-1
+```
+
+- **Cases:** a cited meeting summary, a title, an item answer, a collection
+  answer, a question the recording cannot answer, a 90-minute transcript and a
+  PDF question. Each candidate answers each case three times.
+- **Cap:** before each HTTP request, including retries, the command sets aside
+  the most it could cost. If that would pass the cap, the request is not sent and
+  the run stops. A call with an unknown outcome counts in full. The cap covers
+  one run, so also give the trial key its own credit limit.
+- **Refusals:** the command rejects caps above $5, an output directory that
+  exists, a model without a listed price and any OpenRouter request without zero
+  data retention. It ignores the app's own API keys.
+- **Result:** it exits with an error if Luna fails an automatic check or the run
+  stops early. These checks cannot prove an answer is right. A person must read
+  `review.md`, which holds every answer beside what was expected.
+- Run it before 2027-01-13 00:00 UTC. After that the current models are refused
+  and there is nothing to compare against.
+
 ## Keeping real results private
 
 Real excerpts, recorded live outputs, human review sheets, and JSON reports
