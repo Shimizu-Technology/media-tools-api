@@ -65,14 +65,34 @@ type TranscriptionSegment struct {
 	AvgLogprob       float64 `json:"avg_logprob"`
 	CompressionRatio float64 `json:"compression_ratio"`
 	NoSpeechProb     float64 `json:"no_speech_prob"`
+
+	// The fields below are optional. The current route requests neither, so
+	// they stay empty and the saved JSON keeps its shape.
+
+	// Speaker is the provider's anonymous label. It only means something next
+	// to labels from the same request, which SpeakerScope identifies.
+	Speaker      string              `json:"speaker,omitempty"`
+	SpeakerScope int                 `json:"speaker_scope,omitempty"`
+	Words        []TranscriptionWord `json:"words,omitempty"`
 }
 
-// TranscriptionResult holds the output from a Whisper API call.
+// TranscriptionWord is one word the provider timed itself.
+type TranscriptionWord struct {
+	Word    string  `json:"word"`
+	Start   float64 `json:"start"`
+	End     float64 `json:"end"`
+	Speaker string  `json:"speaker,omitempty"`
+}
+
+// TranscriptionResult holds the output from a speech API call, after
+// NormalizeResult. Times are relative to the audio that was sent.
 type TranscriptionResult struct {
 	Text     string                 `json:"text"`
 	Language string                 `json:"language"`
 	Duration float64                `json:"duration"`
 	Segments []TranscriptionSegment `json:"segments,omitempty"`
+	// Model is set only when the provider names the model that ran.
+	Model string `json:"model,omitempty"`
 }
 
 // whisperResponse is the JSON shape returned by the Whisper API
@@ -82,6 +102,8 @@ type whisperResponse struct {
 	Language string                 `json:"language"`
 	Duration float64                `json:"duration"`
 	Segments []TranscriptionSegment `json:"segments"`
+	Words    []TranscriptionWord    `json:"words"`
+	Model    string                 `json:"model"`
 }
 
 // TranscriberOptions controls OpenAI transcription behavior.
@@ -108,6 +130,12 @@ type Transcriber struct {
 const (
 	defaultTranscriptionModel    = "whisper-1"
 	defaultTranscriptionLanguage = "en"
+
+	// Shared by the request and the checkpoint fingerprint, so changing what
+	// we send also stops old results from being reused.
+	transcriptionEndpoint       = "https://api.openai.com/v1/audio/transcriptions"
+	transcriptionTemperature    = "0"
+	transcriptionResponseFormat = "verbose_json"
 )
 
 // NewTranscriber creates a new Transcriber with the given OpenAI API key.
@@ -189,7 +217,7 @@ func (t *Transcriber) TranscribeMeasured(ctx context.Context, audioData io.Reade
 	}()
 
 	// Create the HTTP request
-	req, err := http.NewRequestWithContext(ctx, "POST", "https://api.openai.com/v1/audio/transcriptions", bodyReader)
+	req, err := http.NewRequestWithContext(ctx, "POST", transcriptionEndpoint, bodyReader)
 	if err != nil {
 		_ = bodyReader.Close()
 		return nil, fmt.Errorf("failed to create request: %w", err)
@@ -240,12 +268,15 @@ func (t *Transcriber) TranscribeMeasured(ctx context.Context, audioData io.Reade
 		return nil, fmt.Errorf("failed to parse Whisper response: %w", err)
 	}
 
-	return &TranscriptionResult{
+	// Recordings and captionless videos both come through here, so they get
+	// the same words and times from the same answer.
+	return NormalizeResult(&TranscriptionResult{
 		Text:     whisperResp.Text,
 		Language: whisperResp.Language,
 		Duration: whisperResp.Duration,
 		Segments: whisperResp.Segments,
-	}, nil
+		Model:    whisperResp.Model,
+	}, whisperResp.Words), nil
 }
 
 func writeTranscriptionMultipart(
@@ -276,10 +307,10 @@ func writeTranscriptionMultipart(
 			return fmt.Errorf("failed to write prompt field: %w", err)
 		}
 	}
-	if err := writer.WriteField("temperature", "0"); err != nil {
+	if err := writer.WriteField("temperature", transcriptionTemperature); err != nil {
 		return fmt.Errorf("failed to write temperature field: %w", err)
 	}
-	if err := writer.WriteField("response_format", "verbose_json"); err != nil {
+	if err := writer.WriteField("response_format", transcriptionResponseFormat); err != nil {
 		return fmt.Errorf("failed to write response_format field: %w", err)
 	}
 	if err := writer.Close(); err != nil {

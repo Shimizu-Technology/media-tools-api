@@ -186,11 +186,13 @@ func (db *DB) UpdateAudioProcessingWithLease(ctx context.Context, lease JobLease
 }
 
 // SaveAudioChunkCheckpointWithLease persists a chunk checkpoint only while the
-// caller owns the live lease and the audio item is still active.
+// caller owns the live lease and the audio item is still active. The key covers
+// the chunk's audio and how it was transcribed. A caller saves only after
+// rejecting whatever the key held, so the new result replaces it.
 func (db *DB) SaveAudioChunkCheckpointWithLease(
 	ctx context.Context,
 	lease JobLease,
-	audioID, contentHash string,
+	audioID, checkpointKey string,
 	encoded []byte,
 ) error {
 	tx, err := db.BeginTxx(ctx, nil)
@@ -216,8 +218,8 @@ func (db *DB) SaveAudioChunkCheckpointWithLease(
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO audio_chunk_checkpoints (audio_id, content_hash, result)
 		VALUES ($1, $2, $3::jsonb)
-		ON CONFLICT DO NOTHING`,
-		audioID, contentHash, string(encoded),
+		ON CONFLICT (audio_id, content_hash) DO UPDATE SET result = EXCLUDED.result`,
+		audioID, checkpointKey, string(encoded),
 	); err != nil {
 		return fmt.Errorf("save audio chunk checkpoint: %w", err)
 	}

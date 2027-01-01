@@ -26,6 +26,9 @@ type OmittedAudioRange struct {
 	Start  float64 `json:"start"`
 	End    float64 `json:"end"`
 	Reason string  `json:"reason,omitempty"`
+	// Kind is "silence" when the speech model returned no words, or "uncertain"
+	// when it returned words that failed quality checks. Older rows omit it.
+	Kind string `json:"kind,omitempty"`
 }
 
 // TranscriptCoverage summarizes whether an audio transcript is complete or partial.
@@ -64,6 +67,7 @@ func ParseOmittedAudioRanges(raw json.RawMessage) []OmittedAudioRange {
 			Start:  start,
 			End:    end,
 			Reason: strings.TrimSpace(r.Reason),
+			Kind:   strings.TrimSpace(r.Kind),
 		})
 	}
 	return out

@@ -215,7 +215,7 @@ func TestWhisperChunksStopDispatchAfterCancelAudioBeforeHeartbeat(t *testing.T) 
 	})
 
 	// Chunk 1 reserves once and completes normally while the lease is live.
-	if _, _, err := pool.transcribeChunksWithLeaseAndTimings(dispatchCtx, job.lease(), audioID, "Stop between chunks.wav", []string{chunk1}, 60, 120); err != nil {
+	if _, _, err := pool.transcribeChunksWithLeaseAndTimings(dispatchCtx, job.lease(), audioID, "Stop between chunks.wav", []string{chunk1}, fixtureFingerprint(pool, 60), 120); err != nil {
 		t.Fatalf("chunk 1 failed: %v", err)
 	}
 	if httpCalls.Load() != 1 {
@@ -229,7 +229,7 @@ func TestWhisperChunksStopDispatchAfterCancelAudioBeforeHeartbeat(t *testing.T) 
 
 	// Chunk 2 reuses the same dispatchCtx (sync.Once already ran) and must be
 	// blocked by VerifyJobLeaseActive before making any fresh HTTP request.
-	_, _, err := pool.transcribeChunksWithLeaseAndTimings(dispatchCtx, job.lease(), audioID, "Stop between chunks.wav", []string{chunk2}, 60, 120)
+	_, _, err := pool.transcribeChunksWithLeaseAndTimings(dispatchCtx, job.lease(), audioID, "Stop between chunks.wav", []string{chunk2}, fixtureFingerprint(pool, 60), 120)
 	if !errors.Is(err, database.ErrJobLeaseLost) {
 		t.Fatalf("chunk 2 err = %v, want ErrJobLeaseLost", err)
 	}

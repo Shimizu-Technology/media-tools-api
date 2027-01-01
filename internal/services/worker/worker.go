@@ -88,7 +88,14 @@ const defaultLeaseRecoveryGrace = 250 * time.Millisecond
 // hallucinated transcripts. MP3 is less compact, but it is the most consistently
 // accepted container/codec combination for speech uploads.
 const whisperPreparedExtension = ".mp3"
+const whisperPreparedCodec = "libmp3lame"
 const whisperPreparedBitrate = "64k"
+const whisperPreparedSampleRate = 16000
+const whisperPreparedChannels = 1
+
+// Chunks share no audio today. splitAudioForWhisper cuts end to end, so a
+// route that needs overlap must change the splitter and this value together.
+const whisperChunkOverlapSeconds = 0
 
 // whisperEmptySegmentBytes is well under one second of prepared 64 kbps audio,
 // so an unprobeable file this small cannot be hiding real speech.
@@ -161,10 +168,14 @@ type omittedAudioRange struct {
 	Start  float64 `json:"start"`
 	End    float64 `json:"end"`
 	Reason string  `json:"reason"`
+	// Kind tells silence from words we could not trust. Optional: rows saved
+	// before it existed do not have it.
+	Kind audio.SpeechKind `json:"kind,omitempty"`
 }
 
 type chunkTranscription struct {
 	Index    int
+	Start    float64
 	Text     string
 	Language string
 	Duration float64
@@ -1906,6 +1917,12 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 		log.Printf("🎙️  Audio job %s source can be sent directly to Whisper without transcoding", at.ID)
 	}
 
+	// Only chunked work is saved for resuming, so only it needs an identity.
+	var fingerprint audio.Fingerprint
+	if len(transcriptionParts) > 0 {
+		fingerprint = p.chunkFingerprint(at.ID, sourcePath, chunkSeconds)
+	}
+
 	stages.Preparation = diagnostics.ObservedDuration(time.Since(prepStart))
 	metrics.ChunkCount = diagnostics.IntPtr(len(transcriptionParts))
 
@@ -1951,10 +1968,9 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 		transcriptionSegments = append(transcriptionSegments, cleanedSegments...)
 	} else {
 		currentStage = "provider"
-		partTexts := make([]string, 0, len(transcriptionParts))
 		languageCounts := map[string]int{}
 		chunkResults, chunkStats, chunkErr := p.transcribeChunksWithLeaseAndTimings(
-			dispatchCtx, lease, at.ID, payload.OriginalName, transcriptionParts, chunkSeconds, sourceDuration,
+			dispatchCtx, lease, at.ID, payload.OriginalName, transcriptionParts, fingerprint, sourceDuration,
 		)
 		if chunkStats.checkpointObserved {
 			stages.Checkpoint = diagnostics.ObservedDuration(chunkStats.checkpointDuration)
@@ -1977,17 +1993,18 @@ func (p *Pool) processAudioTranscription(job Job) (retErr error) {
 		}
 		for _, result := range chunkResults {
 			duration += result.Duration
+			if result.Index > 0 {
+				duration -= float64(fingerprint.Preprocessing.OverlapSeconds)
+			}
 			if result.Omitted != nil {
 				omittedRanges = append(omittedRanges, *result.Omitted)
 				continue
 			}
-			partTexts = append(partTexts, result.Text)
-			transcriptionSegments = append(transcriptionSegments, result.Segments...)
 			if result.Language != "" {
 				languageCounts[result.Language]++
 			}
 		}
-		transcriptText = strings.TrimSpace(strings.Join(partTexts, "\n\n"))
+		transcriptText, transcriptionSegments = stitchChunks(chunkResults, fingerprint.Preprocessing.OverlapSeconds)
 		language = pickDominantLanguage(languageCounts)
 		if sourceDuration > 0 {
 			duration = sourceDuration
@@ -2282,12 +2299,74 @@ func (p *Pool) transcribeMeasured(ctx context.Context, path, originalName string
 	return p.transcribeFileWithRetry(ctx, path, originalName, 4, observe)
 }
 
+// chunkFingerprint names what this attempt's chunk results will come from. If
+// the source cannot be read for hashing, the fingerprint stays incomplete and
+// the attempt neither reuses nor saves chunks.
+func (p *Pool) chunkFingerprint(audioID, sourcePath string, chunkSeconds int) audio.Fingerprint {
+	source, err := fileSHA256(sourcePath)
+	if err != nil {
+		log.Printf("⚠️  Audio job %s could not identify its source, so chunk results will not be resumable: %v", audioID, err)
+	}
+	return p.audioTranscriber.Fingerprint(source, audio.Preprocessing{
+		Codec: whisperPreparedCodec, Bitrate: whisperPreparedBitrate,
+		SampleRate: whisperPreparedSampleRate, Channels: whisperPreparedChannels,
+		ChunkSeconds: chunkSeconds, OverlapSeconds: whisperChunkOverlapSeconds,
+	})
+}
+
+// stitchChunks joins the usable chunks in order, one paragraph per chunk.
+func stitchChunks(results []chunkTranscription, overlapSeconds int) (string, []audio.TranscriptionSegment) {
+	chunks := make([]audio.SpeechChunk, 0, len(results))
+	for _, result := range results {
+		if result.Omitted != nil {
+			continue
+		}
+		chunks = append(chunks, audio.SpeechChunk{
+			Index: result.Index, Start: result.Start, Duration: result.Duration,
+			Overlap: float64(overlapSeconds), Text: result.Text, Segments: result.Segments,
+		})
+	}
+	texts := make([]string, 0, len(chunks))
+	var segments []audio.TranscriptionSegment
+	for _, chunk := range audio.RemoveOverlap(chunks) {
+		// A short last chunk can hold nothing its neighbour did not hear.
+		if chunk.Text != "" {
+			texts = append(texts, chunk.Text)
+		}
+		segments = append(segments, chunk.Segments...)
+	}
+	return strings.TrimSpace(strings.Join(texts, "\n\n")), segments
+}
+
+// loadChunkCheckpoint returns a saved chunk result made the same way as this
+// attempt would make it, or nil when the chunk has to be transcribed.
+func (p *Pool) loadChunkCheckpoint(ctx context.Context, audioID, contentHash string, fingerprint audio.Fingerprint) (*audio.TranscriptionResult, error) {
+	key := fingerprint.CheckpointKey(contentHash)
+	if key == "" {
+		return nil, nil
+	}
+	var saved []byte
+	err := p.db.QueryRowContext(ctx, `SELECT result FROM audio_chunk_checkpoints WHERE audio_id=$1 AND content_hash=$2`, audioID, key).Scan(&saved)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, &checkpointError{err}
+	}
+	result, ok := audio.DecodeCheckpoint(saved, fingerprint, contentHash)
+	if !ok {
+		log.Printf("♻️  Audio job %s has a saved chunk it cannot verify; transcribing it again", audioID)
+		return nil, nil
+	}
+	return result, nil
+}
+
 func (p *Pool) transcribeChunksWithLeaseAndTimings(
 	ctx context.Context,
 	lease database.JobLease,
 	audioID, originalName string,
 	paths []string,
-	chunkSeconds int,
+	fingerprint audio.Fingerprint,
 	sourceDuration float64,
 ) ([]chunkTranscription, chunkTimingStats, error) {
 	if len(paths) == 0 {
@@ -2323,7 +2402,7 @@ func (p *Pool) transcribeChunksWithLeaseAndTimings(
 				var result *audio.TranscriptionResult
 				var err error
 				checkpointStart := time.Now()
-				hash, hashErr := audioChunkHash(partPath)
+				hash, hashErr := fileSHA256(partPath)
 				if hashErr != nil {
 					checkpointNanos.Add(time.Since(checkpointStart).Nanoseconds())
 					checkpointObserved.Store(true)
@@ -2332,17 +2411,9 @@ func (p *Pool) transcribeChunksWithLeaseAndTimings(
 					continue
 				}
 				if p.db != nil {
-					var saved []byte
-					loadErr := p.db.QueryRowContext(chunkCtx, `SELECT result FROM audio_chunk_checkpoints WHERE audio_id=$1 AND content_hash=$2`, audioID, hash).Scan(&saved)
-					if loadErr == nil {
-						err = json.Unmarshal(saved, &result)
-						if err != nil {
-							err = &checkpointError{err}
-						} else if result != nil {
-							checkpointHits.Add(1)
-						}
-					} else if !errors.Is(loadErr, sql.ErrNoRows) {
-						err = &checkpointError{loadErr}
+					result, err = p.loadChunkCheckpoint(chunkCtx, audioID, hash, fingerprint)
+					if result != nil {
+						checkpointHits.Add(1)
 					}
 					checkpointObserved.Store(true)
 				}
@@ -2352,16 +2423,18 @@ func (p *Pool) transcribeChunksWithLeaseAndTimings(
 						providerCalls.Add(1)
 						providerNanos.Add(d.Nanoseconds())
 					})
-					if err == nil && p.db != nil {
+					// An incomplete fingerprint has no key. Saving the chunk would
+					// leave a row nothing could ever prove compatible.
+					if key := fingerprint.CheckpointKey(hash); err == nil && p.db != nil && key != "" {
 						writeStart := time.Now()
-						encoded, encodeErr := json.Marshal(result)
+						encoded, encodeErr := audio.EncodeCheckpoint(fingerprint, hash, result)
 						if encodeErr != nil {
 							err = &checkpointError{encodeErr}
 						} else {
 							// A sibling may have stopped new requests while this
 							// successful result was in flight. Keep it for retry.
 							// The job context and lease still enforce revocation.
-							saveErr := p.db.SaveAudioChunkCheckpointWithLease(ctx, lease, audioID, hash, encoded)
+							saveErr := p.db.SaveAudioChunkCheckpointWithLease(ctx, lease, audioID, key, encoded)
 							if saveErr == nil {
 								checkpointWrites.Add(1)
 							} else if isLeaseLostError(saveErr) {
@@ -2379,30 +2452,25 @@ func (p *Pool) transcribeChunksWithLeaseAndTimings(
 					cancel()
 					continue
 				}
-				cleanedText, cleanedSegments, removedSegments, qualityErr := assessTranscriptionChunk(result)
+				cleanedText, cleanedSegments, removedSegments, kind, qualityErr := assessTranscriptionChunk(result)
 				if removedSegments > 0 {
 					log.Printf("🧹 Audio job %s removed %d repeated Whisper segment(s) from chunk %d/%d", audioID, removedSegments, index+1, len(paths))
 				}
-				chunkStart := float64(index * chunkSeconds)
+				chunkStart := fingerprint.Preprocessing.ChunkStart(index)
 				chunkEnd := chunkStart + result.Duration
 				if sourceDuration > 0 && chunkEnd > sourceDuration {
 					chunkEnd = sourceDuration
 				}
 				chunkResult := chunkTranscription{
-					Index: index, Text: cleanedText, Language: result.Language,
-					Duration: result.Duration, Segments: cleanedSegments,
+					Index: index, Start: chunkStart, Text: cleanedText, Language: result.Language,
+					Duration: result.Duration, Segments: audio.ShiftSegments(cleanedSegments, chunkStart, index+1),
 				}
 				if qualityErr != nil {
 					chunkResult.Omitted = &omittedAudioRange{
-						Start: chunkStart, End: chunkEnd, Reason: qualityErr.Error(),
+						Start: chunkStart, End: chunkEnd, Reason: qualityErr.Error(), Kind: kind,
 					}
 					log.Printf("⚠️  Audio job %s omitted chunk %d/%d (%.1fs-%.1fs): %v",
 						audioID, index+1, len(paths), chunkStart, chunkEnd, qualityErr)
-				} else {
-					for segmentIndex := range chunkResult.Segments {
-						chunkResult.Segments[segmentIndex].Start += chunkStart
-						chunkResult.Segments[segmentIndex].End += chunkStart
-					}
 				}
 				results[index] = chunkResult
 				done := completed.Add(1)
@@ -2616,21 +2684,23 @@ func sanitizeTranscriptionResult(result *audio.TranscriptionResult) (string, []a
 	return sanitizeStitchedTranscription(result.Text, result.Segments)
 }
 
-func assessTranscriptionChunk(result *audio.TranscriptionResult) (string, []audio.TranscriptionSegment, int, error) {
+// assessTranscriptionChunk cleans one chunk and decides whether its words can be
+// used. The kind is set only together with an error.
+func assessTranscriptionChunk(result *audio.TranscriptionResult) (string, []audio.TranscriptionSegment, int, audio.SpeechKind, error) {
 	cleanedText, cleanedSegments, removed := sanitizeTranscriptionResult(result)
 	if strings.TrimSpace(cleanedText) == "" {
-		return cleanedText, cleanedSegments, removed, fmt.Errorf("no speech detected")
+		return cleanedText, cleanedSegments, removed, audio.SpeechSilence, fmt.Errorf("no speech detected")
 	}
 	// A chunk made entirely from one Whisper loop can look harmless after the
 	// sanitizer collapses it to a single phrase. Treat that shape as unusable,
 	// while still allowing a chunk that has real speech before or after a loop.
 	if removed >= repeatedSegmentRunMin && len(cleanedSegments) <= 1 {
-		return cleanedText, cleanedSegments, removed, fmt.Errorf("the output consisted entirely of repeated/hallucinated speech")
+		return cleanedText, cleanedSegments, removed, audio.SpeechUncertain, fmt.Errorf("the output consisted entirely of repeated/hallucinated speech")
 	}
 	if qualityErr := validateTranscriptionQuality(cleanedText, result.Duration, cleanedSegments); qualityErr != nil {
-		return cleanedText, cleanedSegments, removed, qualityErr
+		return cleanedText, cleanedSegments, removed, audio.SpeechUncertain, qualityErr
 	}
-	return cleanedText, cleanedSegments, removed, nil
+	return cleanedText, cleanedSegments, removed, "", nil
 }
 
 func applyOmittedAudioDiagnostics(at *models.AudioTranscription, omittedRanges []omittedAudioRange) error {
@@ -3034,9 +3104,9 @@ func transcodeForWhisper(ctx context.Context, inputPath, outputPath string, onPr
 		"-y",
 		"-i", inputPath,
 		"-map", "0:a:0",
-		"-ac", "1",
-		"-ar", "16000",
-		"-c:a", "libmp3lame",
+		"-ac", strconv.Itoa(whisperPreparedChannels),
+		"-ar", strconv.Itoa(whisperPreparedSampleRate),
+		"-c:a", whisperPreparedCodec,
 		"-b:a", whisperPreparedBitrate,
 		"-f", "mp3",
 		outputPath,
@@ -3211,7 +3281,7 @@ func IsInvalidAudioSourceError(err error) bool {
 	return false
 }
 
-func audioChunkHash(path string) (string, error) {
+func fileSHA256(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err

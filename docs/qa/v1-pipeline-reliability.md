@@ -24,7 +24,8 @@ Agent-executed on the local Mac, Go backend and PostgreSQL 16 database
   first, then succeeds on retry. Test: `TestPipelineHTTPUploadToTitleAndCitedSummary`.
 - Resume: process a chunk, reconstruct the pool, process the identical source
   again, and assert exactly one provider call. Checkpoints use source-byte
-  hashes and survive process restart. Test: `TestCompletedChunkResumesWithoutProviderCall`.
+  hashes and survive process restart. (Since #157 they must also match the
+  model, settings, preparation and alignment. See `docs/SPEECH_CHECKPOINTS.md`.) Test: `TestCompletedChunkResumesWithoutProviderCall`.
 - Panic: a deliberately missing extractor panics during dispatch; the durable
   job and transcript both end failed. Test: `TestPanickingJobAtomicallyFailsItsItem`.
 - Expired lease: exhausting attempts fails the job and item and sets the stage
