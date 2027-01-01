@@ -36,7 +36,7 @@ Media Tools enforces single-owner control for durable background processing atte
 4. **Cancellation & Deletion Precedence**:
    - `CancelAudioTranscriptionForActor` atomically revokes active `audio_transcription` `background_jobs` rows and marks the audio item `failed` while preserving accepted audio storage (`audio_s3_key`) and prior usable results (`transcript_text`, `summary_text`, `media_segments`, `transcript_chat_sessions`).
    - Stop and Delete lock the parent before reading the job list, so they see work committed while waiting for that lock. Transcript publication uses the same sequence to retire earlier formatting and summary jobs before creating new ones. If a worker holds a target job, the transaction releases the parent and retries for a bounded time. This prevents a lock cycle. If Stop or Delete cannot confirm success, the API responds with HTTP 503 and a Retry-After header. The job may still be running.
-   - `DeleteAudioTranscriptionForActor`, `DeleteAudioTranscription`, `DeleteTranscriptForActor`, and `DeleteTranscript` atomically revoke all active `background_jobs` rows for the resource before deleting segments and the resource row.
+   - `DeleteAudioTranscriptionForActor`, `DeleteAudioTranscription`, `DeleteTranscriptForActor`, and `DeleteTranscript` atomically revoke all active `background_jobs` rows for the resource before deleting segments and the resource row. Deleting a recording or PDF also removes its conversations in that transaction ([#191](ORPHANED_ITEM_CHATS.md)).
    - Account deletion locks API keys and challenges, includes queued account mail, and refreshes the summary IDs after locking transcripts. A final sweep catches jobs committed during the purge. If a worker holds a late job lock, the sweep uses `NOWAIT`. On lock contention or a deadlock the server rolls back before retrying, up to seven times within the request deadline.
    - Handlers wake workers after the transaction commits. They never resubmit the job. Startup recovery checks the current parent state under a shared lock before inserting a missing job and leaves existing payloads intact.
    - For uploads without object storage, Stop, lease replacement, provider refusal and save failure keep the shared recording available for retry. The temporary file can disappear on a host restart or storage cleanup. Keep the original. Successful publication or a permanently invalid source permits removal only under the retry lock after checking the job and its generation. A newer retry wins even if it has already stopped or finished. Explicit retry verifies the stored upload path on the same host and attaches it to the new job before commit. A missing or untrusted file rolls back admission. The S3 route still queues with one statement. Item and account deletion capture the stored filename and job path before the transaction ends. Only after commit does the server remove a matching regular file in its own temporary directory. A rollback leaves the bytes intact. A crash after commit or a filesystem failure can still leave a file for operator cleanup.
@@ -106,6 +106,8 @@ Three more effects can show while old and new instances run together. All of the
 
 **Deleting a recording also sets aside the answers that covered it.** Its revision is deleted with it, so nobody can tell any more whether it had been replaced first. This includes answers about a recording that was deleted without being replaced.
 
+**Deleting a PDF or video sets aside the collection answers that cite it.** Neither has a revision, so the record does not name it, and the citations of the answer are what is checked.
+
 The record is read from the question, so history is loaded in whole turns. When the message limit cuts off a question, its answer is left out too.
 
 A separate column would need a migration. Servers from before this change also read `transcript_chat_messages` with `SELECT *` and fail on a column they do not know, which would break chat during a rolling deploy or after a code rollback. Those servers pass a question's citations through, and their web and iOS clients ignore them.
@@ -127,6 +129,8 @@ The cost is that every collection answer from before this release is greyed out 
 ### Lock order
 
 `SaveChatTurn` locks recordings in ID order, then the conversation. It never waits for the conversation: if that is busy it releases everything and starts again. Publication locks a recording and then deletes its conversation, while account deletion locks conversations first. Waiting in either order could deadlock with one of them.
+
+Deleting an item locks its account, then the item, then its conversations. Opening a conversation locks the account and then the item. Account deletion also locks the account first, so it cannot overlap either of them.
 
 ### Rolling back this change
 

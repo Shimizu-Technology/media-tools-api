@@ -61,7 +61,7 @@ it('recognizes a changed source and words the note for what was asked', () => {
   const answer = message('a', 'assistant', '2027-01-01T01:00:00Z');
   expect(supersededNote('audio', answer)).toContain('This recording’s transcript changed');
   // A deleted recording did not "change", so the note covers both.
-  expect(supersededNote('collection', answer)).toBe('A recording in this collection was changed or deleted since this answer.');
+  expect(supersededNote('collection', answer)).toBe('Something in this collection was changed or deleted since this answer.');
   // Without a record the server cannot tell, so the note claims neither.
   const untracked = supersededNote('collection', { ...answer, source_untracked: true });
   expect(untracked).toContain('saved before Media Tools tracked transcript changes');

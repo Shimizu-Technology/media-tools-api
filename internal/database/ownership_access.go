@@ -118,6 +118,9 @@ func (db *DB) DeleteAudioTranscriptionForActor(ctx context.Context, id string, u
 	}
 	defer tx.Rollback()
 
+	if err := lockItemOwners(ctx, tx, "audio_transcriptions", id); err != nil {
+		return err
+	}
 	if err := revokeDeletedJobs(ctx, tx, "audio_transcriptions", `resource_id = $1
 		  AND job_type IN ('audio_transcription', 'audio_summary', 'audio_transcript_formatting', 'audio_waveform')
 		  AND EXISTS (
@@ -155,6 +158,9 @@ func (db *DB) DeleteAudioTranscriptionForActor(ctx context.Context, id string, u
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM media_segments WHERE item_type = 'audio' AND item_id = $1`, id); err != nil {
 		return fmt.Errorf("delete audio media segments: %w", err)
+	}
+	if err := deleteItemChats(ctx, tx, "audio", id); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return err
@@ -272,7 +278,16 @@ func (db *DB) DeletePDFExtractionForActor(ctx context.Context, id string, userID
 	if userID == nil && apiKeyID == nil {
 		return fmt.Errorf("actor is required")
 	}
-	result, err := db.ExecContext(ctx, `
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin PDF extraction delete: %w", err)
+	}
+	defer tx.Rollback()
+
+	if err := lockItemOwners(ctx, tx, "pdf_extractions", id); err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `
 		DELETE FROM pdf_extractions
 		WHERE id = $1
 		  AND (($2::uuid IS NOT NULL AND user_id = $2)
@@ -286,5 +301,8 @@ func (db *DB) DeletePDFExtractionForActor(ctx context.Context, id string, userID
 	if rows == 0 {
 		return fmt.Errorf("PDF extraction not found")
 	}
-	return nil
+	if err := deleteItemChats(ctx, tx, "pdf", id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

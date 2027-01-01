@@ -135,6 +135,10 @@ func TestChatRefusesAnswerWhenTranscriptIsReplacedMidAnswer(t *testing.T) {
 	})
 	router.GET("/audio/transcriptions/:id/chat", h.GetAudioChat)
 	router.POST("/audio/transcriptions/:id/chat", h.PostAudioChat)
+	router.DELETE("/audio/transcriptions/:id", h.DeleteAudioTranscription)
+	router.GET("/pdf/extractions/:id/chat", h.GetPDFChat)
+	router.POST("/pdf/extractions/:id/chat", h.PostPDFChat)
+	router.DELETE("/pdf/extractions/:id", h.DeletePDFExtraction)
 	router.GET("/collections/:id/chat", h.GetCollectionChat)
 	router.POST("/collections/:id/chat", h.PostCollectionChat)
 	call := func(method, path, message string) (int, models.ChatResponse, models.ErrorResponse, string) {
@@ -377,6 +381,47 @@ func TestChatRefusesAnswerWhenTranscriptIsReplacedMidAnswer(t *testing.T) {
 		last := prompts[len(prompts)-1]
 		if code != http.StatusOK || strings.Contains(last, "Old instance") || !strings.Contains(last, recorded) {
 			t.Fatalf("history sent to the model: %d %s\n%s", code, body, last)
+		}
+	})
+
+	// Deleting is one request and the answer is another (#191).
+	t.Run("item deleted mid-answer", func(t *testing.T) {
+		pdf := &models.PDFExtraction{Filename: uuid.NewString(), OriginalName: "Plan.pdf", PageCount: 1,
+			TextContent: "Ana owns the launch.", WordCount: 4, Status: "completed", APIKeyID: &keyID}
+		page := 1
+		must(db.CreatePDFExtractionWithSegments(ctx, pdf, []models.MediaSegment{{PageNumber: &page, Text: pdf.TextContent}}))
+		for _, item := range []struct {
+			kind, id, path string
+			code           int
+			reason         string
+		}{
+			{"audio", recording(t), "/audio/transcriptions/", http.StatusConflict, "source_changed"},
+			{"pdf", pdf.ID, "/pdf/extractions/", http.StatusNotFound, "not_found"},
+		} {
+			path := item.path + item.id
+			if code, _, _, body := call(http.MethodPost, path+"/chat", "Who owns the launch?"); code != http.StatusOK {
+				t.Fatalf("%s first answer: %d %s", item.kind, code, body)
+			}
+			duringAnswer = func() error {
+				if code, _, _, body := call(http.MethodDelete, path, ""); code != http.StatusOK {
+					return fmt.Errorf("delete %s: %d %s", item.kind, code, body)
+				}
+				return nil
+			}
+			code, _, failure, body := call(http.MethodPost, path+"/chat", "Who owns it now?")
+			if code != item.code || failure.Error != item.reason {
+				t.Errorf("%s late answer: %d %s", item.kind, code, body)
+			}
+			for _, method := range []string{http.MethodGet, http.MethodPost} {
+				if code, _, _, body := call(method, path+"/chat", "Who owns it?"); code != http.StatusNotFound {
+					t.Errorf("%s %s after the delete: %d %s", item.kind, method, code, body)
+				}
+			}
+			var left int
+			must(db.GetContext(ctx, &left, `SELECT count(*) FROM transcript_chat_sessions WHERE item_type=$1 AND item_id=$2`, item.kind, item.id))
+			if left != 0 {
+				t.Errorf("%s keeps %d conversations", item.kind, left)
+			}
 		}
 	})
 

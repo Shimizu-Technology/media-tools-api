@@ -126,7 +126,7 @@ describe('ChatPanel when the transcript changes (#151)', () => {
     const notes = Array.from(dom.container.querySelectorAll('[data-superseded-answer]')).map((note) => note.textContent);
     expect(notes).toHaveLength(2);
     expect(notes[0]).toContain('This answer was saved before Media Tools tracked transcript changes.');
-    expect(notes[1]).toContain('A recording in this collection was changed or deleted since this answer.');
+    expect(notes[1]).toContain('Something in this collection was changed or deleted since this answer.');
 
     await act(async () => { button('Ask again')!.click(); });
     expect(apiMocks.sendChatMessage).toHaveBeenCalledExactlyOnceWith('collection', 'col', 'When do we ship?');
@@ -197,7 +197,7 @@ describe('ChatPanel when the transcript changes (#151)', () => {
     expect(dom.container.textContent).not.toContain('Checking earlier answers');
     expect(count('Monday.')).toBe(1);
     expect(count('Friday.')).toBe(1);
-    expect(count('A recording in this collection was changed or deleted since this answer.')).toBe(1);
+    expect(count('Something in this collection was changed or deleted since this answer.')).toBe(1);
     expect(button('Ask again')).toBeDefined();
   });
 

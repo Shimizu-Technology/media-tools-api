@@ -356,7 +356,7 @@ components:
             $ref: "#/components/schemas/ChatMessage"
         superseded_messages:
           type: array
-          description: Optional. The turns the server identified as outdated. Returned only when reading a conversation and omitted when there are none. In a collection, these are the turns that used a recording which has since been replaced or deleted, and every turn with no record of the transcripts it used (source_untracked). A collection turn that is not listed here therefore matched the current transcripts when the conversation was read. In the chat of a single recording, publishing a replacement deletes the earlier conversation, so this is normally omitted. Any earlier turn that remains is listed once the server can tell that its transcript was replaced. Do not present these answers as current. Their citations are empty because the cited passages may no longer exist, and they are never sent to the model as context. Ask the question again to use the current transcript.
+          description: Optional. The turns the server identified as outdated. Returned only when reading a conversation and omitted when there are none. In a collection, these are the turns that used a recording which has since been replaced or deleted, the turns whose answer cites a PDF or video which has since been deleted, and every turn with no record of the transcripts it used (source_untracked). A collection turn that is not listed here therefore matched the current transcripts when the conversation was read. In the chat of a single recording, publishing a replacement deletes the earlier conversation, so this is normally omitted. Any earlier turn that remains is listed once the server can tell that its transcript was replaced. Do not present these answers as current. Their citations are empty because the cited passages may no longer exist, and they are never sent to the model as context. Ask the question again to use the current transcript.
           items:
             $ref: "#/components/schemas/ChatMessage"
 
@@ -2275,7 +2275,7 @@ paths:
     delete:
       tags: [Audio]
       summary: Delete an audio transcription
-      responses: {"200": {description: Audio transcription deleted}}
+      responses: {"200": {description: The recording was deleted together with every conversation about it}}
   /audio/transcriptions/{id}/cancel:
     post:
       tags: [Audio]
@@ -2341,7 +2341,7 @@ paths:
     delete:
       tags: [PDF]
       summary: Delete a PDF extraction
-      responses: {"200": {description: PDF extraction deleted}}
+      responses: {"200": {description: The PDF was deleted together with every conversation about it}}
   /collections:
     get:
       tags: [Collections]
@@ -2391,7 +2391,7 @@ paths:
       summary: Get collection chat history
       responses:
         "200":
-          description: Chat history. The turns the server identified as outdated are in superseded_messages. That covers every turn that used a recording which was since replaced or deleted, and every turn with no record of the transcripts it used.
+          description: Chat history. The turns the server identified as outdated are in superseded_messages. That covers every turn that used a recording which was since replaced or deleted, every turn whose answer cites a PDF or video which was since deleted, and every turn with no record of the transcripts it used.
           content: {application/json: {schema: {$ref: "#/components/schemas/ChatResponse"}}}
     post:
       tags: [Collections]
