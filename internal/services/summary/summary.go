@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/Shimizu-Technology/media-tools-api/internal/models"
 	"github.com/Shimizu-Technology/media-tools-api/internal/services/modelpolicy"
+	"github.com/Shimizu-Technology/media-tools-api/internal/services/providercredits"
 )
 
 const (
@@ -56,9 +58,9 @@ func (s *Service) defaultTitleModel() string {
 	if s.titleModel != "" {
 		return s.titleModel
 	}
-	// Keep the existing production route until a replacement is qualified.
-	// The normal retirement guard still applies when it expires.
-	return "openai/gpt-4o-mini"
+	// The normal retirement guard still applies if this model is scheduled
+	// for shutdown later.
+	return "openai/gpt-6-luna"
 }
 
 // WithOpenAIFallback configures a direct OpenAI route for provider failures.
@@ -67,6 +69,13 @@ func (s *Service) defaultTitleModel() string {
 func (s *Service) WithOpenAIFallback(apiKey, model string) *Service {
 	s.openAIAPIKey = strings.TrimSpace(apiKey)
 	s.openAIFallbackModel = strings.TrimSpace(model)
+	return s
+}
+
+// WithHTTPClient replaces the transport. The text trial uses it to enforce its
+// spending cap on every request this service makes, including retries.
+func (s *Service) WithHTTPClient(client *http.Client) *Service {
+	s.httpClient = client
 	return s
 }
 
@@ -142,6 +151,36 @@ func (s *Service) deferOpenRouterAfterPaymentFailure() {
 	s.providerStateMu.Lock()
 	s.openRouterRetryAt = s.now().Add(5 * time.Minute)
 	s.providerStateMu.Unlock()
+}
+
+func (s *Service) resumeOpenRouter() {
+	s.providerStateMu.Lock()
+	s.openRouterRetryAt = time.Time{}
+	s.providerStateMu.Unlock()
+}
+
+// fallbackStillUsable reports whether the fallback answered or failed in a way
+// that should pass, such as a rate limit. A rejected key, exhausted credits or
+// a refused model will fail the next request too.
+func fallbackStillUsable(err error) bool {
+	if err == nil {
+		return true
+	}
+	// A request that was canceled or timed out says nothing about the fallback.
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var transportErr *ProviderTransportError
+	if errors.As(err, &transportErr) {
+		return true
+	}
+	var providerErr *ProviderError
+	if !errors.As(err, &providerErr) || providerErr.OutOfCredits() {
+		return false
+	}
+	return providerErr.StatusCode == http.StatusRequestTimeout ||
+		providerErr.StatusCode == http.StatusTooManyRequests ||
+		providerErr.StatusCode >= http.StatusInternalServerError
 }
 
 func shouldFallbackToOpenAI(err error) bool {
@@ -228,11 +267,51 @@ type Result struct {
 // These match the OpenAI chat completions format used by OpenRouter.
 
 type chatRequest struct {
-	Model          string               `json:"model"`
-	Messages       []chatMessage        `json:"messages"`
-	MaxTokens      int                  `json:"max_tokens"`
-	ResponseFormat *responseFormat      `json:"response_format,omitempty"`
-	Provider       *providerPreferences `json:"provider,omitempty"`
+	Model               string               `json:"model"`
+	Messages            []chatMessage        `json:"messages"`
+	MaxTokens           int                  `json:"max_tokens,omitempty"`
+	MaxCompletionTokens int                  `json:"max_completion_tokens,omitempty"`
+	Reasoning           *reasoningOptions    `json:"reasoning,omitempty"`        // OpenRouter
+	ReasoningEffort     string               `json:"reasoning_effort,omitempty"` // direct OpenAI
+	ResponseFormat      *responseFormat      `json:"response_format,omitempty"`
+	Provider            *providerPreferences `json:"provider,omitempty"`
+}
+
+type reasoningOptions struct {
+	Effort string `json:"effort"`
+}
+
+// reasoningOffModels reason by default, and reasoning tokens count against the
+// output limit. At the default effort a short answer could spend its whole
+// budget before writing a word, so these requests turn reasoning off. List
+// only models documented to accept effort "none"; some GPT-6 models reject it.
+// https://developers.openai.com/api/docs/models/gpt-6-luna
+// https://developers.openai.com/api/docs/models/gpt-6.1-terra
+var reasoningOffModels = map[string]bool{
+	"gpt-6-luna":    true,
+	"gpt-6.1-terra": true,
+}
+
+// OpenAI dates snapshots as 2026-09-22 and OpenRouter as 20260922.
+var snapshotDate = regexp.MustCompile(`-(\d{4}-\d{2}-\d{2}|\d{8})$`)
+
+// forProvider adapts the shared request to the model that will receive it.
+// Other models keep the original request shape.
+func (r chatRequest) forProvider(provider string) chatRequest {
+	r.Model = strings.TrimSpace(r.Model)
+	// Dated snapshots and OpenRouter routing variants such as ":nitro" are the
+	// same model. An operator may also type the name in another case.
+	model, _, _ := strings.Cut(strings.TrimPrefix(strings.ToLower(r.Model), "openai/"), ":")
+	if !reasoningOffModels[snapshotDate.ReplaceAllString(model, "")] {
+		return r
+	}
+	r.MaxCompletionTokens, r.MaxTokens = r.MaxTokens, 0
+	if provider == "OpenRouter" {
+		r.Reasoning = &reasoningOptions{Effort: "none"}
+	} else {
+		r.ReasoningEffort = "none"
+	}
+	return r
 }
 
 type responseFormat struct {
@@ -255,9 +334,9 @@ type chatResponse struct {
 		Message struct {
 			Content string `json:"content"`
 		} `json:"message"`
-		FinishReason       string               `json:"finish_reason"`
-		NativeFinishReason string               `json:"native_finish_reason"`
-		Error              *openRouterErrorBody `json:"error"`
+		FinishReason       string             `json:"finish_reason"`
+		NativeFinishReason string             `json:"native_finish_reason"`
+		Error              *providerErrorBody `json:"error"`
 	} `json:"choices"`
 	Model string `json:"model"`
 	Usage struct {
@@ -265,15 +344,36 @@ type chatResponse struct {
 		CompletionTokens int `json:"completion_tokens"`
 		TotalTokens      int `json:"total_tokens"`
 	} `json:"usage"`
-	Error *openRouterErrorBody `json:"error"`
+	Error *providerErrorBody `json:"error"`
 }
 
-type openRouterErrorBody struct {
-	Message  string `json:"message"`
-	Code     int    `json:"code"`
+// providerErrorBody is the "error" object of both providers. OpenRouter sends a
+// numeric code and puts its type under metadata. OpenAI sends a top-level type
+// and a code that is a string or null.
+type providerErrorBody struct {
+	Message  string            `json:"message"`
+	Type     string            `json:"type"`
+	Code     providerErrorCode `json:"code"`
 	Metadata struct {
 		ErrorType string `json:"error_type"`
 	} `json:"metadata"`
+}
+
+// providerErrorCode holds whichever kind of code the provider sent.
+type providerErrorCode struct {
+	Status int
+	Name   string
+}
+
+// UnmarshalJSON never fails: an unexpected code must not hide the rest of the
+// error, or turn it into a parse failure.
+func (c *providerErrorCode) UnmarshalJSON(data []byte) error {
+	*c = providerErrorCode{}
+	if json.Unmarshal(data, &c.Status) != nil {
+		c.Status = 0
+		_ = json.Unmarshal(data, &c.Name)
+	}
+	return nil
 }
 
 // ProviderError keeps provider failures typed without exposing raw upstream
@@ -283,6 +383,19 @@ type ProviderError struct {
 	Provider   string
 	StatusCode int
 	ErrorType  string
+	Code       string // OpenAI's named code. OpenRouter's numeric one is the status.
+}
+
+// OutOfCredits reports whether the provider refused because the account has
+// nothing left to spend. Someone has to add credits, so trying again does not help.
+func (e *ProviderError) OutOfCredits() bool {
+	return e.StatusCode == http.StatusPaymentRequired || providercredits.Exhausted(e.ErrorType, e.Code)
+}
+
+// IsOutOfCredits finds a ProviderError for exhausted credits anywhere in err.
+func IsOutOfCredits(err error) bool {
+	var providerErr *ProviderError
+	return errors.As(err, &providerErr) && providerErr.OutOfCredits()
 }
 
 // ProviderTransportError identifies failures before a provider returns an HTTP
@@ -348,9 +461,10 @@ func PublicErrorMessage(err error) string {
 
 	var providerErr *ProviderError
 	if errors.As(err, &providerErr) {
+		if providerErr.OutOfCredits() {
+			return "Media Tools has run out of AI credits, so this summary couldn't be made. Your transcript is saved. Once credits are added, you can try again."
+		}
 		switch providerErr.StatusCode {
-		case http.StatusPaymentRequired:
-			return "The AI service could not reserve enough capacity for this summary. Please try again. If it keeps happening, the workspace's AI credits may need attention."
 		case http.StatusUnauthorized, http.StatusForbidden:
 			return "AI summaries are temporarily unavailable because the service configuration needs attention."
 		case http.StatusRequestTimeout:
@@ -392,9 +506,10 @@ func PublicChatErrorMessage(err error) string {
 
 	var providerErr *ProviderError
 	if errors.As(err, &providerErr) {
+		if providerErr.OutOfCredits() {
+			return "Media Tools has run out of AI credits, so it can't answer questions right now. Your saved work is safe. Once credits are added, ask again."
+		}
 		switch providerErr.StatusCode {
-		case http.StatusPaymentRequired:
-			return "The AI service couldn't answer because the workspace's AI credits may need attention. Please try again."
 		case http.StatusUnauthorized, http.StatusForbidden:
 			return "AI chat is temporarily unavailable because the service configuration needs attention."
 		case http.StatusRequestTimeout:
@@ -422,18 +537,15 @@ func summaryMaxTokens(length string) int {
 
 func newProviderError(provider string, status int, body []byte, retryAfter ...string) error {
 	var response struct {
-		Error   *openRouterErrorBody `json:"error"`
+		Error   *providerErrorBody `json:"error"`
 		Choices []struct {
-			Error *openRouterErrorBody `json:"error"`
+			Error *providerErrorBody `json:"error"`
 		} `json:"choices"`
 	}
 	_ = json.Unmarshal(body, &response)
-	errorType := ""
-	if response.Error != nil {
-		errorType = response.Error.Metadata.ErrorType
-	}
-	if errorType == "" && len(response.Choices) > 0 && response.Choices[0].Error != nil {
-		errorType = response.Choices[0].Error.Metadata.ErrorType
+	errorType, code := response.Error.classification()
+	if errorType == "" && code == "" && len(response.Choices) > 0 {
+		errorType, code = response.Choices[0].Error.classification()
 	}
 	var delay time.Duration
 	if len(retryAfter) > 0 {
@@ -443,7 +555,18 @@ func newProviderError(provider string, status int, body []byte, retryAfter ...st
 			delay = max(0, time.Until(when))
 		}
 	}
-	return &ProviderError{Provider: provider, StatusCode: status, ErrorType: errorType, RetryAfter: delay}
+	return &ProviderError{Provider: provider, StatusCode: status, ErrorType: errorType, Code: code, RetryAfter: delay}
+}
+
+// classification returns the type and named code, both empty for a nil error.
+func (b *providerErrorBody) classification() (errorType, code string) {
+	if b == nil {
+		return "", ""
+	}
+	if b.Metadata.ErrorType != "" {
+		return b.Metadata.ErrorType, b.Code.Name
+	}
+	return b.Type, b.Code.Name
 }
 
 func providerErrorStatus(responseStatus, errorCode int) int {

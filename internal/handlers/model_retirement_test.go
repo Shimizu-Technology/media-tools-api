@@ -77,6 +77,10 @@ func TestModelSelectionAllowlistExemptAndRetiredRules(t *testing.T) {
 			t.Fatalf("configured default became a public override: %q %d %s", m, code, body)
 		}
 	}
+	// The replacement is a public choice and outlives the cutoff.
+	if code, body, ok := check(t, "openai/gpt-6-luna", false, h.Summarizer.CheckChat); !ok {
+		t.Errorf("replacement model refused: %d %s", code, body)
+	}
 	// Unlisted non-retired model is rejected with 400 invalid_model for regular users,
 	// but allowed for the exact configured exempt owner key.
 	if code, body, ok := check(t, "fixture/custom-exempt", false, h.Summarizer.CheckSummary); ok || code != http.StatusBadRequest || !strings.Contains(body, "invalid_model") {

@@ -128,6 +128,9 @@ final class ChatViewModel {
                 keptIfLoadFails = []
                 await load()
                 self.error = message
+            } else if case APIError.httpError(_, "provider_out_of_credits", let message) = error {
+                // Written for people, so leave out the "HTTP 503" prefix.
+                self.error = message
             } else {
                 self.error = error.localizedDescription
             }

@@ -302,10 +302,11 @@ func runAudioReplacementCoverageSuite(t *testing.T, db *DB) {
 		if len(newSegs) != 3 || newSegs[0].ID == v1Segs[0].ID {
 			t.Fatalf("accepted replacement did not replace segments cleanly: %+v", newSegs)
 		}
-		msgsAfterAccept, err := db.ListChatMessages(ctx, sessionID, 20)
+		conversation, err := db.LoadChatConversation(ctx, &models.TranscriptChatSession{ID: sessionID, ItemType: "audio", ItemID: audioID}, 20, nil)
 		must(err)
-		if len(msgsAfterAccept) != 0 {
-			t.Fatalf("accepted replacement did not invalidate old chat session, still had %d msgs", len(msgsAfterAccept))
+		if len(conversation.Current) != 0 || len(conversation.Superseded) != 1 {
+			t.Fatalf("accepted replacement left %d current and %d superseded messages, want 0 and 1",
+				len(conversation.Current), len(conversation.Superseded))
 		}
 		var fmtJobs int
 		must(db.GetContext(ctx, &fmtJobs, `SELECT COUNT(*) FROM background_jobs WHERE resource_id=$1 AND job_type='audio_transcript_formatting' AND status='queued'`, audioID))

@@ -21,6 +21,29 @@ The API uses UTC and stops affected routes one day before the published shutdown
 
 Manual summaries reserve a usage slot atomically with the queue record. The guarded worker marks the slot spent before the first permitted attempt. Terminal failures before dispatch release the original month’s slot. An older worker cannot distinguish those two cases. Keep new API writes behind the rollout check in step 2. Usage recorded by earlier releases lacks a per-job link for manual summaries. Keep historical ledger entries intact and avoid a second charge when the legacy payload resumes.
 
+## Switching the default text model
+
+The code defaults are `openai/gpt-6-luna` on OpenRouter and `gpt-6-luna` on the direct OpenAI fallback. An environment variable always wins over a code default, so set all four:
+
+| Variable | Used for | New value |
+| --- | --- | --- |
+| `OPENROUTER_MODEL` | Summaries | `openai/gpt-6-luna` |
+| `OPENROUTER_CHAT_MODEL` | Item and collection answers | `openai/gpt-6-luna` |
+| `OPENROUTER_TITLE_MODEL` | Automatic titles | `openai/gpt-6-luna` |
+| `OPENAI_SUMMARY_FALLBACK_MODEL` | All of them when OpenRouter fails | `gpt-6-luna` |
+
+Do not leave `OPENROUTER_MODEL` or `OPENAI_SUMMARY_FALLBACK_MODEL` blank. A blank value counts as no model.
+
+1. Run the live trial in [TEXT_BENCHMARK.md](TEXT_BENCHMARK.md#live-trial) and get the switch approved.
+2. Before deploying, set all four variables to the models in use now. Otherwise the deploy itself switches every route that relies on a code default.
+3. Deploy the build that supports GPT-6 request settings. Nothing changes for users yet.
+4. Set the four variables to the new values and restart every API and worker process. Finish before 2027-01-13 00:00 UTC.
+5. With generated content, check one summary, one item answer, one collection answer and one automatic title. Saved results must name the new model.
+
+**Rollback:** change the variables, not the build. An earlier build sends GPT-6 requests in a shape the direct OpenAI route may reject. Until the cutoff the previous models still work. After it, use `openai/gpt-6.1-terra` and `gpt-6.1-terra`, which this build also supports at about ten times Luna's price.
+
+An explicit request for a retiring model keeps that model until the cutoff. After it, the request is refused with a message to choose another model, and it is never moved to the default.
+
 ## Switching to local paragraph layout
 
 The new server consumes the same job type as the previous remote formatter.

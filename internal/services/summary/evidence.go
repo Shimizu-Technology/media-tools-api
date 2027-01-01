@@ -311,16 +311,17 @@ func (s *Service) ChatEvidence(
 		return nil, fmt.Errorf("model returned an empty answer")
 	}
 	citations := resolveCitations(output.Citations, segments)
-	lowerAnswer := strings.ToLower(output.Answer)
+	// Models differ in which apostrophe they type: GPT-6 Luna writes "don’t"
+	// where GPT-4.1 mini wrote "don't". Treat both the same, or an honest
+	// "I don’t know" is refused for having no citation.
+	lowerAnswer := strings.ReplaceAll(strings.ToLower(output.Answer), "’", "'")
 	answerDeclines := strings.Contains(lowerAnswer, "don't know") ||
 		strings.Contains(lowerAnswer, "do not know") ||
 		strings.Contains(lowerAnswer, "not enough evidence") ||
 		strings.Contains(lowerAnswer, "cannot determine") ||
 		strings.Contains(lowerAnswer, "can't help") ||
-		strings.Contains(lowerAnswer, "can’t help") ||
 		strings.Contains(lowerAnswer, "cannot help") ||
 		strings.Contains(lowerAnswer, "can't assist") ||
-		strings.Contains(lowerAnswer, "can’t assist") ||
 		strings.Contains(lowerAnswer, "cannot assist") ||
 		strings.Contains(lowerAnswer, "unable to help") ||
 		strings.Contains(lowerAnswer, "unable to assist") ||
@@ -383,7 +384,13 @@ func (s *Service) sendJSONCompletion(
 	reqBody chatRequest,
 ) (completion completionResult, status int, responseBody []byte, err error) {
 	if s.useDirectRoute() {
-		return s.sendOpenAICompletion(ctx, reqBody)
+		completion, status, responseBody, err = s.sendOpenAICompletion(ctx, reqBody)
+		if IsOutOfCredits(err) {
+			// Nothing is left on this route, so stop skipping OpenRouter. If
+			// credits were added there, the next attempt can use them.
+			s.resumeOpenRouter()
+		}
+		return completion, status, responseBody, err
 	}
 
 	completion, status, responseBody, err = s.sendProviderCompletion(
@@ -416,9 +423,16 @@ func (s *Service) sendJSONCompletion(
 	if errors.As(fallbackErr, &refused) && !refused.ExplicitSelection {
 		return completion, status, responseBody, err
 	}
-	// A refused fallback must not redirect subsequent retries to the
-	// very route that just expired.
-	if fallbackStatus == http.StatusPaymentRequired {
+	if IsOutOfCredits(fallbackErr) {
+		// Say "out of credits" only when both accounts are. An outage of a
+		// funded primary is still worth retrying.
+		if !IsOutOfCredits(err) {
+			return completion, status, responseBody, err
+		}
+	}
+	// Send later requests straight to the fallback only if it can serve them.
+	// Otherwise credits added to OpenRouter would go unused until the skip ends.
+	if fallbackStatus == http.StatusPaymentRequired && fallbackStillUsable(fallbackErr) {
 		s.deferOpenRouterAfterPaymentFailure()
 	}
 	return fallback, code, body, fallbackErr
@@ -449,7 +463,7 @@ func (s *Service) sendProviderCompletion(
 	endpoint string,
 	apiKey string,
 ) (completion completionResult, status int, responseBody []byte, err error) {
-	jsonBody, err := json.Marshal(reqBody)
+	jsonBody, err := json.Marshal(reqBody.forProvider(provider))
 	if err != nil {
 		return completionResult{}, 0, nil, fmt.Errorf("marshal %s request: %w", provider, err)
 	}
@@ -494,7 +508,7 @@ func (s *Service) sendProviderCompletion(
 		return completionResult{}, resp.StatusCode, body, fmt.Errorf("parse %s response: %w", provider, err)
 	}
 	if parsed.Error != nil {
-		return completionResult{}, resp.StatusCode, body, newProviderError(provider, providerErrorStatus(resp.StatusCode, parsed.Error.Code), body, resp.Header.Get("Retry-After"))
+		return completionResult{}, resp.StatusCode, body, newProviderError(provider, providerErrorStatus(resp.StatusCode, parsed.Error.Code.Status), body, resp.Header.Get("Retry-After"))
 	}
 	if len(parsed.Choices) == 0 {
 		return completionResult{}, resp.StatusCode, body, fmt.Errorf("no response from model")
@@ -503,7 +517,7 @@ func (s *Service) sendProviderCompletion(
 	if choice.Error != nil || strings.EqualFold(choice.FinishReason, "error") {
 		code := http.StatusBadGateway
 		if choice.Error != nil {
-			code = providerErrorStatus(resp.StatusCode, choice.Error.Code)
+			code = providerErrorStatus(resp.StatusCode, choice.Error.Code.Status)
 		}
 		return completionResult{}, resp.StatusCode, body, newProviderError(provider, code, body, resp.Header.Get("Retry-After"))
 	}

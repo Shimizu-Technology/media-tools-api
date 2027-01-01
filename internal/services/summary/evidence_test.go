@@ -22,6 +22,69 @@ func (fn roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error)
 	return fn(request)
 }
 
+func TestReasoningModelsUseProviderSpecificFields(t *testing.T) {
+	for _, tc := range []struct {
+		router, direct string
+		reasoningOff   bool
+	}{
+		{"openai/gpt-6-luna", "gpt-6-luna", true},
+		{"openai/gpt-6-luna:nitro", "gpt-6-luna", true},
+		{"openai/gpt-6-luna-20260922", "gpt-6-luna-2026-09-22", true},
+		{"openai/gpt-6-luna-20260922:nitro", "gpt-6-luna", true},
+		{"openai/gpt-6-luna:2026-09-22:nitro", "gpt-6-luna", true},
+		{"OpenAI/GPT-6-Luna", "GPT-6-Luna", true},
+		{"  openai/gpt-6-luna\t", " gpt-6-luna ", true},
+		// A different model whose name only starts the same way.
+		{"openai/gpt-6-luna-pro", "gpt-6-luna-pro", false},
+		{"openai/gpt-6.1-terra", "gpt-6.1-terra", true},
+		// This model rejects effort "none", and older models know neither field.
+		{"openai/gpt-6.2-sol", "gpt-6.2-sol", false},
+		{"fixture/other", "fixture-other", false},
+	} {
+		t.Run(tc.router, func(t *testing.T) {
+			service := New("router-key", tc.router).WithOpenAIFallback("openai-key", tc.direct)
+			var hosts []string
+			service.httpClient = &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+				hosts = append(hosts, request.URL.Host)
+				var body map[string]any
+				if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
+					t.Fatal(err)
+				}
+				limit, unused := "max_tokens", "max_completion_tokens"
+				if tc.reasoningOff {
+					limit, unused = unused, limit
+				}
+				if body[limit] != float64(chatMaxTokens) || body[unused] != nil {
+					t.Fatalf("wrong output limit fields: %v", body)
+				}
+				routerReasoning, _ := body["reasoning"].(map[string]any)
+				response := jsonCompletionResponse("An answer.", "stop", 3)
+				switch request.URL.Host {
+				case "openrouter.ai":
+					if body["model"] != strings.TrimSpace(tc.router) || (routerReasoning["effort"] == "none") != tc.reasoningOff || body["reasoning_effort"] != nil {
+						t.Fatalf("wrong OpenRouter request: %v", body)
+					}
+					provider, _ := body["provider"].(map[string]any)
+					if provider["zdr"] != true || provider["data_collection"] != "deny" {
+						t.Fatalf("OpenRouter privacy preferences missing: %v", body)
+					}
+					response.StatusCode = http.StatusServiceUnavailable
+				case "api.openai.com":
+					if body["model"] != strings.TrimSpace(tc.direct) || (body["reasoning_effort"] == "none") != tc.reasoningOff || body["reasoning"] != nil || body["provider"] != nil {
+						t.Fatalf("wrong direct OpenAI request: %v", body)
+					}
+				}
+				return response, nil
+			})}
+			answer, _, err := service.ChatTranscript(context.Background(), "transcript", "Source text",
+				[]ChatMessage{{Role: "user", Content: "What happened?"}}, "")
+			if err != nil || answer != "An answer." || strings.Join(hosts, ",") != "openrouter.ai,api.openai.com" {
+				t.Fatalf("answer=%q err=%v hosts=%v", answer, err, hosts)
+			}
+		})
+	}
+}
+
 func TestValidateCitedOutputDropsInventedAndDuplicateCitationIDs(t *testing.T) {
 	segments := []EvidenceSegment{{ID: "known-1"}, {ID: "known-2"}}
 	output := citedOutput{
@@ -718,9 +781,10 @@ func TestGenerateTitleFollowsQualifiedDefaultsAndPrivacy(t *testing.T) {
 
 	t.Run("retired title model is refused as default unavailable without explicit selection", func(t *testing.T) {
 		service := NewWithModels("fixture-key", "fixture/summary-v2", "fixture/chat-v2", "")
-		if got := service.defaultTitleModel(); got != "openai/gpt-4o-mini" {
+		if got := service.defaultTitleModel(); got != "openai/gpt-6-luna" {
 			t.Fatalf("changing chat switched titles to %q", got)
 		}
+		service.WithTitleModel("openai/gpt-4o-mini")
 		service.Policy.Now = func() time.Time { return cutoff }
 		service.httpClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 			t.Fatal("retired title model dispatched")
@@ -732,4 +796,35 @@ func TestGenerateTitleFollowsQualifiedDefaultsAndPrivacy(t *testing.T) {
 			t.Fatalf("got err=%v, want default Unavailable", err)
 		}
 	})
+}
+
+// The replies are what each model sent in the live trial when asked about
+// something its source did not contain. None of them cites anything.
+func TestChatEvidenceAcceptsHonestUnknownsWithoutCitations(t *testing.T) {
+	ask := func(answer string) (*CitedChatResult, error) {
+		service := New("synthetic-provider-key", "fixture/model")
+		service.httpClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return jsonCompletionResponse(fmt.Sprintf(`{"answer":%q,"citations":[]}`, answer), "stop", 40), nil
+		})}
+		return service.ChatEvidence(context.Background(), "recording",
+			[]EvidenceSegment{{ID: "fixture", Text: "Synthetic evidence."}},
+			[]ChatMessage{{Role: "user", Content: "What warranty was agreed?"}}, "")
+	}
+	for _, answer := range []string{
+		"I do not know.",
+		"I don't know. The supplied evidence does not mention a warranty.",
+		"I don’t know. The supplied evidence does not mention a warranty.",
+		"I don’t know; the supplied recording excerpts do not mention a warranty.",
+		"I can’t help with that.",
+		"I won’t help with that.",
+	} {
+		result, err := ask(answer)
+		if err != nil || result.Answer != answer || len(result.Citations) != 0 {
+			t.Errorf("%q: result=%+v err=%v", answer, result, err)
+		}
+	}
+	// A claim with no citation is still refused, whatever apostrophe it has.
+	if _, err := ask("It’s a five-year warranty."); err == nil {
+		t.Error("an uncited claim was accepted")
+	}
 }

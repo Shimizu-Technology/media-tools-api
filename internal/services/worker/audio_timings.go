@@ -134,7 +134,7 @@ func classifySummaryTimingError(err error) (diagnostics.Outcome, diagnostics.Err
 	var providerErr *summary.ProviderError
 	if errors.As(err, &providerErr) {
 		switch {
-		case providerErr.StatusCode == http.StatusPaymentRequired:
+		case providerErr.OutOfCredits():
 			return diagnostics.OutcomeUnavailable, diagnostics.ErrorProviderOutOfCredits
 		case providerErr.StatusCode == http.StatusTooManyRequests:
 			return diagnostics.OutcomeRetryableError, diagnostics.ErrorProviderRateLimit

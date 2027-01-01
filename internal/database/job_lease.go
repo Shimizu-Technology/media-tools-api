@@ -432,13 +432,9 @@ func (db *DB) CompleteAudioTranscriptionWithSegmentsWithLeaseOutcome(
 			return AudioCompletionOutcome{}, fmt.Errorf("queue transcript formatting: %w", err)
 		}
 	}
-	// Delete the item's conversation while servers from before #151 can still be
-	// running. They would show an answer from the replaced transcript as current
-	// and send it to the model. LoadChatConversation can already set such answers
-	// aside, so a later release can keep them once every reader does.
-	if _, err := tx.ExecContext(ctx, `DELETE FROM transcript_chat_sessions WHERE item_type='audio' AND item_id=$1`, audio.ID); err != nil {
-		return AudioCompletionOutcome{}, err
-	}
+	// The item's conversation stays. The new source_revision is what makes
+	// LoadChatConversation set its earlier answers aside, and SaveChatTurn
+	// refuse one that is still being written.
 	if _, err := tx.ExecContext(ctx, `DELETE FROM audio_chunk_checkpoints WHERE audio_id=$1`, audio.ID); err != nil {
 		return AudioCompletionOutcome{}, err
 	}
