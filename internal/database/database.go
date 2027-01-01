@@ -428,7 +428,9 @@ func (db *DB) FindChatSession(ctx context.Context, itemType, itemID string, user
 	return &session, nil
 }
 
-// GetOrCreateChatSession finds or creates a chat session for an item.
+// GetOrCreateChatSession finds or creates a chat session for an item. It
+// returns ErrChatItemDeleted instead of starting one for a deleted recording
+// or PDF.
 func (db *DB) GetOrCreateChatSession(ctx context.Context, itemType, itemID string, userID, apiKeyID *string) (*models.TranscriptChatSession, error) {
 	var session models.TranscriptChatSession
 	var ownerClause string
@@ -455,7 +457,15 @@ func (db *DB) GetOrCreateChatSession(ctx context.Context, itemType, itemID strin
 		return nil, fmt.Errorf("failed to fetch chat session: %w", err)
 	}
 
-	// Create a new session
+	// Create a new session, unless the item was deleted in the meantime.
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin chat session: %w", err)
+	}
+	defer tx.Rollback()
+	if err := requireChatItem(ctx, tx, itemType, itemID); err != nil {
+		return nil, err
+	}
 	var transcriptID *string
 	if itemType == "transcript" {
 		transcriptID = &itemID
@@ -469,7 +479,7 @@ func (db *DB) GetOrCreateChatSession(ctx context.Context, itemType, itemID strin
 	if apiKeyID != nil {
 		chatUserID = nil
 	}
-	err = db.QueryRowContext(ctx, insertQuery, itemType, itemID, transcriptID, chatUserID, chatAPIKeyID).
+	err = tx.QueryRowContext(ctx, insertQuery, itemType, itemID, transcriptID, chatUserID, chatAPIKeyID).
 		Scan(&session.ID, &session.CreatedAt, &session.UpdatedAt)
 	if apiKeyID != nil {
 		session.APIKeyID = apiKeyID
@@ -479,6 +489,9 @@ func (db *DB) GetOrCreateChatSession(ctx context.Context, itemType, itemID strin
 	if err != nil {
 		return nil, fmt.Errorf("failed to create chat session: %w", err)
 	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit chat session: %w", err)
+	}
 	session.ItemType = itemType
 	session.ItemID = itemID
 	if itemType == "transcript" {
@@ -486,38 +499,6 @@ func (db *DB) GetOrCreateChatSession(ctx context.Context, itemType, itemID strin
 	}
 
 	return &session, nil
-}
-
-// DeleteChatSessionForActor removes a chat session for an owned item.
-// Messages are deleted by the transcript_chat_messages ON DELETE CASCADE FK.
-func (db *DB) DeleteChatSessionForActor(ctx context.Context, itemType, itemID string, userID, apiKeyID *string) error {
-	var err error
-	switch {
-	case apiKeyID != nil:
-		_, err = db.ExecContext(ctx, `
-			DELETE FROM transcript_chat_sessions
-			WHERE item_type = $1
-			  AND item_id = $2
-			  AND api_key_id = $3
-			  AND user_id IS NULL`,
-			itemType, itemID, *apiKeyID,
-		)
-	case userID != nil:
-		_, err = db.ExecContext(ctx, `
-			DELETE FROM transcript_chat_sessions
-			WHERE item_type = $1
-			  AND item_id = $2
-			  AND user_id = $3
-			  AND api_key_id IS NULL`,
-			itemType, itemID, *userID,
-		)
-	default:
-		return fmt.Errorf("chat session owner is required")
-	}
-	if err != nil {
-		return fmt.Errorf("failed to delete chat session: %w", err)
-	}
-	return nil
 }
 
 // normalizeChatMessageLimit is the number of messages a query will really
@@ -1224,6 +1205,9 @@ func (db *DB) DeleteAudioTranscription(ctx context.Context, id string) error {
 	}
 	defer tx.Rollback()
 
+	if err := lockItemOwners(ctx, tx, "audio_transcriptions", id); err != nil {
+		return err
+	}
 	if err := revokeDeletedJobs(ctx, tx, "audio_transcriptions", `resource_id = $1
 		  AND job_type IN ('audio_transcription', 'audio_summary', 'audio_transcript_formatting', 'audio_waveform')`, id); err != nil {
 		return fmt.Errorf("revoke audio jobs on delete: %w", err)
@@ -1253,6 +1237,9 @@ func (db *DB) DeleteAudioTranscription(ctx context.Context, id string) error {
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM media_segments WHERE item_type = 'audio' AND item_id = $1`, id); err != nil {
 		return fmt.Errorf("delete audio media segments: %w", err)
+	}
+	if err := deleteItemChats(ctx, tx, "audio", id); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return err
@@ -1316,17 +1303,4 @@ func (db *DB) ListPDFExtractions(ctx context.Context, limit int, userID, apiKeyI
 		return nil, fmt.Errorf("failed to list pdf extractions: %w", err)
 	}
 	return extractions, nil
-}
-
-// DeletePDFExtraction removes a PDF extraction by ID.
-func (db *DB) DeletePDFExtraction(ctx context.Context, id string) error {
-	result, err := db.ExecContext(ctx, `DELETE FROM pdf_extractions WHERE id = $1`, id)
-	if err != nil {
-		return fmt.Errorf("failed to delete PDF extraction: %w", err)
-	}
-	rows, _ := result.RowsAffected()
-	if rows == 0 {
-		return fmt.Errorf("PDF extraction not found")
-	}
-	return nil
 }

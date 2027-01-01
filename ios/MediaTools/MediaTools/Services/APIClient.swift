@@ -491,6 +491,9 @@ enum APIError: LocalizedError {
             return false
         case .authenticationTemporarilyUnavailable:
             return true
+        case .httpError(_, "provider_out_of_credits", _):
+            // A 503, but only adding credits helps. The person decides when to retry.
+            return false
         case .httpError(let statusCode, _, _):
             return statusCode == 408 || statusCode == 429 || statusCode >= 500
         case .rateLimited:

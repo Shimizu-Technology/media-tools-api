@@ -61,6 +61,22 @@ describe('ChatPanel when the transcript changes (#151)', () => {
     expect(dom.container.querySelector('textarea')!.value).toBe('an unfinished thought');
   });
 
+  it('marks only the kept turn and asks again from its question once a recording has both', async () => {
+    sessionStorage.setItem(DRAFT_KEY, 'an unfinished thought');
+    const current = turn('new', 'Who owns the launch?', 'Ana.', '2027-01-01T02:00:00');
+    apiMocks.getChat.mockResolvedValue({ messages: current, superseded_messages: oldTurn });
+    apiMocks.sendChatMessage.mockResolvedValueOnce({ messages: newTurn });
+    await render();
+    const rows = Array.from(dom.container.querySelectorAll('li'));
+    expect(rows.map((row) => row.querySelector('p')!.textContent)).toEqual(['When do we ship?', 'Monday.', 'Who owns the launch?', 'Ana.']);
+    expect(rows.map((row) => row.textContent!.includes(NOTE))).toEqual([false, true, false, false]);
+    expect(rows.map((row) => row.textContent!.includes('Ask again'))).toEqual([true, false, false, false]);
+
+    await act(async () => { rows[0].querySelector('button')!.click(); });
+    expect(apiMocks.sendChatMessage).toHaveBeenCalledExactlyOnceWith('audio', 'rec', 'When do we ship?');
+    expect(dom.container.querySelector('textarea')!.value).toBe('an unfinished thought');
+  });
+
   it('shows no note on answers from the current transcript', async () => {
     apiMocks.getChat.mockResolvedValueOnce({ messages: newTurn });
     await render();
@@ -90,6 +106,31 @@ describe('ChatPanel when the transcript changes (#151)', () => {
     expect(dom.container.querySelector('textarea')!.value).toBe('Who owns the launch?');
 
     await act(async () => { dom.container.querySelector<HTMLButtonElement>('[role="alert"] button')!.click(); });
+    expect(apiMocks.sendChatMessage).toHaveBeenLastCalledWith('audio', 'rec', 'Who owns the launch?');
+    expect(dom.container.textContent).toContain('Ana.');
+    expect(dom.container.querySelector('[role="alert"]')).toBeNull();
+    expect(dom.container.querySelector('textarea')!.value).toBe('');
+  });
+
+  it('keeps the question and retries in one tap when AI credits run out', async () => {
+    sessionStorage.setItem(DRAFT_KEY, 'Who owns the launch?');
+    const message = "Media Tools has run out of AI credits, so it can't answer questions right now. Your saved work is safe. Once credits are added, ask again.";
+    const answered = turn('fresh', 'Who owns the launch?', 'Ana.', '2027-01-01T03:00:00');
+    apiMocks.getChat.mockResolvedValueOnce({ messages: newTurn }).mockResolvedValueOnce({ messages: [...newTurn, ...answered] });
+    apiMocks.sendChatMessage
+      .mockRejectedValueOnce({ error: 'provider_out_of_credits', message, code: 503 })
+      .mockResolvedValueOnce({ messages: answered });
+    await render();
+
+    await act(async () => { dom.container.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.click(); });
+    expect(dom.container.querySelector('[role="alert"]')!.textContent).toContain(message);
+    expect(dom.container.querySelector('textarea')!.value).toBe('Who owns the launch?');
+    expect(sessionStorage.getItem(DRAFT_KEY)).toBe('Who owns the launch?');
+    expect(dom.container.textContent).toContain('Friday.');
+    // Nothing is sent again until the person asks for it.
+    expect(apiMocks.sendChatMessage).toHaveBeenCalledTimes(1);
+
+    await act(async () => { button('Try again')!.click(); });
     expect(apiMocks.sendChatMessage).toHaveBeenLastCalledWith('audio', 'rec', 'Who owns the launch?');
     expect(dom.container.textContent).toContain('Ana.');
     expect(dom.container.querySelector('[role="alert"]')).toBeNull();
@@ -126,7 +167,7 @@ describe('ChatPanel when the transcript changes (#151)', () => {
     const notes = Array.from(dom.container.querySelectorAll('[data-superseded-answer]')).map((note) => note.textContent);
     expect(notes).toHaveLength(2);
     expect(notes[0]).toContain('This answer was saved before Media Tools tracked transcript changes.');
-    expect(notes[1]).toContain('A recording in this collection was changed or deleted since this answer.');
+    expect(notes[1]).toContain('Something in this collection was changed or deleted since this answer.');
 
     await act(async () => { button('Ask again')!.click(); });
     expect(apiMocks.sendChatMessage).toHaveBeenCalledExactlyOnceWith('collection', 'col', 'When do we ship?');
@@ -197,7 +238,7 @@ describe('ChatPanel when the transcript changes (#151)', () => {
     expect(dom.container.textContent).not.toContain('Checking earlier answers');
     expect(count('Monday.')).toBe(1);
     expect(count('Friday.')).toBe(1);
-    expect(count('A recording in this collection was changed or deleted since this answer.')).toBe(1);
+    expect(count('Something in this collection was changed or deleted since this answer.')).toBe(1);
     expect(button('Ask again')).toBeDefined();
   });
 

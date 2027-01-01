@@ -378,9 +378,7 @@ func (h *Handler) PostCollectionChat(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
-			Error: "ai_error", Message: summary.PublicChatErrorMessage(err), Code: http.StatusInternalServerError,
-		})
+		writeChatFailure(c, err)
 		return
 	}
 
