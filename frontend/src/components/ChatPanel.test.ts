@@ -74,6 +74,7 @@ describe('ChatPanel when the transcript changes (#151)', () => {
 
     await act(async () => { rows[0].querySelector('button')!.click(); });
     expect(apiMocks.sendChatMessage).toHaveBeenCalledExactlyOnceWith('audio', 'rec', 'When do we ship?');
+    expect(dom.container.querySelector('textarea')!.value).toBe('an unfinished thought');
   });
 
   it('shows no note on answers from the current transcript', async () => {

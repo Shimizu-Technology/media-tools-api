@@ -176,7 +176,7 @@ components:
         summary_error_message: {type: string}
         user_id: {type: string, format: uuid}
         api_key_id: {type: string, format: uuid}
-        source_revision: {type: integer, minimum: 1, description: Increases each time a verified transcript is published. A rejected or failed retry keeps the earlier revision and its words. Values of 2 or more mean an earlier transcript was replaced. Omitted (zero) before the first transcript and for recordings published before revisions were tracked, so check transcript_text rather than this field to tell whether a transcript exists.}
+        source_revision: {type: integer, minimum: 1, description: Increases each time a verified transcript is published. A rejected or failed retry keeps the earlier revision and its words. Values of 2 or more mean an earlier transcript was replaced. Omitted (zero) before the first transcript and for recordings published before revisions were tracked. The count starts over at zero if the server is rolled back. Check transcript_text rather than this field to tell whether a transcript exists.}
         created_at: {type: string, format: date-time}
     BackfillPreview:
       type: object

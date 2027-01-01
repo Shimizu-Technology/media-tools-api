@@ -112,7 +112,7 @@ The cost is that every collection answer from before #151 is greyed out with **A
 
 **Item chats: an answer without a record is out of date once its recording has been replaced** (revision 2 or more). Only a server from before #151 could replace a transcript without reaching revision 2, and it deleted the conversation, so what is left at revision 0 or 1 belongs to the current words. At revision 1 an answer older than the current passages is out of date too, because only a replacement by such a server leaves that order.
 
-**What cannot be detected.** Collection chats have no such case. Item chats have one, and only for an answer saved by an instance from before #151. One such instance was enough, because every server runs both the chat handlers and the workers: a chat request reads the recording, a worker then publishes a replacement that leaves the revision at 0 (before migration 061) or takes it from 0 to 1, and only then does the request open the conversation. It opens a new conversation and reads the new passages, so only the title it used is the earlier one. That answer counts as current until the recording is replaced again. Such answers may exist from before #151. No new ones can appear, because the last of those instances has stopped.
+**What cannot be detected.** Collection chats have no such case. Item chats have one, and only for an answer saved by an instance from before #151. One such instance was enough, because every server runs both the chat handlers and the workers: a chat request reads the recording, a worker then publishes a replacement that leaves the revision at 0 (before migration 061) or takes it from 0 to 1, and only then does the request open the conversation. It opens a new conversation and reads the new passages, so only the title it used is the earlier one. That answer counts as current until the recording is replaced again. Such answers may exist from before #151. No new ones can appear unless a rollback starts such an instance again.
 
 ### Lock order
 
@@ -125,41 +125,73 @@ The cost is that every collection answer from before #151 is greyed out with **A
 Going back to a server from before #151 does need it. No schema change is involved, but that server reads every saved message as current and sends it to the model. Item conversations now survive a replacement, so there will be out-of-date answers for it to show. **The cleanup must run before the older server takes any traffic.** This follows the same order as the schema rollback above.
 
 1. Close admission, including chat reads and questions, and stop automatic restarts of the current release. Drain or stop every instance and worker that can publish a transcript, and confirm that each has exited. A replacement published after the cleanup could leave an answer the cleanup did not see.
-2. Keep the older build out of service. With the target database confirmed, run the two statements below once, in this order and in one transaction (`psql --single-transaction -v ON_ERROR_STOP=1`). The `DELETE` needs the records that the `UPDATE` clears. Once they are cleared, a second run would also remove correct answers about recordings that were replaced earlier.
+2. Keep the older build out of service. With the target database confirmed, run the block below. If you are also going below schema 61, run it before the down migration, which drops `source_revision`.
 3. Start the older build, confirm readiness, and only then reopen admission.
 
-The `DELETE` removes every item message that this server returns in `superseded_messages`: those whose recorded revision is no longer current, and those without a record that the rule [above](#answers-without-a-record) sets aside. Expect a count above 0 once any recording with a conversation has been replaced. Those messages cannot be brought back. Answers about the current transcript stay.
+The block is one `DO` statement, so it applies completely or not at all, whichever client runs it. After an error, a timeout or a lost connection, run it again. It first locks both tables against writes, so a server that was missed in step 1 cannot publish or save between its steps. It reports its three counts in a `NOTICE`:
 
-The `UPDATE` clears the source records from every question. The older server returns `citations` as stored, so without this step `GET .../chat` would show internal fields to API clients. Questions have no citations of their own, and the citations of answers are not touched. Expect one row for every question saved since #151 that is still there.
+- **Deleted:** every item message that this server returns in `superseded_messages`: those whose recorded revision is no longer current, and those without a record that the rule [above](#answers-without-a-record) sets aside. Expect more than 0 once any recording with a conversation has been replaced. Those messages cannot be brought back. Answers about the current transcript stay.
+- **Cleared:** the source records, one for every question saved since #151 that is still there. The older server returns `citations` as stored, so otherwise `GET .../chat` would show internal fields to API clients. Questions have no citations of their own, and the citations of answers are not touched.
+- **Restarted:** recordings whose `source_revision` went back to 0.
 
-<!-- rollback-cleanup: TestRollbackCleanupRemovesOutOfDateAnswers runs this block -->
+**It is safe to run again.** Clearing the records removes the proof that an answer is current, so a second run could no longer tell a good answer about a replaced recording from an old one. Setting the revision to 0 settles that. Every item answer that is left is current, and 0 is what migration 061 gave every transcript that existed before it: an answer without a record is current, and the next replacement goes straight to 2. So:
+
+- A second run finds only revision 0 and deletes nothing. The same holds for answers that the older server has saved since.
+- After rolling forward, the next replacement makes the earlier answers out of date again, and a later cleanup removes them.
+- An older server that replaces a transcript goes from 0 to 1 and deletes the conversation itself, as it always did.
+
+Nothing else stored depends on the earlier numbers. Only the records held them, and they are cleared in the same statement. Reload any page that was left open since before the rollback.
+
+**Role:** the application's own database role is enough. The block needs `SELECT` on the four tables it reads, `DELETE` and `UPDATE` on `transcript_chat_messages`, and `UPDATE` on `audio_transcriptions`. It needs no table ownership and changes no schema.
+
+<!-- rollback-cleanup: TestRollbackCleanupRemovesOutOfDateAnswers and TestRollbackCleanupCanRunAgain run this block -->
 ```sql
-DELETE FROM transcript_chat_messages WHERE id IN (
-  SELECT m.id
-  FROM transcript_chat_messages m
-  JOIN transcript_chat_sessions s ON s.id = m.session_id AND s.item_type = 'audio'
-  JOIN audio_transcriptions a ON a.id = s.item_id
-  CROSS JOIN LATERAL (
-    -- NULL when no record names this message.
-    SELECT bool_or(COALESCE((r->>'source_revision')::bigint <> a.source_revision, false)) AS moved
-    FROM transcript_chat_messages q
-    CROSS JOIN LATERAL jsonb_array_elements(q.citations) r
-    WHERE q.session_id = m.session_id
-      AND q.role = 'user'
-      AND r->>'answer_id' <> ''
-      AND m.id::text IN (q.id::text, r->>'answer_id')
-  ) record
-  WHERE COALESCE(record.moved,
-    a.source_revision >= 2
-    OR (a.source_revision = 1 AND COALESCE(m.created_at < (
-      SELECT MIN(p.created_at) FROM media_segments p
-      WHERE p.item_type = 'audio' AND p.item_id = a.id), true)))
-);
+DO $cleanup$
+DECLARE
+  n_deleted bigint;
+  n_cleared bigint;
+  n_restarted bigint;
+BEGIN
+  LOCK TABLE audio_transcriptions, transcript_chat_messages IN SHARE ROW EXCLUSIVE MODE;
 
-UPDATE transcript_chat_messages SET citations = '[]'::jsonb
-WHERE role = 'user' AND citations <> '[]'::jsonb;
+  DELETE FROM transcript_chat_messages WHERE id IN (
+    SELECT m.id
+    FROM transcript_chat_messages m
+    JOIN transcript_chat_sessions s ON s.id = m.session_id AND s.item_type = 'audio'
+    JOIN audio_transcriptions a ON a.id = s.item_id
+    CROSS JOIN LATERAL (
+      -- NULL when no record names this message.
+      SELECT bool_or(COALESCE((r->>'source_revision')::bigint <> a.source_revision, false)) AS moved
+      FROM transcript_chat_messages q
+      CROSS JOIN LATERAL jsonb_array_elements(
+        CASE WHEN jsonb_typeof(q.citations) = 'array' THEN q.citations ELSE '[]'::jsonb END) r
+      WHERE q.session_id = m.session_id
+        AND q.role = 'user'
+        AND r->>'answer_id' <> ''
+        AND m.id::text IN (q.id::text, r->>'answer_id')
+    ) record
+    WHERE COALESCE(record.moved,
+      a.source_revision >= 2
+      OR (a.source_revision = 1 AND COALESCE(m.created_at < (
+        SELECT MIN(p.created_at) FROM media_segments p
+        WHERE p.item_type = 'audio' AND p.item_id = a.id), true)))
+  );
+  GET DIAGNOSTICS n_deleted = ROW_COUNT;
+
+  UPDATE transcript_chat_messages SET citations = '[]'::jsonb
+  WHERE role = 'user' AND citations <> '[]'::jsonb;
+  GET DIAGNOSTICS n_cleared = ROW_COUNT;
+
+  -- Every item answer left is current. Revision 0 says so without a record.
+  UPDATE audio_transcriptions SET source_revision = 0 WHERE source_revision <> 0;
+  GET DIAGNOSTICS n_restarted = ROW_COUNT;
+
+  RAISE NOTICE 'chat rollback cleanup: deleted % messages, cleared % questions, restarted % recordings',
+    n_deleted, n_cleared, n_restarted;
+END
+$cleanup$;
 ```
 
 No collection message is removed. The older server never separated out-of-date answers, so they return to how they worked before: it shows out-of-date collection answers as current and sends them to the model.
 
-**Rolling forward again is safe.** The cleared answers no longer have a record, so the rules for [answers without a record](#answers-without-a-record) apply. Every collection answer from before the rollback comes back as `source_untracked`, greyed out with **Ask again**, even if it is correct. Item answers are judged by the revision of their recording, so a correct answer about a recording that had been replaced before is set aside too.
+**Rolling forward again is safe.** The cleared answers no longer have a record, so the rules for [answers without a record](#answers-without-a-record) apply. Every collection answer from before the rollback comes back as `source_untracked`, greyed out with **Ask again**, even if it is correct. Item answers stay current until their recording is replaced.

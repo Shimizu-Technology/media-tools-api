@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -784,8 +785,9 @@ func TestSavingATurnDoesNotDeadlock(t *testing.T) {
 	})
 }
 
-// The operator runs this SQL from the document, so the test does too.
-func TestRollbackCleanupRemovesOutOfDateAnswers(t *testing.T) {
+// The operator runs this SQL from the document, so the tests do too.
+func rollbackCleanupSQL(t *testing.T) string {
+	t.Helper()
 	document, err := os.ReadFile(filepath.Join("..", "..", "docs", "PROCESSING_LEASE_FENCING.md"))
 	if err != nil {
 		t.Fatal(err)
@@ -796,6 +798,11 @@ func TestRollbackCleanupRemovesOutOfDateAnswers(t *testing.T) {
 	if !found {
 		t.Fatal("rollback cleanup not found in the document")
 	}
+	return cleanup
+}
+
+func TestRollbackCleanupRemovesOutOfDateAnswers(t *testing.T) {
+	cleanup := rollbackCleanupSQL(t)
 	forEachFenceProtocol(t, func(f *fenceFixture) {
 		// It covers every recording in the database, so never commit it.
 		clean := func(check func(tx *sqlx.Tx)) {
@@ -803,9 +810,12 @@ func TestRollbackCleanupRemovesOutOfDateAnswers(t *testing.T) {
 			tx, err := f.db.BeginTxx(f.ctx, nil)
 			f.must(err)
 			defer tx.Rollback()
-			_, err = tx.ExecContext(f.ctx, cleanup)
-			f.must(err)
-			check(tx)
+			// A second run must leave what the first one left.
+			for range 2 {
+				_, err = tx.ExecContext(f.ctx, cleanup)
+				f.must(err)
+				check(tx)
+			}
 		}
 		expect := func(tx *sqlx.Tx, name string, session *models.TranscriptChatSession, want string) {
 			f.t.Helper()
@@ -838,7 +848,10 @@ func TestRollbackCleanupRemovesOutOfDateAnswers(t *testing.T) {
 		// same fields is not one, and its citations are never cleared.
 		f.exec(`UPDATE transcript_chat_messages SET citations=jsonb_set(citations, '{0,source_revision}', '0')
 			WHERE session_id=$1 AND role='assistant' AND content='Ana'`, kept.ID)
-		sessions := []*models.TranscriptChatSession{item, kept, both}
+		// A PDF never changes, so its chat only loses the record.
+		pdf := f.session("pdf", uuid.NewString())
+		f.ask(pdf, "From the PDF", steady)
+		sessions := []*models.TranscriptChatSession{item, kept, both, pdf}
 		before, err := f.db.BeginTxx(f.ctx, nil)
 		f.must(err)
 		defer before.Rollback()
@@ -855,7 +868,7 @@ func TestRollbackCleanupRemovesOutOfDateAnswers(t *testing.T) {
 		answers[item.ID] = answers[item.ID][strings.LastIndex(answers[item.ID], "|")+1:]
 		clean(func(tx *sqlx.Tx) {
 			// The older server returns this column as it is stored.
-			for session, want := range map[*models.TranscriptChatSession]string{item: "[]", kept: "[]|[]", both: "[]"} {
+			for session, want := range map[*models.TranscriptChatSession]string{item: "[]", kept: "[]|[]", both: "[]", pdf: "[]"} {
 				if got := citations(tx, "user", session); got != want {
 					f.t.Errorf("%s questions keep %s, want %s", session.ItemType, got, want)
 				}
@@ -867,7 +880,21 @@ func TestRollbackCleanupRemovesOutOfDateAnswers(t *testing.T) {
 			expect(tx, "replaced recording", item, "Q: Friday|Friday")
 			expect(tx, "unchanged recording", kept, "Q: Ana|Ana|Q: Older server|Older server")
 			expect(tx, "collection", both, "Q: Monday|Monday")
+			expect(tx, "PDF", pdf, "Q: From the PDF|From the PDF")
 		})
+
+		// Citations that are not a list must not stop the cleanup.
+		odd := f.session("audio", steady)
+		for _, value := range []string{`null`, `{}`, `"text"`} {
+			f.exec(`INSERT INTO transcript_chat_messages(session_id,role,content,citations) VALUES($1,'user','odd',$2::jsonb)`, odd.ID, value)
+		}
+		clean(func(tx *sqlx.Tx) {
+			expect(tx, "odd citations", odd, "Q: Ana|Ana|Q: Older server|Older server|odd|odd|odd")
+			if got := citations(tx, "user", odd); got != "[]|[]|[]|[]|[]" {
+				f.t.Errorf("odd citations become %s", got)
+			}
+		})
+		f.exec(`DELETE FROM transcript_chat_messages WHERE session_id=$1 AND content='odd'`, odd.ID)
 
 		// Nothing asked since the last replacement leaves nothing to show.
 		f.replace(replaced, firstWords)
@@ -911,6 +938,128 @@ func TestRollbackCleanupRemovesOutOfDateAnswers(t *testing.T) {
 			clean(func(tx *sqlx.Tx) { expect(tx, "unrecorded answer, "+c.name, session, c.want) })
 		}
 	})
+}
+
+// isolated moves the fixture to a schema of its own, where a test can commit
+// the cleanup without touching the recordings of other tests.
+func (f *fenceFixture) isolated(mode pgx.QueryExecMode) (fixture *fenceFixture, databaseURL string) {
+	f.t.Helper()
+	schema := "rollback_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	f.exec(`CREATE SCHEMA ` + schema)
+	admin := f.db
+	t := f.t
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := admin.ExecContext(ctx, `DROP SCHEMA `+schema+` CASCADE`); err != nil {
+			t.Errorf("drop rollback schema: %v", err)
+		}
+	})
+	target, err := url.Parse(os.Getenv("TEST_DATABASE_URL"))
+	f.must(err)
+	query := target.Query()
+	query.Set("search_path", schema)
+	target.RawQuery = query.Encode()
+	db, _ := openTracedPostgresDB(t, target.String(), mode, 0)
+	f.must(db.RunMigrations(filepath.Join("..", "..", "migrations")))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	return &fenceFixture{t: t, ctx: ctx, db: db, user: createPasswordTestUser(t, db)}, target.String()
+}
+
+// Clearing the records also removes the proof that an answer is current. The
+// cleanup must still be safe to repeat after that, whatever ran in between.
+func TestRollbackCleanupCanRunAgain(t *testing.T) {
+	cleanup := rollbackCleanupSQL(t)
+	for _, proto := range segmentProtocols {
+		t.Run(proto.name, func(t *testing.T) {
+			t.Setenv("AUTOMATIC_AUDIO_ENRICHMENT_ENABLED", "false")
+			outer := &fenceFixture{t: t, ctx: t.Context(), db: openPostgresProtocolDB(t, proto.mode == pgx.QueryExecModeSimpleProtocol)}
+			f, databaseURL := outer.isolated(proto.mode)
+
+			// Run it like an operator does: one connection, no transaction.
+			config, err := pgx.ParseConfig(databaseURL)
+			f.must(err)
+			config.DefaultQueryExecMode = proto.mode
+			var notice string
+			config.OnNotice = func(_ *pgconn.PgConn, n *pgconn.Notice) { notice = n.Message }
+			operator, err := pgx.ConnectConfig(f.ctx, config)
+			f.must(err)
+			t.Cleanup(func() { _ = operator.Close(context.Background()) })
+			clean := func(when, counts string) {
+				t.Helper()
+				notice = ""
+				_, err := operator.Exec(f.ctx, cleanup)
+				f.must(err)
+				if want := "chat rollback cleanup: " + counts; notice != want {
+					t.Errorf("%s: notice %q, want %q", when, notice, want)
+				}
+			}
+			stored := func(when string, session *models.TranscriptChatSession, want string) {
+				t.Helper()
+				var got string
+				f.must(f.db.GetContext(f.ctx, &got, `SELECT COALESCE(string_agg(content, '|' ORDER BY created_at), '')
+					FROM transcript_chat_messages WHERE session_id=$1`, session.ID))
+				if got != want {
+					t.Errorf("%s: stored %q, want %q", when, got, want)
+				}
+			}
+
+			id, silent := f.recording(), f.recording()
+			session := f.session("audio", id)
+			f.ask(session, "Monday", id)
+			f.replace(id, secondWords)
+			f.replace(silent, secondWords)
+			f.ask(session, "Friday", id)
+
+			// A failure halfway leaves everything as it was. Otherwise the
+			// next run would have no records to go by.
+			f.exec(`CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$`)
+			f.exec(`CREATE TRIGGER refuse BEFORE UPDATE ON audio_transcriptions FOR EACH ROW EXECUTE FUNCTION refuse()`)
+			if _, err := operator.Exec(f.ctx, cleanup); err == nil {
+				t.Error("cleanup did not reach its last step")
+			}
+			f.exec(`DROP TRIGGER refuse ON audio_transcriptions`)
+			f.expect(session, "Q: Friday|Friday", "Q: Monday|Monday")
+
+			clean("first run", "deleted 2 messages, cleared 1 questions, restarted 2 recordings")
+			stored("first run", session, "Q: Friday|Friday")
+			clean("second run", "deleted 0 messages, cleared 0 questions, restarted 0 recordings")
+			stored("second run", session, "Q: Friday|Friday")
+
+			// The older server answers, also about a recording that had been
+			// replaced without a conversation. Those answers are current.
+			first := f.session("audio", silent)
+			f.saveUnrecorded(f.answer(session, "Older", id))
+			f.saveUnrecorded(f.answer(first, "Older", silent))
+			clean("after the older server", "deleted 0 messages, cleared 0 questions, restarted 0 recordings")
+			stored("after the older server", session, "Q: Friday|Friday|Q: Older|Older")
+			stored("after the older server", first, "Q: Older|Older")
+
+			// It also replaces a transcript its own way: one revision up, and
+			// the conversation is gone.
+			f.exec(`DELETE FROM transcript_chat_sessions WHERE id=$1`, first.ID)
+			f.exec(`UPDATE audio_transcriptions SET source_revision=source_revision+1 WHERE id=$1`, silent)
+			f.replacePassages(silent, firstWords)
+			first = f.session("audio", silent)
+			f.saveUnrecorded(f.answer(first, "Monday again", silent))
+			clean("after the older server replaced", "deleted 0 messages, cleared 0 questions, restarted 1 recordings")
+			stored("after the older server replaced", first, "Q: Monday again|Monday again")
+
+			// Rolled forward: what was kept is current until the next
+			// replacement, and then the cleanup removes it.
+			f.expect(session, "Q: Friday|Friday|Q: Older|Older", "")
+			f.ask(session, "Ana", id)
+			f.replace(id, firstWords)
+			f.expect(session, "", "Q: Friday|Friday|Q: Older|Older|Q: Ana|Ana")
+			f.ask(session, "Monday once more", id)
+			clean("second rollback", "deleted 6 messages, cleared 1 questions, restarted 1 recordings")
+			stored("second rollback", session, "Q: Monday once more|Monday once more")
+			clean("second rollback, run again", "deleted 0 messages, cleared 0 questions, restarted 0 recordings")
+			stored("second rollback, run again", session, "Q: Monday once more|Monday once more")
+			stored("second rollback, run again", first, "Q: Monday again|Monday again")
+		})
+	}
 }
 
 func TestCollectionAnswerSourceRules(t *testing.T) {

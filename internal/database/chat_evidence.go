@@ -274,7 +274,7 @@ func (db *DB) LoadChatConversation(ctx context.Context, session *models.Transcri
 // a server replaced the transcript.
 //
 // The rollback cleanup in docs/PROCESSING_LEASE_FENCING.md repeats this rule
-// in SQL.
+// in SQL. It then sets every revision to 0, because all it leaves is current.
 func (s chatSourceState) unrecordedItemAnswerIsStale(moment time.Time) bool {
 	return s.Revision >= 2 ||
 		(s.Revision == 1 && (s.PublishedAt == nil || moment.Before(*s.PublishedAt)))
