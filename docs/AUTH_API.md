@@ -252,6 +252,7 @@ default text route requires completing the offline/permitted comparison gate
 | 409 | `credential_changed` | Sign in again; credentials changed concurrently |
 | 429 | `rate_limit_exceeded` | Honor `Retry-After`; preserve local input |
 | 503 | `authentication_unavailable`, `usage_unavailable` | Keep state and offer retry |
+| 503 | `provider_out_of_credits` | Chat only. Keep the question, show the message and let the person retry; do not retry automatically |
 
 The account failure bucket applies to unknown and known addresses alike, and
 only to rejected passwords. A correct password remains usable after bad guesses.

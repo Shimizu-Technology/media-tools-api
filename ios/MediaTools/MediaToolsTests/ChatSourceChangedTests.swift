@@ -132,6 +132,22 @@ final class ChatSourceChangedTests: XCTestCase {
         XCTAssertNotNil(chat.error)
     }
 
+    func testRunningOutOfCreditsShowsThePlainMessageAndKeepsTheQuestion() async {
+        let message = "Media Tools has run out of AI credits, so it can't answer questions right now."
+        let chat = ChatViewModel(
+            loadHistory: { ChatResponse(messages: [self.message("2", "assistant", "Monday")]) },
+            ask: { _ in throw APIError.httpError(statusCode: 503, code: "provider_out_of_credits", message: message) }
+        )
+        await chat.load()
+        chat.input = "When?"
+        await chat.send()
+
+        XCTAssertEqual(chat.error, message)
+        XCTAssertEqual(chat.input, "When?")
+        XCTAssertEqual(chat.messages.map(\.content), ["Monday"])
+        XCTAssertFalse(chat.isSending)
+    }
+
     // MARK: - A failed load after an answer
 
     func testUncheckedAnswersGoWhenTheReloadAfterAnAnswerFails() async {

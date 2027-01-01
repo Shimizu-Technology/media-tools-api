@@ -199,6 +199,17 @@ func writeChatSourceChanged(c *gin.Context, itemType string, err error) bool {
 	return true
 }
 
+// writeChatFailure reports a question no provider answered. Running out of
+// credits has its own code: unlike ai_error, asking again straight away cannot
+// work. Nothing is saved, and the client keeps the question.
+func writeChatFailure(c *gin.Context, err error) {
+	status, code := http.StatusInternalServerError, "ai_error"
+	if summary.IsOutOfCredits(err) {
+		status, code = http.StatusServiceUnavailable, "provider_out_of_credits"
+	}
+	c.JSON(status, models.ErrorResponse{Error: code, Message: summary.PublicChatErrorMessage(err), Code: status})
+}
+
 // saveChatTurn stores a finished answer and sends it, or explains why it
 // cannot be used.
 func (h *Handler) saveChatTurn(c *gin.Context, session *models.TranscriptChatSession, sources database.ChatSources, question string, answer *summary.CitedChatResult) {
@@ -332,11 +343,7 @@ func (h *Handler) postChatResponse(c *gin.Context, target *chatTarget, req model
 		return
 	}
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse{
-			Error:   "ai_error",
-			Message: summary.PublicChatErrorMessage(err),
-			Code:    http.StatusInternalServerError,
-		})
+		writeChatFailure(c, err)
 		return
 	}
 

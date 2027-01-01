@@ -86,7 +86,7 @@ func TestChatRefusesAnswerWhenTranscriptIsReplacedMidAnswer(t *testing.T) {
 
 	var duringAnswer, duringFallback func() error
 	var prompts, hosts []string
-	openRouterDown := false
+	openRouterDown, creditsGone := false, false
 	segmentID := regexp.MustCompile(`[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}`)
 	original := http.DefaultTransport
 	http.DefaultTransport = pipelineTransport(func(r *http.Request) (*http.Response, error) {
@@ -107,6 +107,13 @@ func TestChatRefusesAnswerWhenTranscriptIsReplacedMidAnswer(t *testing.T) {
 			if err := hook(); err != nil {
 				t.Errorf("replace during answer: %v", err)
 			}
+		}
+		if creditsGone {
+			status, refusal := http.StatusPaymentRequired, `{"error":{"code":402,"message":"Add credits at https://openrouter.ai/settings/credits"}}`
+			if host == "api.openai.com" {
+				status, refusal = http.StatusTooManyRequests, `{"error":{"message":"Add credits at https://platform.openai.com/settings/organization/billing/.","type":"insufficient_quota","code":"credit_balance_exhausted"}}`
+			}
+			return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(refusal))}, nil
 		}
 		if openRouterDown && host == "openrouter.ai" {
 			return &http.Response{StatusCode: 503, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"message":"overloaded"}}`))}, nil
@@ -438,6 +445,40 @@ func TestChatRefusesAnswerWhenTranscriptIsReplacedMidAnswer(t *testing.T) {
 		}
 	})
 
+	// ownedChat signs in a new account that owns one recording.
+	ownedChat := func(t *testing.T, kind string) (owner, audioID, path string) {
+		t.Helper()
+		owner = uuid.NewString()
+		_, err := db.ExecContext(ctx, `INSERT INTO users(id,email,password_hash) VALUES($1,$2,'unused')`, owner, owner+"@example.invalid")
+		must(err)
+		t.Cleanup(func() {
+			signedIn, beforeDispatch, duringAnswer, duringFallback, openRouterDown, creditsGone = "", nil, nil, nil, false, false
+			cleanup, done := context.WithTimeout(context.Background(), 5*time.Second)
+			defer done()
+			for _, query := range []string{
+				`DELETE FROM transcript_chat_sessions WHERE user_id=$1`, `DELETE FROM collections WHERE user_id=$1`, `DELETE FROM users WHERE id=$1`,
+			} {
+				if _, err := db.ExecContext(cleanup, query, owner); err != nil {
+					t.Errorf("clean up chat account: %v", err)
+				}
+			}
+		})
+		must(db.EnsureUsagePolicy(ctx, owner, 300, 10, "", ""))
+
+		audioID = recording(t)
+		_, err = db.ExecContext(ctx, `UPDATE audio_transcriptions SET user_id=$2 WHERE id=$1`, audioID, owner)
+		must(err)
+		path = "/audio/transcriptions/" + audioID + "/chat"
+		if kind == "collection" {
+			collectionID := collect(t, audioID)
+			_, err = db.ExecContext(ctx, `UPDATE collections SET user_id=$2 WHERE id=$1`, collectionID, owner)
+			must(err)
+			path = "/collections/" + collectionID + "/chat"
+		}
+		signedIn = owner
+		return owner, audioID, path
+	}
+
 	// A refused question costs one AI request if a provider was asked, however
 	// many providers that took, and nothing if none was.
 	t.Run("account usage of a refused question", func(t *testing.T) {
@@ -473,34 +514,7 @@ func TestChatRefusesAnswerWhenTranscriptIsReplacedMidAnswer(t *testing.T) {
 		} {
 			for _, kind := range []string{"item", "collection"} {
 				t.Run(tc.name+", "+kind, func(t *testing.T) {
-					owner := uuid.NewString()
-					_, err := db.ExecContext(ctx, `INSERT INTO users(id,email,password_hash) VALUES($1,$2,'unused')`, owner, owner+"@example.invalid")
-					must(err)
-					t.Cleanup(func() {
-						signedIn, beforeDispatch, duringAnswer, duringFallback, openRouterDown = "", nil, nil, nil, false
-						cleanup, done := context.WithTimeout(context.Background(), 5*time.Second)
-						defer done()
-						for _, query := range []string{
-							`DELETE FROM transcript_chat_sessions WHERE user_id=$1`, `DELETE FROM collections WHERE user_id=$1`, `DELETE FROM users WHERE id=$1`,
-						} {
-							if _, err := db.ExecContext(cleanup, query, owner); err != nil {
-								t.Errorf("clean up chat account: %v", err)
-							}
-						}
-					})
-					must(db.EnsureUsagePolicy(ctx, owner, 300, 10, "", ""))
-
-					audioID := recording(t)
-					_, err = db.ExecContext(ctx, `UPDATE audio_transcriptions SET user_id=$2 WHERE id=$1`, audioID, owner)
-					must(err)
-					path := "/audio/transcriptions/" + audioID + "/chat"
-					if kind == "collection" {
-						collectionID := collect(t, audioID)
-						_, err = db.ExecContext(ctx, `UPDATE collections SET user_id=$2 WHERE id=$1`, collectionID, owner)
-						must(err)
-						path = "/collections/" + collectionID + "/chat"
-					}
-					signedIn = owner
+					owner, audioID, path := ownedChat(t, kind)
 					h.Summarizer = summary.New("fake-key", "fake/model").WithOpenAIFallback("fake-key", "fake-fallback")
 					hosts = nil
 					tc.arrange(audioID)
@@ -517,6 +531,47 @@ func TestChatRefusesAnswerWhenTranscriptIsReplacedMidAnswer(t *testing.T) {
 					}
 				})
 			}
+		}
+	})
+
+	// Both accounts are empty (#155). Like any other provider failure, this
+	// costs the one request already charged when OpenRouter was asked. The
+	// cases above show that a refusal before dispatch costs nothing.
+	t.Run("out of credits", func(t *testing.T) {
+		for _, kind := range []string{"item", "collection"} {
+			t.Run(kind, func(t *testing.T) {
+				owner, _, path := ownedChat(t, kind)
+				h.Summarizer = summary.New("fake-key", "fake/model").WithOpenAIFallback("fake-key", "fake-fallback")
+				hosts, creditsGone = nil, true
+
+				code, _, failure, body := call(http.MethodPost, path, "When do we ship?")
+				if code != http.StatusServiceUnavailable || failure.Code != code || failure.Error != "provider_out_of_credits" ||
+					!strings.Contains(failure.Message, "run out of AI credits") {
+					t.Errorf("refusal = %d %s", code, body)
+				}
+				for _, private := range []string{"http", "billing", "openai", "openrouter", "insufficient_quota"} {
+					if strings.Contains(strings.ToLower(body), private) {
+						t.Errorf("response leaks %q: %s", private, body)
+					}
+				}
+				if got := strings.Join(hosts, ","); got != "openrouter.ai,api.openai.com" {
+					t.Errorf("providers asked = %q, want each once", got)
+				}
+				var charged int
+				must(db.GetContext(ctx, &charged, `SELECT COALESCE(SUM(ai_requests),0) FROM account_monthly_usage WHERE user_id=$1`, owner))
+				if charged != 1 {
+					t.Errorf("ai_requests = %d, want 1", charged)
+				}
+				if _, saved, _, body := call(http.MethodGet, path, ""); len(saved.Messages) != 0 {
+					t.Errorf("the unanswered question was saved: %s", body)
+				}
+
+				// Once credits are added, the same question works straight away.
+				creditsGone = false
+				if code, _, _, body := call(http.MethodPost, path, "When do we ship?"); code != http.StatusOK {
+					t.Errorf("asking again: %d %s", code, body)
+				}
+			})
 		}
 	})
 
