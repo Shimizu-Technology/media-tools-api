@@ -1740,6 +1740,9 @@ final class ModelDecodingTests: XCTestCase {
         XCTAssertTrue(APIError.invalidResponse.isRetryable)
         XCTAssertTrue(APIError.httpError(statusCode: 429, message: "Busy").isRetryable)
         XCTAssertTrue(APIError.httpError(statusCode: 503, message: "Unavailable").isRetryable)
+        XCTAssertFalse(
+            APIError.httpError(statusCode: 503, code: "provider_out_of_credits", message: "No credits").isRetryable
+        )
         XCTAssertTrue(
             APIError.authenticationTemporarilyUnavailable(message: "Clerk unavailable").isRetryable
         )

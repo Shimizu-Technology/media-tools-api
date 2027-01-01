@@ -508,7 +508,7 @@ func TestTranscriptAndSummaryFailureSnapshotsSurviveConcurrentMutationAndRollbac
 			t.Fatalf("events = %+v, want 1 transcript.failed", events)
 		}
 		got, ok := events[0].data.(*models.Transcript)
-		if !ok || got.Status != models.StatusFailed || got.ErrorMessage != "yt-dlp failed" || got.TranscriptText != "" {
+		if !ok || got.Status != models.StatusFailed || got.ErrorMessage != genericVideoFailureMessage || got.TranscriptText != "" {
 			mu.Unlock()
 			t.Fatalf("transcript.failed payload leaked mutated row: %+v", got)
 		}

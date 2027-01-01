@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -88,7 +89,8 @@ func encodeChatSources(sources ChatSources, answerID string) (json.RawMessage, e
 	return json.Marshal(records)
 }
 
-// chatSourceState is one existing recording as it relates to a conversation.
+// chatSourceState is one existing recording as it relates to a conversation,
+// or a cited PDF or video, which has only an ID.
 type chatSourceState struct {
 	ID       string `db:"id"`
 	Revision int64  `db:"source_revision"`
@@ -162,12 +164,34 @@ func (db *DB) LoadChatConversation(ctx context.Context, session *models.Transcri
 			}
 		}
 	}
+	// PDFs and videos have no revision, so a record does not name them. The
+	// ones a collection answer cites are looked up too, because they can be
+	// deleted. Every record is read by now, so message order does not matter.
+	cited := []string{}
 	var collectionID *string
 	if session.ItemType == "collection" {
 		collectionID = &session.ItemID
+		for _, message := range messages {
+			sources := recorded[message.ID]
+			if message.Role != "assistant" || sources == nil {
+				continue
+			}
+			var citations []models.Citation
+			if err := json.Unmarshal(message.Citations, &citations); err != nil {
+				return nil, fmt.Errorf("read chat citations: %w", err)
+			}
+			for _, citation := range citations {
+				if citation.ItemType == "pdf" || citation.ItemType == "transcript" {
+					// The question shares this map, so it follows its answer.
+					sources[citation.ItemID] = 0
+					cited = append(cited, citation.ItemID)
+				}
+			}
+		}
 	}
 
-	// A recording that was deleted does not come back from this.
+	// An item that was deleted does not come back from this. A PDF or video
+	// never changes, so it only has to exist.
 	var states []chatSourceState
 	if collectionID != nil || len(ids) > 0 {
 		if err := db.SelectContext(ctx, &states, `
@@ -181,8 +205,12 @@ func (db *DB) LoadChatConversation(ctx context.Context, session *models.Transcri
 				 WHERE s.item_type = 'audio' AND s.item_id = a.id) AS published_at,
 				a.id IN (SELECT item_id FROM members) AS member
 			FROM audio_transcriptions a
-			WHERE a.id IN (SELECT item_id FROM members UNION SELECT unnest($2::uuid[]))`,
-			collectionID, pq.Array(ids)); err != nil {
+			WHERE a.id IN (SELECT item_id FROM members UNION SELECT unnest($2::uuid[]))
+			UNION ALL
+			SELECT id, 0, false, NULL, false FROM pdf_extractions WHERE id = ANY($3::uuid[])
+			UNION ALL
+			SELECT id, 0, false, NULL, false FROM transcripts WHERE id = ANY($3::uuid[])`,
+			collectionID, pq.Array(ids), pq.Array(cited)); err != nil {
 			return nil, fmt.Errorf("load chat sources: %w", err)
 		}
 	}
@@ -267,10 +295,14 @@ func (db *DB) LoadChatConversation(ctx context.Context, session *models.Transcri
 // aside a correct answer, which costs one more question. Showing a wrong one
 // as current would cost more.
 //
-// Older servers delete this conversation when its transcript is replaced, so
-// at revision 0 what is left is current, even if the passages were filled in
-// later. At revision 1 the passages are newer than the answer, or missing,
-// only if an older server replaced the transcript.
+// Only servers from before #151 could replace a transcript without reaching
+// revision 2, and they deleted this conversation when they did. So at revision
+// 0 what is left is current, even if the passages were filled in later. At
+// revision 1 the passages are newer than the answer, or missing, only if such
+// a server replaced the transcript.
+//
+// The rollback cleanup in docs/PROCESSING_LEASE_FENCING.md repeats this rule
+// in SQL. It then sets every revision to 0, because all it leaves is current.
 func (s chatSourceState) unrecordedItemAnswerIsStale(moment time.Time) bool {
 	return s.Revision >= 2 ||
 		(s.Revision == 1 && (s.PublishedAt == nil || moment.Before(*s.PublishedAt)))
@@ -322,13 +354,15 @@ const chatSessionBusyRetries = 11
 // every transcript behind the answer is still the published one. The shared
 // row locks make a concurrent publication wait until the turn is committed,
 // or make this wait and then see the new revision. Nothing is saved on
-// refusal, so a late answer can neither appear nor seed a later one.
+// refusal, so a late answer can neither appear nor seed a later one. If the
+// item itself is gone, so is the conversation, and the result is
+// ErrChatItemDeleted or ErrChatSourceChanged.
 //
 // Lock order: recordings by ID, then the conversation, and it never waits for
-// the conversation. Publication locks a recording and then deletes its
-// conversation, while account deletion locks them the other way round. No
-// single order suits both, so this gives up its locks and starts again instead
-// of waiting for the second one.
+// the conversation. Deleting an item locks a recording and then deletes its
+// conversation, as publishing did on servers from before #194. Account deletion
+// locks them the other way round. No single order suits both, so this gives up
+// its locks and starts again instead of waiting for the second one.
 func (db *DB) SaveChatTurn(ctx context.Context, sources ChatSources, question, answer *models.TranscriptChatMessage) error {
 	for attempt := 0; ; attempt++ {
 		err := db.trySaveChatTurn(ctx, sources, question, answer)
@@ -354,8 +388,18 @@ func (db *DB) trySaveChatTurn(ctx context.Context, sources ChatSources, question
 		return err
 	}
 	var sessionID string
-	if err := tx.GetContext(ctx, &sessionID,
-		`SELECT id FROM transcript_chat_sessions WHERE id = $1 FOR NO KEY UPDATE NOWAIT`, question.SessionID); err != nil {
+	// Deleting an item removes its conversation. The item is checked as well
+	// because an older server leaves the conversation behind.
+	err = tx.GetContext(ctx, &sessionID, `
+		SELECT s.id FROM transcript_chat_sessions s
+		WHERE s.id = $1
+		  AND (s.item_type <> 'audio' OR EXISTS (SELECT 1 FROM audio_transcriptions a WHERE a.id = s.item_id))
+		  AND (s.item_type <> 'pdf' OR EXISTS (SELECT 1 FROM pdf_extractions p WHERE p.id = s.item_id))
+		FOR NO KEY UPDATE OF s NOWAIT`, question.SessionID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrChatItemDeleted
+	}
+	if err != nil {
 		return fmt.Errorf("lock chat session: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx,
