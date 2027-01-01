@@ -90,7 +90,7 @@ struct LocalRecording: Identifiable, Codable, Equatable, Sendable {
             let percent = Int(((uploadProgress ?? 0) * 100).rounded())
             return percent > 0 ? "Uploading \(percent)%" : "Starting upload"
         case .finalizingUpload:
-            return "Finishing securely"
+            return lastError ?? "Finishing securely"
         case .serverProcessing:
             return "Transcribing; device copy retained"
         case .uploadFailed:

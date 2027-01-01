@@ -312,20 +312,64 @@ final class UploadRecoveryTests: XCTestCase {
         XCTAssertEqual(server.presigns, 0)
     }
 
-    func testAFailureThatArrivesDuringTheCheckIsRetried() async throws {
+    /// The lost reply may have made an item, so a new object could add a second one.
+    func testAFailureThatArrivesDuringTheCheckDoesNotSendTheFileAgain() async throws {
         skipsWaits = true
         server.presignErrors = []
         server.completionErrors = [URLError(.networkConnectionLost)]
         server.duringCompletion = { [unowned self] in
             failTransfer()
-            // Long enough for the retry to come due while the check is still running.
+            // Long enough for a retry to come due while the check is still running.
             try? await Task.sleep(for: .milliseconds(200))
         }
+        uploader.resumePendingWork()
+        try await wait { state == .serverProcessing }
+
+        XCTAssertEqual(state, .serverProcessing)
+        XCTAssertEqual(server.completions, [Self.objectKey, Self.objectKey])
+        XCTAssertEqual(server.presigns, 0)
+    }
+
+    func testAFailureThatArrivesBetweenTwoChecksDoesNotSendTheFileAgain() async throws {
+        server.presignErrors = []
+        server.completionErrors = [URLError(.networkConnectionLost)]
+        uploader.resumePendingWork()
+        try await wait { waits == [2] }
+        failTransfer()
+        XCTAssertEqual(state, .uploading)
+        try await wait { state == .serverProcessing }
+
+        XCTAssertEqual(server.completions, [Self.objectKey, Self.objectKey])
+        XCTAssertEqual(server.presigns, 0)
+    }
+
+    func testAFailureDuringTheCheckStillLeadsToOneResendWhenTheFileIsNotThere() async throws {
+        server.presignErrors = []
+        server.completionErrors = [
+            APIError.httpError(statusCode: 404, code: "upload_not_found", message: "The uploaded file is not in storage. Send it again."),
+        ]
+        server.duringCompletion = { [unowned self] in failTransfer() }
         uploader.resumePendingWork()
         try await wait { transfers.count == 1 }
 
         XCTAssertEqual(transfers.count, 1)
-        XCTAssertEqual(waits, [2])
+        XCTAssertEqual(state, .uploading)
+
+        // The server was never asked about the new object, so its failure counts.
+        failTransfer(try XCTUnwrap(transfers.first))
+        XCTAssertEqual(state, .waitingForUpload)
+    }
+
+    func testFinishingThatNeedsSignInSaysSo() async throws {
+        server.completionErrors = [URLError(.networkConnectionLost), APIError.authenticationRequired(message: "Sign in")]
+        server.duringCompletion = { [unowned self] in
+            uploader.receiveBackgroundUploadEvent(.completed(metadata: firstTransfer()))
+        }
+        uploader.resumePendingWork()
+        try await wait { row.contains("Sign in") }
+
+        XCTAssertEqual(state, .finalizingUpload)
+        XCTAssertEqual(row, "Upload is safe. Sign in to finish creating the transcription.")
     }
 
     func testACheckThatNeedsSignInSaysSoAndRunsAgainWhenTheAppOpens() async throws {

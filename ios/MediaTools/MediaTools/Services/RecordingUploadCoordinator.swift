@@ -115,6 +115,9 @@ final class RecordingUploadCoordinator: BackgroundUploadEventReceiving {
     /// Checks in which the server could not say whether the file arrived.
     private var unverifiedChecks: [UUID: Int] = [:]
     static let maximumUnverifiedChecks = 5
+    /// Objects the server was asked to make an item from without knowing whether they
+    /// arrived. An item may exist even if no answer came back.
+    private var objectKeysAskedAbout: Set<String> = []
     private var hasReconciledTransfers = false
     private var attachedShareSessions: Set<String> = []
     /// Handles callbacks already queued by iOS while task descriptions change.
@@ -869,7 +872,11 @@ final class RecordingUploadCoordinator: BackgroundUploadEventReceiving {
             // Only a recording still waiting on this transfer can lose it. A late report
             // must not send a file the server has accepted, or one whose upload the
             // person revoked.
-            guard recorder.recording(withID: metadata.recordingID)?.state == .uploading else { return }
+            // Once the server was asked about this object, only its answer decides: a
+            // lost reply may have made an item, and a new object would add a second.
+            guard recorder.recording(withID: metadata.recordingID)?.state == .uploading,
+                  !objectKeysAskedAbout.contains(metadata.objectKey)
+            else { return }
             if shouldRetry {
                 failedTransfers[metadata.recordingID] = max(
                     failedTransfers[metadata.recordingID] ?? 0,
@@ -1032,14 +1039,20 @@ final class RecordingUploadCoordinator: BackgroundUploadEventReceiving {
                 self.uploadTasks[recordingID] = nil
                 if continuesNow { self.continueUpload(recordingID: recordingID) }
             }
-            if afterMissedResult, await self.transport.activeRecordingIDs().contains(recordingID) {
-                return
+            if afterMissedResult {
+                if await self.transport.activeRecordingIDs().contains(recordingID) { return }
+                guard self.recorder.recording(withID: recordingID)?.state == .uploading else {
+                    // The result arrived just now, before the server was asked.
+                    continuesNow = self.retryTasks[recordingID] == nil
+                    return
+                }
             }
             guard self.isActiveOwner(
                 recordingID: recordingID,
                 expectedOwnerID: ownerID
             ), self.aiProcessingConsent.hasConsent(ownerID: ownerID),
                !Task.isCancelled else { return }
+            if afterMissedResult { self.objectKeysAskedAbout.insert(objectKey) }
             do {
                 let item = try await self.service.completeAudioUpload(
                     AudioUploadCompleteRequest(
@@ -1065,6 +1078,7 @@ final class RecordingUploadCoordinator: BackgroundUploadEventReceiving {
                 } else if Self.isAuthenticationFailure(error) {
                     self.pauseForAuthentication(recordingID: recordingID, finalizing: true)
                 } else if Self.isRetryable(error) {
+                    self.recorder.markUploadFinalizing(recordingID) // Clears an old sign-in message.
                     self.statusMessage = "Upload is safe. Finishing will retry automatically."
                     self.scheduleRetry(recordingID: recordingID, after: error)
                 } else {
@@ -1078,8 +1092,8 @@ final class RecordingUploadCoordinator: BackgroundUploadEventReceiving {
     /// Returns whether the upload can go on at once.
     private func handleMissedResultFailure(_ error: Error, recordingID: UUID) -> Bool {
         guard recorder.recording(withID: recordingID)?.state == .uploading else {
-            // The transfer's own result arrived during the check, and it decides what
-            // comes next. Its handler could not start that while the check was running.
+            // iOS reported the transfer as complete during the check. Its handler could
+            // not finish the upload while the check was running.
             return retryTasks[recordingID] == nil
         }
         if Self.saysFileIsNotStored(error) {
