@@ -155,6 +155,13 @@ function Conversation({ itemId, itemType, placeholder, onCitationClick, autoFocu
     void ask(failure.fromDraft ? input.trim() : failure.question, failure.fromDraft);
   };
 
+  const askAgain = (index: number, className: string) => {
+    const question = readOnly ? '' : questionFor(messages, index);
+    return question && (
+      <div className={className}><Button variant="plain" disabled={!canAsk} icon={<RotateCcw className="h-4 w-4" aria-hidden="true" />} onClick={() => void ask(question, false)}>Ask again</Button></div>
+    );
+  };
+
   return (
     <div className={`flex min-h-0 flex-col ${fill ? 'h-full' : ''}`}>
       <div ref={scrollRef} className={`min-h-0 overflow-y-auto overscroll-contain ${fill ? 'flex-1' : 'max-h-[min(60dvh,520px)]'}`} aria-live="polite">
@@ -171,8 +178,9 @@ function Conversation({ itemId, itemType, placeholder, onCitationClick, autoFocu
         ) : (
           <ol className="space-y-5 pb-2">
             {messages.map((message, index) => message.role === 'user' ? (
-              <li key={message.id} className="flex justify-end">
+              <li key={message.id} className="flex flex-col items-end">
                 <p className="max-w-[85%] whitespace-pre-wrap rounded-lg bg-fill px-3.5 py-2.5 text-callout">{message.content}</p>
+                {askAgain(index, '-mb-2 -mr-4')}
               </li>
             ) : (
               <li key={message.id}>
@@ -185,9 +193,7 @@ function Conversation({ itemId, itemType, placeholder, onCitationClick, autoFocu
                     {/* The button sits under the text: beside it, the side panel leaves one word per line. */}
                     <Notice tone="warning">
                       {supersededNote(itemType, message)}
-                      {!readOnly && questionFor(messages, index) && (
-                        <div className="-mb-2 -ml-4"><Button variant="plain" disabled={!canAsk} icon={<RotateCcw className="h-4 w-4" aria-hidden="true" />} onClick={() => void ask(questionFor(messages, index), false)}>Ask again</Button></div>
-                      )}
+                      {askAgain(index, '-mb-2 -ml-4')}
                     </Notice>
                   </div>
                 )}

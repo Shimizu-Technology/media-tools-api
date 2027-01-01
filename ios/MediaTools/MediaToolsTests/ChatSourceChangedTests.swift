@@ -187,6 +187,24 @@ final class ChatSourceChangedTests: XCTestCase {
         XCTAssertTrue(chat.refreshFailed)
     }
 
+    func testAGoodReloadMakesTheWholeConversationSafeToKeep() async {
+        var online = true
+        let all = [message("1", "user", "Who?"), message("2", "assistant", "Ana"), message("3", "user", "When?"), message("4", "assistant", "Friday")]
+        let chat = ChatViewModel(
+            loadHistory: {
+                guard online else { throw APIError.invalidResponse }
+                return ChatResponse(messages: all)
+            },
+            ask: { _ in ChatResponse(messages: Array(all.suffix(2))) }
+        )
+        chat.input = "When?"
+        await chat.send()
+        online = false
+        await chat.load()
+        XCTAssertEqual(chat.messages.map(\.content), ["Who?", "Ana", "When?", "Friday"])
+        XCTAssertFalse(chat.refreshFailed)
+    }
+
     func testAnEarlierFailureLeavesTheDecisionToTheNewerLoad() async {
         let history = SlowHistory()
         let monday = message("2", "assistant", "Monday")
@@ -270,10 +288,113 @@ final class ChatSourceChangedTests: XCTestCase {
         XCTAssertEqual(shown.after, ["Who?", "Ana", "When?", "Friday"])
     }
 
-    func testALoadThatAlreadyHasTheTurnDoesNotRepeatIt() async {
-        let shown = await chatMidSend(ChatResponse(messages: [message("3", "user", "When?"), message("4", "assistant", "Friday")]))
-        XCTAssertEqual(shown.during, ["When?", "Friday"])
-        XCTAssertEqual(shown.after, ["When?", "Friday"])
+    /// The last saved question may be an old one with the same words. Until the
+    /// history has loaded once, its answer must not look like the reply.
+    func testTheSameWordsInAHistoryThatArrivesLateAreNotTheReply() async {
+        let shown = await chatMidSend(ChatResponse(messages: [message("1", "user", "When?"), message("2", "assistant", "Monday")]))
+        XCTAssertEqual(shown.during, ["When?", "Monday", "When?"])
+        XCTAssertEqual(shown.after, ["When?", "Monday", "When?", "Friday"])
+    }
+
+    func testLoadsThatAlreadyHaveTheTurnDoNotRepeatIt() async {
+        let history = SlowHistory()
+        let answering = SlowHistory()
+        let earlier = [message("1", "user", "When?"), message("2", "assistant", "Monday")]
+        let turn = [message("3", "user", "When?"), message("4", "assistant", "Friday")]
+        let chat = ChatViewModel(loadHistory: { await history.load() }, ask: { _ in await answering.load() })
+        let first = Task { await chat.load() }
+        await history.waitForRequests(1)
+        history.answer(0, earlier)
+        await first.value
+        chat.input = "When?"
+        let sending = Task { await chat.send() }
+        await answering.waitForRequests(1)
+        // The second load finds the saved turn on screen, and it is still the same turn.
+        for request in 1...2 {
+            let load = Task { await chat.load() }
+            await history.waitForRequests(request + 1)
+            history.answer(request, earlier + turn)
+            await load.value
+            XCTAssertEqual(chat.messages.map(\.content), ["When?", "Monday", "When?", "Friday"])
+        }
+        answering.answer(0, turn)
+        await history.waitForRequests(4)
+        history.answer(3, earlier + turn)
+        await sending.value
+        XCTAssertEqual(chat.messages.map(\.content), ["When?", "Monday", "When?", "Friday"])
+    }
+
+    /// After a failed refresh the history is off screen, so it can no longer tell.
+    func testTheSameWordsAfterAFailedRefreshAreNotTheReply() async {
+        let history = SlowHistory()
+        let answering = SlowHistory()
+        let monday = [message("1", "user", "When?"), message("2", "assistant", "Monday")]
+        var refuses = true
+        let chat = ChatViewModel(
+            loadHistory: { try await history.loadOrFail() },
+            ask: { _ in
+                if refuses { throw self.sourceChanged() }
+                return await answering.load()
+            }
+        )
+        let first = Task { await chat.load() }
+        await history.waitForRequests(1)
+        history.answer(0, monday)
+        await first.value
+        chat.input = "When?"
+        let refused = Task { await chat.send() }
+        await history.waitForRequests(2)
+        history.fail(1)
+        await refused.value
+        XCTAssertTrue(chat.refreshFailed)
+
+        refuses = false
+        let sending = Task { await chat.send() }
+        await answering.waitForRequests(1)
+        let retry = Task { await chat.load() }
+        await history.waitForRequests(3)
+        history.answer(2, monday)
+        await retry.value
+        XCTAssertEqual(chat.messages.map(\.content), ["When?", "Monday", "When?"])
+        answering.answer(0, [message("3", "user", "When?"), message("4", "assistant", "Friday")])
+        await history.waitForRequests(4)
+        history.fail(3)
+        await sending.value
+    }
+
+    // MARK: - One question at a time
+
+    func testASecondSendWaitsUntilTheHistoryIsReadAgain() async {
+        let history = SlowHistory()
+        var asked: [String] = []
+        let turn = [message("3", "user", "When?"), message("4", "assistant", "Friday")]
+        let chat = ChatViewModel(
+            loadHistory: { await history.load() },
+            ask: { question in
+                asked.append(question)
+                return ChatResponse(messages: turn)
+            }
+        )
+        chat.input = "When?"
+        let first = Task { await chat.send() }
+        await history.waitForRequests(1)
+        XCTAssertEqual(chat.messages.map(\.content), ["When?", "Friday"])
+        XCTAssertTrue(chat.isSending)
+        XCTAssertTrue(chat.isCheckingEarlierAnswers)
+
+        chat.input = "Who?"
+        let second = Task { await chat.send() }
+        for _ in 0..<100 { await Task.yield() }
+        XCTAssertEqual(asked, ["When?"])
+        XCTAssertEqual(chat.input, "Who?")
+        // A second send that did start would wait here for good.
+        if asked.count > 1 { history.answer(1, turn) }
+
+        history.answer(0, turn)
+        await first.value
+        await second.value
+        XCTAssertFalse(chat.isSending)
+        XCTAssertEqual(asked, ["When?"])
     }
 
     func testAskingTheSameQuestionAgainStillShowsIt() async {

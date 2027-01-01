@@ -134,6 +134,26 @@ describe('ChatPanel when the transcript changes (#151)', () => {
     expect(dom.container.querySelector('textarea')!.value).toBe('an unfinished thought');
   });
 
+  it('asks the right question again when two old requests were saved interleaved', async () => {
+    sessionStorage.setItem('media-tools:chat-draft:user-1:collection:col', 'an unfinished thought');
+    const [q1, a1] = turn('one', 'When do we ship?', 'Monday.', '2027-01-01T01:00:00');
+    const [q2, a2] = turn('two', 'Who owns the launch?', 'Ben.', '2027-01-01T01:00:00');
+    const interleaved = [q1, q2, a1, a2].map((message) => ({ ...message, citations: [], source_untracked: true }));
+    apiMocks.getChat.mockResolvedValue({ messages: [], superseded_messages: interleaved });
+    apiMocks.sendChatMessage.mockResolvedValue({ messages: newTurn });
+    await render({ itemId: 'col', itemType: 'collection' });
+    expect(dom.container.querySelectorAll('[data-superseded-answer]')).toHaveLength(2);
+    expect(dom.container.querySelectorAll('[data-superseded-answer] button')).toHaveLength(0);
+
+    for (const question of ['When do we ship?', 'Who owns the launch?']) {
+      const row = Array.from(dom.container.querySelectorAll('li')).find((li) => li.querySelector('p')?.textContent === question)!;
+      await act(async () => { row.querySelector('button')!.click(); });
+      expect(apiMocks.sendChatMessage).toHaveBeenLastCalledWith('collection', 'col', question);
+    }
+    expect(apiMocks.sendChatMessage).toHaveBeenCalledTimes(2);
+    expect(dom.container.querySelector('textarea')!.value).toBe('an unfinished thought');
+  });
+
   it('keeps the note but waits to ask again while a retry is running', async () => {
     apiMocks.getChat.mockResolvedValueOnce({ messages: [], superseded_messages: oldTurn });
     await render({ readOnly: true });

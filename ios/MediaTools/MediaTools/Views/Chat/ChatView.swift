@@ -5,17 +5,32 @@ struct ChatView: View {
     @Environment(\.openURL) private var openURL
     @Environment(AIProcessingConsentManager.self) private var aiProcessingConsent
 
+    private let announce: (String) -> Void
     @State private var model: ChatViewModel
     @State private var reportTarget: AIContentReportTarget?
     @FocusState private var inputFocused: Bool
 
     init(itemType: String, itemId: String, onCitationTap: ((Citation) -> Void)? = nil) {
-        self.onCitationTap = onCitationTap
         let service = MediaToolsService.shared
-        _model = State(initialValue: ChatViewModel(
-            loadHistory: { try await service.getChatHistory(itemType: itemType, itemId: itemId) },
-            ask: { try await service.chat(itemType: itemType, itemId: itemId, message: $0) }
-        ))
+        self.init(
+            model: ChatViewModel(
+                loadHistory: { try await service.getChatHistory(itemType: itemType, itemId: itemId) },
+                ask: { try await service.chat(itemType: itemType, itemId: itemId, message: $0) }
+            ),
+            onCitationTap: onCitationTap
+        )
+    }
+
+    init(
+        model: ChatViewModel,
+        onCitationTap: ((Citation) -> Void)? = nil,
+        announce: @escaping (String) -> Void = {
+            UIAccessibility.post(notification: .announcement, argument: $0)
+        }
+    ) {
+        self.onCitationTap = onCitationTap
+        self.announce = announce
+        _model = State(initialValue: model)
     }
 
     var body: some View {
@@ -23,7 +38,10 @@ struct ChatView: View {
             // Messages
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(spacing: 16) {
+                    // Not lazy: with long answers, LazyVStack never finished its
+                    // layout after the second one and froze the app. The server
+                    // sends at most 100 messages.
+                    VStack(spacing: 16) {
                         if model.hasSupersededMessages {
                             SupersededAnswersNote()
                         }
@@ -38,7 +56,7 @@ struct ChatView: View {
                         }
 
                         if model.isSending {
-                            ProgressNote(text: "Thinking…")
+                            ProgressNote(text: model.isCheckingEarlierAnswers ? "Checking earlier answers…" : "Thinking…")
                                 .id("loading")
                         }
 
@@ -57,9 +75,10 @@ struct ChatView: View {
                     }
                 }
                 // Earlier answers just left the screen, so the reason must be on it.
-                .onChange(of: model.refreshFailed) { _, failed in
-                    guard failed else { return }
+                // A count, because a second failure in a row hides answers again.
+                .onChange(of: model.failedRefreshes) {
                     withMotion(Theme.quick) { proxy.scrollTo("refresh-failed", anchor: .bottom) }
+                    announce(RefreshFailedNote.message)
                 }
             }
 
@@ -175,12 +194,14 @@ struct SupersededAnswersNote: View {
 }
 
 struct RefreshFailedNote: View {
+    static let message = "Couldn’t refresh the conversation. Earlier answers aren’t shown until it loads."
+
     let onRetry: () async -> Void
     @State private var isRetrying = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            InlineError("Couldn’t refresh the conversation. Earlier answers aren’t shown until it loads.")
+            InlineError(Self.message)
             Button {
                 isRetrying = true
                 Task {

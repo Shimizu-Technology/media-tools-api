@@ -24,7 +24,15 @@ describe('conversationMessages', () => {
     expect(merged.map((entry) => entry.id)).toEqual(['q1', 'a1', 'q2', 'a2']);
     expect(merged.map((entry) => Boolean(entry.superseded))).toEqual([false, false, true, true]);
     expect(questionFor(merged, 3)).toBe('text q2');
-    expect(questionFor(merged, 0)).toBe('');
+    expect([0, 1, 2].map((index) => questionFor(merged, index))).toEqual(['', '', '']);
+  });
+
+  it('asks again from the question itself when nothing ties an answer to one', () => {
+    const merged = conversationMessages(response([], [
+      message('q1', 'user', '2027-01-01T01:00:00Z'), message('q2', 'user', '2027-01-01T01:00:01Z'),
+      message('a1', 'assistant', '2027-01-01T01:00:02Z'), message('a2', 'assistant', '2027-01-01T01:00:03Z'),
+    ].map((entry) => ({ ...entry, source_untracked: true }))));
+    expect(merged.map((_, index) => questionFor(merged, index))).toEqual(['text q1', 'text q2', '', '']);
   });
 });
 

@@ -11,6 +11,8 @@ final class ChatViewModel {
     private(set) var hasSupersededMessages = false
     /// Earlier answers left the screen because nobody could check them.
     private(set) var refreshFailed = false
+    /// Counts those failures, so a second one in a row is noticed too.
+    private(set) var failedRefreshes = 0
     var input = ""
     var error: String?
 
@@ -18,6 +20,10 @@ final class ChatViewModel {
     private var loadGeneration = 0
     /// The question being answered. The server does not have it yet.
     private var pendingQuestion: ChatMessage?
+    /// The questions already saved when the pending one was sent, or `nil` when
+    /// the history was not on screen to tell.
+    private var questionsBeforeSending: Set<String>?
+    private var historyIsShown = false
     /// What stays on screen if the next load fails: the turn returned since the
     /// last successful load, or nothing after a replaced transcript. `nil` means
     /// that everything on screen has been checked.
@@ -32,6 +38,9 @@ final class ChatViewModel {
         self.loadHistory = loadHistory
         self.ask = ask
     }
+
+    /// The answer is here, and the earlier ones are being checked against it.
+    var isCheckingEarlierAnswers: Bool { isSending && pendingQuestion == nil }
 
     /// What Send would ask.
     var question: String { input.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -48,11 +57,13 @@ final class ChatViewModel {
             guard let kept = keptIfLoadFails else { return }
             messages = kept + [pendingQuestion].compactMap { $0 }
             refreshFailed = true
+            failedRefreshes += 1
             return
         }
         messages = withPendingQuestion(response.messages)
         hasSupersededMessages = response.supersededMessages?.isEmpty == false
         keptIfLoadFails = nil
+        historyIsShown = true
         refreshFailed = false
     }
 
@@ -60,10 +71,12 @@ final class ChatViewModel {
     private func withPendingQuestion(_ loaded: [ChatMessage]) -> [ChatMessage] {
         guard let pendingQuestion else { return loaded }
         // The server may have saved the turn just before this load read it.
-        // The same words asked earlier are already on screen, so they don't count.
-        if let newest = loaded.last(where: { $0.role == "user" }),
+        // The same words may also have been asked before, and only the questions
+        // known when this one was sent can tell the two apart.
+        if let questionsBeforeSending,
+           let newest = loaded.last(where: { $0.role == "user" }),
            newest.content == pendingQuestion.content,
-           !messages.contains(where: { $0.id == newest.id }) {
+           let id = newest.id, !questionsBeforeSending.contains(id) {
             return loaded
         }
         return loaded + [pendingQuestion]
@@ -75,10 +88,15 @@ final class ChatViewModel {
 
         let tempId = UUID().uuidString
         let asked = ChatMessage(id: tempId, role: "user", content: text, citations: nil)
+        questionsBeforeSending = historyIsShown
+            ? Set(messages.filter { $0.role == "user" }.compactMap(\.id))
+            : nil
         messages.append(asked)
         pendingQuestion = asked
         input = ""
         isSending = true
+        // Held until the history has been read again. Released earlier, a second
+        // question could start and this send would end its progress.
         defer { isSending = false }
 
         do {
@@ -90,7 +108,6 @@ final class ChatViewModel {
             messages.removeAll { $0.id == tempId || $0.id.map(saved.contains) == true }
             messages.append(contentsOf: response.messages)
             keptIfLoadFails = response.messages
-            isSending = false
             // A load that began before this answer does not know about it, and
             // a recording may have been replaced since the last one.
             await load()
@@ -105,6 +122,7 @@ final class ChatViewModel {
                 // The answers on screen describe the replaced transcript. Clear
                 // them first, so none of them stays if the reload fails.
                 messages = []
+                historyIsShown = false
                 keptIfLoadFails = []
                 await load()
                 self.error = message

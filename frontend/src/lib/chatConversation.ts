@@ -16,10 +16,17 @@ export function conversationMessages(response: ChatResponse): ConversationMessag
     .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at));
 }
 
-/** The question an answer replied to, so it can be asked again. */
+/** What Ask again sends from this message. Empty means no button here. */
 export function questionFor(messages: ConversationMessage[], index: number): string {
+  const message = messages[index];
+  if (!message?.superseded) return '';
+  // These questions and answers were saved one by one, so two requests at once
+  // left Q1, Q2, A1, A2. Nothing says which answer belongs to which question,
+  // and only the question itself is safe to send.
+  if (message.source_untracked) return message.role === 'user' ? message.content : '';
+  // A recorded turn is saved in one piece, with the question right before its answer.
   const previous = messages[index - 1];
-  return previous?.role === 'user' ? previous.content : '';
+  return message.role === 'assistant' && previous?.role === 'user' ? previous.content : '';
 }
 
 /** The server refused to save an answer because its source was replaced. */
