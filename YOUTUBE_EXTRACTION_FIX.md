@@ -3,8 +3,11 @@
 > Operational history, not a timeless provider recommendation. Validate the
 > current yt-dlp/client behavior and proxy policy before changing production.
 
-> **Last Updated:** February 2026  
-> **Status:** Working with residential proxy + `android_vr` client
+> **January 2027:** YouTube now refuses downloads (403) from the `android_vr`
+> client that this guide recommends, also with the newest yt-dlp. We no longer
+> choose a client, and the Dockerfile pins yt-dlp. When videos without captions
+> fail again, raise that version first. The proxy is still needed. The rest of
+> this page describes February 2026.
 
 This document explains how to fix YouTube extraction issues on cloud hosting platforms like Render, Railway, AWS, etc.
 
