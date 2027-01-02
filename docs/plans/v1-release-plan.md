@@ -69,6 +69,7 @@ a Clerk development instance, and App Review rejected build 9.
 | O | Resume after an interruption keeps the audio from before it, recorded in parts and joined on stop | N | #136; build 19 supersedes 18, whose Resume after a call erased the earlier audio. Leon's device test must include a real call: record, answer, hang up, Resume, stop, and play it back |
 | P | Discard a recording while it is still running | O | #138; build 20 supersedes 19. Leon's device test: start a recording, tap the trash button, keep it once, then discard it and confirm nothing was saved |
 | Q | Long uploads survive a lost connection, and a retry checks before sending a file again; steadier chat | P | #206, #190, #200; build 21 supersedes 20. Leon's device test: the three upload checks in #206, plus opening the keyboard in a long chat |
+| R | Retrying a failed transcription reuses the copy on the server instead of adding a second item | Q | #223; build 22 supersedes 21. Checked on a simulator: connection cut, recorded offline, phone restarted, lost confirmation, and both retry buttons. Airplane mode and mobile signal on a real iPhone are still open |
 
 ### A. iOS capture and results flow
 
