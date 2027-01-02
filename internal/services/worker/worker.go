@@ -2394,29 +2394,6 @@ func stitchChunks(results []chunkTranscription, overlapSeconds int) (string, []a
 	return strings.TrimSpace(strings.Join(texts, "\n\n")), segments
 }
 
-// loadChunkCheckpoint returns a saved chunk result made the same way as this
-// attempt would make it, or nil when the chunk has to be transcribed.
-func (p *Pool) loadChunkCheckpoint(ctx context.Context, audioID, contentHash string, fingerprint audio.Fingerprint) (*audio.TranscriptionResult, error) {
-	key := fingerprint.CheckpointKey(contentHash)
-	if key == "" {
-		return nil, nil
-	}
-	var saved []byte
-	err := p.db.QueryRowContext(ctx, `SELECT result FROM audio_chunk_checkpoints WHERE audio_id=$1 AND content_hash=$2`, audioID, key).Scan(&saved)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, &checkpointError{err}
-	}
-	result, ok := audio.DecodeCheckpoint(saved, fingerprint, contentHash)
-	if !ok {
-		log.Printf("♻️  Audio job %s has a saved chunk it cannot verify; transcribing it again", audioID)
-		return nil, nil
-	}
-	return result, nil
-}
-
 // pieceGaps decides which wordless pieces count as gaps in the transcript.
 //
 // Every recording has pauses of a few seconds. The 60-second chunks only ever
@@ -2486,6 +2463,19 @@ func (p *Pool) transcribePieces(
 	sendCtx, stopSending := context.WithCancel(chunkCtx)
 	defer stopSending()
 
+	// Finished work from earlier attempts, and from this one once it is saved.
+	var saved *savedPieces
+	var loadTime time.Duration
+	if p.db != nil {
+		started := time.Now()
+		var err error
+		saved, err = p.loadSavedPieces(chunkCtx, audioID, fingerprint)
+		loadTime = time.Since(started)
+		if err != nil {
+			return nil, chunkTimingStats{checkpointDuration: loadTime, checkpointObserved: true}, err
+		}
+	}
+
 	cutter, err := audio.NewCutter(chunkCtx, pieces)
 	if err != nil {
 		return nil, chunkTimingStats{}, err
@@ -2495,12 +2485,14 @@ func (p *Pool) transcribePieces(
 	results := make([]chunkTranscription, len(pieces))
 	indexes := make(chan int)
 	var completed atomic.Int64
+	var reported atomic.Int64 // The last percentage written.
 	var providerNanos atomic.Int64
 	var checkpointNanos atomic.Int64
 	var providerCalls atomic.Int64
 	var checkpointHits atomic.Int64
 	var checkpointWrites atomic.Int64
 	var checkpointObserved atomic.Bool
+	checkpointNanos.Store(loadTime.Nanoseconds())
 	var wg sync.WaitGroup
 
 	hashes := make([]string, len(pieces))
@@ -2512,16 +2504,43 @@ func (p *Pool) transcribePieces(
 			providerNanos.Add(d.Nanoseconds())
 		})
 	}
-	// save keeps a finished answer for a retry.
+	// write saves a result, or only the progress when key is "". It uses ctx and
+	// not chunkCtx: a sibling may have stopped new requests while this paid
+	// result was in flight. Keep it for retry. The job context and lease still
+	// enforce revocation.
+	write := func(key string, encoded []byte) error {
+		progress := 40 + completed.Load()*50/int64(len(pieces))
+		if key == "" && progress <= reported.Load() {
+			return nil
+		}
+		err := p.db.SaveAudioPieceWithLease(ctx, lease, audioID, int(progress), key, encoded)
+		switch {
+		case err == nil:
+			reported.Store(progress)
+		case isLeaseLostError(err):
+		case key == "":
+			// As in audioProgress, a reporting error must not repeat paid work.
+			log.Printf("Audio progress update failed during transcribing: %v", err)
+			return nil
+		default:
+			return &checkpointError{err}
+		}
+		return err
+	}
+	// save keeps a finished answer for a retry. A worker waits for it, so it
+	// never pays for another piece while this one could still be lost.
 	save := func(index int, result *audio.TranscriptionResult) error {
+		if p.db == nil {
+			return nil
+		}
 		// An incomplete fingerprint has no key, and an unexpected model
 		// has no proof. Either way, saving the chunk would leave a row
 		// that could never be reused. An answer with a problem is not
 		// finished work: if it were saved, no later retry could send
 		// that piece again.
 		key := fingerprint.CheckpointKey(hashes[index])
-		if p.db == nil || key == "" || !fingerprint.AcceptsModel(result.Model) || pieces[index].Problem(result) != "" {
-			return nil
+		if key == "" || !fingerprint.AcceptsModel(result.Model) || pieces[index].Problem(result) != "" {
+			return write("", nil)
 		}
 		started := time.Now()
 		defer func() {
@@ -2532,16 +2551,12 @@ func (p *Pool) transcribePieces(
 		if err != nil {
 			return &checkpointError{err}
 		}
-		// A sibling may have stopped new requests while this successful
-		// result was in flight. Keep it for retry. The job context and
-		// lease still enforce revocation.
-		err = p.db.SaveAudioChunkCheckpointWithLease(ctx, lease, audioID, key, encoded)
-		if err == nil {
-			checkpointWrites.Add(1)
-		} else if !isLeaseLostError(err) {
-			err = &checkpointError{err}
+		if err := write(key, encoded); err != nil {
+			return err
 		}
-		return err
+		checkpointWrites.Add(1)
+		saved.add(hashes[index], result)
+		return nil
 	}
 	// place cleans an answer and puts it on the recording's timeline.
 	place := func(index int, result *audio.TranscriptionResult) chunkTranscription {
@@ -2593,17 +2608,20 @@ func (p *Pool) transcribePieces(
 				}
 				hashes[index] = hash
 				if p.db != nil {
-					result, err = p.loadChunkCheckpoint(chunkCtx, audioID, hash, fingerprint)
-					if result != nil {
+					if result = saved.get(hash); result != nil {
 						checkpointHits.Add(1)
 					}
 					checkpointObserved.Store(true)
 				}
 				checkpointNanos.Add(time.Since(checkpointStart).Nanoseconds())
-				if result == nil && err == nil {
+				if result == nil {
 					if result, err = send(chunkCtx, pieces[index]); err == nil {
+						completed.Add(1)
 						err = save(index, result)
 					}
+				} else {
+					completed.Add(1)
+					err = write("", nil)
 				}
 				pieces[index].Discard()
 				if err != nil {
@@ -2620,15 +2638,6 @@ func (p *Pool) transcribePieces(
 				results[index] = place(index, result)
 				if results[index].Omitted == nil || results[index].Text == "" {
 					answers[index] = result
-				}
-				done := completed.Add(1)
-				progress := 40 + int(float64(done)/float64(len(pieces))*50)
-				if p.db != nil {
-					if err := p.audioProgress(chunkCtx, lease, audioID, "transcribing", progress); err != nil {
-						results[index] = chunkTranscription{Index: index, Err: err}
-						cancel()
-						continue
-					}
 				}
 			}
 		}()

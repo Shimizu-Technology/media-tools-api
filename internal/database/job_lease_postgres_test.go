@@ -54,7 +54,7 @@ func TestAudioLeaseExpiryReclaimAndSamePoolFencing(t *testing.T) {
 		t.Fatalf("StartAudioTranscription = (%d, %t), want (1, true)", retryCount, started)
 	}
 	must(db.UpdateAudioProcessingWithLease(ctx, lease1, id, "transcoding", 30))
-	must(db.SaveAudioChunkCheckpointWithLease(ctx, lease1, id, "chunk-hash-1", []byte(`{"text":"hello"}`)))
+	must(db.SaveAudioPieceWithLease(ctx, lease1, id, 50, "chunk-hash-1", []byte(`{"text":"hello"}`)))
 
 	// Expire lease 1 (simulating stall or shutdown release).
 	must(db.ExpireBackgroundJobLeaseWithLease(ctx, lease1))
@@ -66,7 +66,7 @@ func TestAudioLeaseExpiryReclaimAndSamePoolFencing(t *testing.T) {
 	if err := db.UpdateAudioProcessingWithLease(ctx, lease1, id, "transcribing", 70); !errors.Is(err, ErrJobLeaseLost) {
 		t.Fatalf("expired progress err = %v, want ErrJobLeaseLost", err)
 	}
-	if err := db.SaveAudioChunkCheckpointWithLease(ctx, lease1, id, "chunk-hash-2", []byte(`{"text":"stale"}`)); !errors.Is(err, ErrJobLeaseLost) {
+	if err := db.SaveAudioPieceWithLease(ctx, lease1, id, 50, "chunk-hash-2", []byte(`{"text":"stale"}`)); !errors.Is(err, ErrJobLeaseLost) {
 		t.Fatalf("expired checkpoint err = %v, want ErrJobLeaseLost", err)
 	}
 	if err := db.RequeueBackgroundJobWithLease(ctx, lease1, "late retry", time.Second, false); !errors.Is(err, ErrJobLeaseLost) {
@@ -614,4 +614,139 @@ func TestDeleteWaitsForConcurrentAudioPublication(t *testing.T) {
 	if count != 0 {
 		t.Fatalf("%d active derivatives survived delete", count)
 	}
+}
+
+// pieceFixture gives a running job a lease of two seconds, and saves for it.
+func pieceFixture(t *testing.T, db *DB) (lease JobLease, id string, save func(key string, progress int) error) {
+	t.Helper()
+	ctx := t.Context()
+	id = uuid.NewString()
+	if _, err := db.ExecContext(ctx, `INSERT INTO audio_transcriptions(id,filename,original_name,status) VALUES($1,'s.mp3','s.mp3','pending')`, id); err != nil {
+		t.Fatal(err)
+	}
+	cleanupLeaseFixture(t, db, `DELETE FROM audio_transcriptions WHERE id = $1`, id)
+	cleanupLeaseFixture(t, db, `DELETE FROM background_jobs WHERE resource_id = $1`, id)
+	lease.Owner = "worker/a"
+	if err := db.QueryRowContext(ctx, `
+		UPDATE background_jobs SET status='running', attempts=1, locked_by=$2, lease_expires_at=clock_timestamp()+INTERVAL '2 seconds'
+		WHERE resource_id=$1 RETURNING id, lease_token`, id, lease.Owner).Scan(&lease.JobID, &lease.Token); err != nil {
+		t.Fatal(err)
+	}
+	save = func(key string, progress int) error {
+		return db.SaveAudioPieceWithLease(ctx, lease, id, progress, key, []byte(`{}`))
+	}
+	if err := save("in time", 50); err != nil {
+		t.Fatal(err)
+	}
+	return lease, id, save
+}
+
+func checkPieces(t *testing.T, db *DB, id string, wantSaved, wantProgress int) {
+	t.Helper()
+	var saved, progress int
+	if err := db.QueryRowContext(t.Context(), `
+		SELECT (SELECT count(*) FROM audio_chunk_checkpoints WHERE audio_id=$1), processing_progress
+		FROM audio_transcriptions WHERE id=$1`, id).Scan(&saved, &progress); err != nil {
+		t.Fatal(err)
+	}
+	if saved != wantSaved || progress != wantProgress {
+		t.Fatalf("saved=%d progress=%d, want %d and %d", saved, progress, wantSaved, wantProgress)
+	}
+}
+
+// A save that waits for the job lock can outlive its lease without anyone else
+// touching the row. It must see that, and write neither result nor progress,
+// also when it had nothing new to write.
+func TestSaveAudioPieceRejectsALeaseThatExpiredWhileItWaited(t *testing.T) {
+	db := openPostgresIntegrationDB(t)
+	lease, id, save := pieceFixture(t, db)
+	tx, err := db.BeginTxx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`SELECT 1 FROM background_jobs WHERE id=$1 FOR UPDATE`, lease.JobID); err != nil {
+		t.Fatal(err)
+	}
+	results := make(chan error, 3)
+	go func() { results <- save("too late", 60) }()
+	go func() { results <- save("", 60) }()
+	go func() { results <- save("", 49) }()
+	if _, err := tx.Exec(`SELECT pg_sleep(2.2)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if err := <-results; !errors.Is(err, ErrJobLeaseLost) {
+			t.Errorf("late save = %v, want ErrJobLeaseLost", err)
+		}
+	}
+	checkPieces(t, db, id, 1, 50)
+}
+
+// A renewal that started in time can commit after the old deadline. A save that
+// arrives in between still owns the job, and has to wait for the renewal.
+func TestSaveAudioPieceWaitsForALeaseRenewal(t *testing.T) {
+	db := openPostgresIntegrationDB(t)
+	lease, id, save := pieceFixture(t, db)
+	tx, err := db.BeginTxx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE background_jobs SET lease_expires_at=clock_timestamp()+INTERVAL '1 minute' WHERE id=$1`, lease.JobID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`SELECT pg_sleep(2.2)`); err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() { result <- save("after the old deadline", 60) }()
+	select {
+	case err := <-result:
+		t.Fatalf("save = %v before the renewal committed", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	checkPieces(t, db, id, 2, 60)
+}
+
+// Someone can change the item, for example its title, while a piece is saved.
+// The paid result does not wait for that. Only the progress is skipped.
+func TestSaveAudioPieceDoesNotWaitForTheItem(t *testing.T) {
+	db := openPostgresIntegrationDB(t)
+	_, id, save := pieceFixture(t, db)
+	tx, err := db.BeginTxx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE audio_transcriptions SET original_name='New title' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() { result <- save("during an edit", 60) }()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the save waited for the edit")
+	}
+	checkPieces(t, db, id, 2, 50)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := save("", 70); err != nil {
+		t.Fatal(err)
+	}
+	checkPieces(t, db, id, 2, 70)
 }

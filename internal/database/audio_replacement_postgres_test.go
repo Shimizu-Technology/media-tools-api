@@ -128,7 +128,7 @@ func runAudioReplacementCoverageSuite(t *testing.T, db *DB) {
 
 		// Start retry and verify prior transcript, summary, segments, and chat remain readable in-flight.
 		lease2 := startRetry(audioID, "v2-partial")
-		must(db.SaveAudioChunkCheckpointWithLease(ctx, lease2, audioID, "chunk-bad", []byte(`{"text":"partial"}`)))
+		must(db.SaveAudioPieceWithLease(ctx, lease2, audioID, 50, "chunk-bad", []byte(`{"text":"partial"}`)))
 
 		inFlight, err := db.GetAudioTranscriptionForActor(ctx, audioID, &userID, nil)
 		must(err)
