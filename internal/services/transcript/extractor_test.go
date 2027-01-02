@@ -499,6 +499,9 @@ func TestBuildBaseArgs_IncludesCookiesAndProxy(t *testing.T) {
 	if !strings.Contains(joined, "--proxy http://user:pass@proxy.example.com:8080") {
 		t.Fatalf("expected --proxy arg, got: %v", args)
 	}
+	if strings.Contains(joined, "player_client") {
+		t.Fatalf("yt-dlp chooses the YouTube client itself, got: %v", args)
+	}
 }
 
 type fakeVideoSpeech struct {

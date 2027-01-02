@@ -19,9 +19,15 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
     ./cmd/server/
 
 # ── Stage 3: Minimal runtime image ──
-FROM alpine:3.19
+FROM alpine:3.22
+# YouTube changes often, and then an old yt-dlp can no longer download. Keep the
+# version pinned and raise it: an unpinned line stays cached at whatever version
+# was current when the layer was built. "default" includes the scripts that solve
+# YouTube's challenges. They need Node.js 22, so the last line checks that.
 RUN apk add --no-cache ca-certificates python3 py3-pip ffmpeg curl nodejs && \
-    pip3 install --break-system-packages --upgrade yt-dlp
+    pip3 install --no-cache-dir --break-system-packages "yt-dlp[default]==2026.12.12" && \
+    yt-dlp --version && ffmpeg -version | head -1 && \
+    node -e 'if (parseInt(process.versions.node) < 22) process.exit(1)'
 WORKDIR /app
 COPY --from=builder /app/server .
 COPY --from=builder /app/migrations ./migrations

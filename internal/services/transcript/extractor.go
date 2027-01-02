@@ -128,10 +128,9 @@ func (e *YtDlpExtractor) buildBaseArgs() []string {
 	}
 	if e.proxyURL != "" {
 		args = append(args, "--proxy", e.proxyURL)
-		// Use android_vr client - doesn't require PO Token (unlike ios/web/mweb)
-		// See: https://github.com/yt-dlp/yt-dlp/wiki/PO-Token-Guide
-		args = append(args, "--extractor-args", "youtube:player_client=android_vr")
 	}
+	// We do not choose a YouTube client. yt-dlp knows which ones work today. We used
+	// to force android_vr, until YouTube refused its downloads (403).
 	return args
 }
 
