@@ -190,10 +190,14 @@ final class MediaToolsService {
         return item
     }
 
-    func retryAudioItem(_ id: String) async throws -> AudioTranscription {
+    func retryAudioItem(
+        _ id: String,
+        expectedOwnerID: String? = nil
+    ) async throws -> AudioTranscription {
         let item: AudioTranscription = try await api.post(
             "/audio/transcriptions/\(id)/retry",
-            body: EmptyResponse()
+            body: EmptyResponse(),
+            expectedOwnerID: expectedOwnerID
         )
         upsertAudioItem(item)
         noteLibraryChanged()

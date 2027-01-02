@@ -15,6 +15,10 @@ protocol RecordingUploadServicing: AnyObject {
         _ id: String,
         expectedOwnerID: String?
     ) async throws -> AudioTranscription
+    func retryAudioItem(
+        _ id: String,
+        expectedOwnerID: String?
+    ) async throws -> AudioTranscription
     func uploadAudio(
         fileURL: URL,
         filename: String,
@@ -232,8 +236,72 @@ final class RecordingUploadCoordinator: BackgroundUploadEventReceiving {
               let current = recorder.recording(withID: recording.id),
               !current.isUploadInProgress
         else { return }
-        queue(current)
         Haptics.light()
+        if current.state == .uploadFailed, let remoteID = current.remoteTranscriptionID {
+            await retryOnServer(recordingID: current.id, remoteID: remoteID)
+        } else {
+            queue(current)
+        }
+    }
+
+    /// The server already has this recording, and only its transcription failed.
+    /// Sending the file again would add a second item beside the failed one, so the
+    /// server starts over from its own copy. The file goes out again only when the
+    /// server says the item or its audio is gone.
+    private func retryOnServer(recordingID: UUID, remoteID: String) async {
+        guard uploadTasks[recordingID] == nil,
+              let ownerID = recorder.recording(withID: recordingID)?.ownerID,
+              isActiveOwner(recordingID: recordingID, expectedOwnerID: ownerID)
+        else { return }
+        let lease = beginBackgroundTime("retry-\(recordingID.uuidString)")
+        let task = Task { [weak self] in
+            defer { lease.end() }
+            guard let self else { return }
+            var sendsAgain = false
+            defer {
+                self.uploadTasks[recordingID] = nil
+                if sendsAgain, let recording = self.recorder.recording(withID: recordingID) {
+                    self.queue(recording)
+                }
+            }
+            do {
+                // It may have been retried from the Library since, and finished there.
+                var item = try await self.service.getAudioItem(remoteID, expectedOwnerID: ownerID)
+                if item.status == "failed", item.isRetryable, self.mayContinueRetry(recordingID, ownerID) {
+                    do {
+                        item = try await self.service.retryAudioItem(remoteID, expectedOwnerID: ownerID)
+                    } catch APIError.httpError(409, _, _) {
+                        item = try await self.service.getAudioItem(remoteID, expectedOwnerID: ownerID)
+                    }
+                }
+                guard self.mayContinueRetry(recordingID, ownerID) else { return }
+                self.follow(item: item, recordingID: recordingID)
+                self.statusMessage = "Transcription is processing."
+            } catch {
+                guard self.mayContinueRetry(recordingID, ownerID) else { return }
+                if Self.saysServerCopyIsGone(error) {
+                    sendsAgain = true
+                } else {
+                    // Still a failed transcription, and the next tap asks the server again.
+                    self.recorder.markUploadFailed(recordingID, message: error.localizedDescription)
+                    self.statusMessage = error.localizedDescription
+                }
+            }
+        }
+        uploadTasks[recordingID] = task
+        await task.value
+    }
+
+    private func mayContinueRetry(_ recordingID: UUID, _ ownerID: String) -> Bool {
+        !Task.isCancelled
+            && recorder.recording(withID: recordingID)?.state == .uploadFailed
+            && isActiveOwner(recordingID: recordingID, expectedOwnerID: ownerID)
+            && aiProcessingConsent.hasConsent(ownerID: ownerID)
+    }
+
+    /// The saved recording behind a server item, while this iPhone still has it.
+    func savedRecording(forItem id: String) -> LocalRecording? {
+        recorder.availableRecordings.first { $0.remoteTranscriptionID == id && $0.state == .uploadFailed }
     }
 
     /// Sends every finished recording that was saved with automatic transcription
@@ -1140,12 +1208,18 @@ final class RecordingUploadCoordinator: BackgroundUploadEventReceiving {
 
     private func accept(item: AudioTranscription, recordingID: UUID, ownerID: String) {
         guard isActiveOwner(recordingID: recordingID, expectedOwnerID: ownerID) else { return }
+        follow(item: item, recordingID: recordingID)
+        statusMessage = "Upload complete. Transcription is processing."
+        NotificationService.notifyAudioUploadAccepted(title: item.displayTitle, itemId: item.id)
+    }
+
+    /// The server has the recording. Watches its item until the transcript is ready.
+    private func follow(item: AudioTranscription, recordingID: UUID) {
         recorder.markServerAccepted(recordingID, transcriptionID: item.id)
         forgetFailures(recordingID)
         retryTasks[recordingID]?.cancel()
         retryTasks[recordingID] = nil
         latestItem = item
-        statusMessage = "Upload complete. Transcription is processing."
         let watch = TranscriptionWatch(
             id: item.id,
             title: item.displayTitle,
@@ -1155,7 +1229,6 @@ final class RecordingUploadCoordinator: BackgroundUploadEventReceiving {
         )
         addWatch(watch)
         startWatching(watch)
-        NotificationService.notifyAudioUploadAccepted(title: item.displayTitle, itemId: item.id)
     }
 
     private func addWatch(_ watch: TranscriptionWatch) {
@@ -1424,6 +1497,11 @@ final class RecordingUploadCoordinator: BackgroundUploadEventReceiving {
     private static func saysFileIsNotStored(_ error: Error) -> Bool {
         guard case APIError.httpError(_, let code?, _) = error else { return false }
         return code == "upload_not_found" || code == "forbidden"
+    }
+
+    private static func saysServerCopyIsGone(_ error: Error) -> Bool {
+        guard case APIError.httpError(_, let code?, _) = error else { return false }
+        return code == "not_found" || code == "storage_unavailable"
     }
 
     /// Older servers answer this for a missing file too, so it must not repeat forever.

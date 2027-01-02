@@ -847,6 +847,13 @@ struct RecordView: View {
     }
 
     private func retryTranscription(id: String) async {
+        // This iPhone still has the recording, so its row has to follow the retry too.
+        if let recording = uploader.savedRecording(forItem: id) {
+            isUploading = true
+            defer { isUploading = false }
+            await queueForAIProcessing(recording)
+            return
+        }
         guard await aiProcessingConsent.requestPermission() else { return }
         isUploading = true
         defer { isUploading = false }
@@ -936,7 +943,7 @@ struct RecordView: View {
         case .invalid:
             return "Needs Recovery"
         case .uploadFailed:
-            return "Retry Upload"
+            return recording.remoteTranscriptionID == nil ? "Retry Upload" : "Retry Transcription"
         default:
             return "Transcribe"
         }
