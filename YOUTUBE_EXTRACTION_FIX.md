@@ -6,7 +6,8 @@
 > **January 2027:** YouTube now refuses downloads (403) from the `android_vr`
 > client that this guide recommends, also with the newest yt-dlp. We no longer
 > choose a client, and the Dockerfile pins yt-dlp. When videos without captions
-> fail again, raise that version first. The proxy is still needed. The rest of
+> fail again, raise that version first. yt-dlp runs without JavaScript, because
+> Node.js needs too much memory for our server. The proxy is still needed. The rest of
 > this page describes February 2026.
 
 This document explains how to fix YouTube extraction issues on cloud hosting platforms like Render, Railway, AWS, etc.

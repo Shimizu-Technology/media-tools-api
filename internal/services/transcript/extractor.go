@@ -84,15 +84,15 @@ type YtDlpExtractor struct {
 	proxyURL    string             // Optional: residential proxy for YouTube
 	cookiesFile string             // Optional: Netscape cookies.txt for login-required sites
 	whisper     WhisperTranscriber // Optional: fallback to Whisper if subtitles fail
-	jsSolver    bool               // Whether this yt-dlp build supports the JS challenge flags
+	noJS        bool               // Whether this yt-dlp can be told not to use JavaScript
 }
 
 // NewExtractor creates a new yt-dlp based extractor.
 // Go Pattern: Constructor functions are named New<Type> or New<Package>.
 func NewExtractor(ytDlpPath string) *YtDlpExtractor {
 	help, err := exec.Command(ytDlpPath, "--help").Output()
-	jsSolver := err == nil && bytes.Contains(help, []byte("--js-runtimes")) && bytes.Contains(help, []byte("--remote-components"))
-	return &YtDlpExtractor{ytDlpPath: ytDlpPath, jsSolver: jsSolver}
+	noJS := err == nil && bytes.Contains(help, []byte("--no-js-runtimes"))
+	return &YtDlpExtractor{ytDlpPath: ytDlpPath, noJS: noJS}
 }
 
 // SetProxy configures a proxy for yt-dlp requests.
@@ -117,11 +117,11 @@ func (e *YtDlpExtractor) SetWhisperFallback(w WhisperTranscriber) {
 // buildBaseArgs returns the common yt-dlp arguments including proxy if configured.
 func (e *YtDlpExtractor) buildBaseArgs() []string {
 	var args []string
-	if e.jsSolver {
-		args = append(args,
-			"--js-runtimes", "node",
-			"--remote-components", "ejs:github",
-		)
+	if e.noJS {
+		// Solving YouTube's challenges takes Node.js about 330 MB for each video.
+		// The server has 512 MB, and two videos at once ended it. Without JavaScript,
+		// yt-dlp picks a YouTube client that has no challenges, and needs about 100 MB.
+		args = append(args, "--no-js-runtimes")
 	}
 	if e.cookiesFile != "" {
 		args = append(args, "--cookies", e.cookiesFile)

@@ -502,6 +502,14 @@ func TestBuildBaseArgs_IncludesCookiesAndProxy(t *testing.T) {
 	if strings.Contains(joined, "player_client") {
 		t.Fatalf("yt-dlp chooses the YouTube client itself, got: %v", args)
 	}
+	if strings.Contains(joined, "js-runtimes") {
+		t.Fatalf("a yt-dlp that does not know the flag would fail, got: %v", args)
+	}
+	// Node.js for two videos at once needs more memory than the server has.
+	e.noJS = true
+	if joined = strings.Join(e.buildBaseArgs(), " "); !strings.Contains(joined, "--no-js-runtimes") {
+		t.Fatalf("expected no JavaScript, got: %v", joined)
+	}
 }
 
 type fakeVideoSpeech struct {
