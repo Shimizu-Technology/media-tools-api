@@ -121,12 +121,22 @@ func (f Fingerprint) Complete() bool {
 // directions. Older workers look rows up by the bare content hash, so they can
 // neither hand us a result of unknown origin nor pick up one of ours.
 func (f Fingerprint) CheckpointKey(contentHash string) string {
-	if !f.Complete() || contentHash == "" {
+	prefix := f.CheckpointPrefix()
+	if prefix == "" || contentHash == "" {
+		return ""
+	}
+	return prefix + contentHash
+}
+
+// CheckpointPrefix starts the key of every chunk saved with this fingerprint.
+// It is "" when the fingerprint is incomplete.
+func (f Fingerprint) CheckpointPrefix() string {
+	if !f.Complete() {
 		return ""
 	}
 	// Marshaling strings and ints cannot fail.
 	encoded, _ := json.Marshal(f)
-	return fmt.Sprintf("speech-v%d:%x:%s", f.Version, sha256.Sum256(encoded), contentHash)
+	return fmt.Sprintf("speech-v%d:%x:", f.Version, sha256.Sum256(encoded))
 }
 
 // checkpoint is the JSON stored in audio_chunk_checkpoints.result. Result stays

@@ -54,7 +54,7 @@ func TestAudioLeaseExpiryReclaimAndSamePoolFencing(t *testing.T) {
 		t.Fatalf("StartAudioTranscription = (%d, %t), want (1, true)", retryCount, started)
 	}
 	must(db.UpdateAudioProcessingWithLease(ctx, lease1, id, "transcoding", 30))
-	must(db.SaveAudioChunkCheckpointWithLease(ctx, lease1, id, "chunk-hash-1", []byte(`{"text":"hello"}`)))
+	must(db.SaveAudioPieceWithLease(ctx, lease1, id, 50, "chunk-hash-1", []byte(`{"text":"hello"}`)))
 
 	// Expire lease 1 (simulating stall or shutdown release).
 	must(db.ExpireBackgroundJobLeaseWithLease(ctx, lease1))
@@ -66,7 +66,7 @@ func TestAudioLeaseExpiryReclaimAndSamePoolFencing(t *testing.T) {
 	if err := db.UpdateAudioProcessingWithLease(ctx, lease1, id, "transcribing", 70); !errors.Is(err, ErrJobLeaseLost) {
 		t.Fatalf("expired progress err = %v, want ErrJobLeaseLost", err)
 	}
-	if err := db.SaveAudioChunkCheckpointWithLease(ctx, lease1, id, "chunk-hash-2", []byte(`{"text":"stale"}`)); !errors.Is(err, ErrJobLeaseLost) {
+	if err := db.SaveAudioPieceWithLease(ctx, lease1, id, 50, "chunk-hash-2", []byte(`{"text":"stale"}`)); !errors.Is(err, ErrJobLeaseLost) {
 		t.Fatalf("expired checkpoint err = %v, want ErrJobLeaseLost", err)
 	}
 	if err := db.RequeueBackgroundJobWithLease(ctx, lease1, "late retry", time.Second, false); !errors.Is(err, ErrJobLeaseLost) {
@@ -613,5 +613,58 @@ func TestDeleteWaitsForConcurrentAudioPublication(t *testing.T) {
 	}
 	if count != 0 {
 		t.Fatalf("%d active derivatives survived delete", count)
+	}
+}
+
+// A save that waits for the job lock can outlive its lease without anyone else
+// touching the row. It must see that, and write neither result nor progress.
+func TestSaveAudioPieceRejectsALeaseThatExpiredWhileItWaited(t *testing.T) {
+	db := openPostgresIntegrationDB(t)
+	ctx := context.Background()
+	id := uuid.NewString()
+	if _, err := db.ExecContext(ctx, `INSERT INTO audio_transcriptions(id,filename,original_name,status) VALUES($1,'s.mp3','s.mp3','pending')`, id); err != nil {
+		t.Fatal(err)
+	}
+	cleanupLeaseFixture(t, db, `DELETE FROM audio_transcriptions WHERE id = $1`, id)
+	cleanupLeaseFixture(t, db, `DELETE FROM background_jobs WHERE resource_id = $1`, id)
+	lease := JobLease{Owner: "worker/a"}
+	if err := db.QueryRowContext(ctx, `
+		UPDATE background_jobs SET status='running', attempts=1, locked_by=$2, lease_expires_at=clock_timestamp()+INTERVAL '2 seconds'
+		WHERE resource_id=$1 RETURNING id, lease_token`, id, lease.Owner).Scan(&lease.JobID, &lease.Token); err != nil {
+		t.Fatal(err)
+	}
+	save := func(key string, progress int) error {
+		return db.SaveAudioPieceWithLease(ctx, lease, id, progress, key, []byte(`{}`))
+	}
+	if err := save("in time", 50); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `SELECT 1 FROM background_jobs WHERE id=$1 FOR UPDATE`, lease.JobID); err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() { result <- save("too late", 60) }()
+	if _, err := tx.ExecContext(ctx, `SELECT pg_sleep(2.2)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; !errors.Is(err, ErrJobLeaseLost) {
+		t.Fatalf("late save = %v, want ErrJobLeaseLost", err)
+	}
+	var saved, progress int
+	if err := db.QueryRowContext(ctx, `
+		SELECT (SELECT count(*) FROM audio_chunk_checkpoints WHERE audio_id=$1), processing_progress
+		FROM audio_transcriptions WHERE id=$1`, id).Scan(&saved, &progress); err != nil {
+		t.Fatal(err)
+	}
+	if saved != 1 || progress != 50 {
+		t.Fatalf("saved=%d progress=%d, want only the save that was in time", saved, progress)
 	}
 }

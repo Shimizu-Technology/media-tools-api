@@ -185,48 +185,74 @@ func (db *DB) UpdateAudioProcessingWithLease(ctx context.Context, lease JobLease
 	return tx.Commit()
 }
 
-// SaveAudioChunkCheckpointWithLease persists a chunk checkpoint only while the
-// caller owns the live lease and the audio item is still active. The key covers
-// the chunk's audio and how it was transcribed. A caller saves only after
-// rejecting whatever the key held, so the new result replaces it.
-func (db *DB) SaveAudioChunkCheckpointWithLease(
+// SaveAudioPieceWithLease saves one finished piece under its checkpoint key,
+// together with the job's transcribing progress. It writes both or, when the
+// caller no longer owns the lease or the audio item is no longer active,
+// neither. A caller saves only after rejecting whatever the key held, so the
+// new result replaces it. An empty key updates only the progress. Progress
+// never goes back, in whatever order parallel pieces arrive.
+//
+// One statement is one round trip, and its own transaction. The job row is
+// locked only while the database runs it, never while we wait on the network,
+// so neither other pieces nor lease renewal queue behind a distant server.
+//
+// Each step reads from the one before, which fixes the order:
+//   - lease takes the job lock first, as lockJobLeaseTx does, and presents the
+//     token to the fencing triggers. After waiting for the lock, PostgreSQL
+//     checks a changed row again, so a takeover leaves no row here.
+//   - progress and saved write only if lease returned a row. The checkpoint
+//     trigger checks the token and the database clock again, after any wait.
+func (db *DB) SaveAudioPieceWithLease(
 	ctx context.Context,
 	lease JobLease,
-	audioID, checkpointKey string,
+	audioID string,
+	progress int,
+	checkpointKey string,
 	encoded []byte,
 ) error {
-	tx, err := db.BeginTxx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin audio checkpoint save: %w", err)
+	if lease.JobID == "" || lease.Owner == "" || lease.Token == "" {
+		return ErrJobLeaseLost
 	}
-	defer tx.Rollback()
-
-	if _, err := lockJobLeaseTx(ctx, tx, lease, "audio_transcription", audioID); err != nil {
-		return err
+	if checkpointKey == "" {
+		encoded = []byte("null") // Not saved, but it still has to be JSON.
 	}
 	var active bool
-	if err := tx.GetContext(ctx, &active, `
-		SELECT EXISTS(
-			SELECT 1 FROM audio_transcriptions
-			WHERE id = $1 AND status IN ('pending', 'processing')
-		)`, audioID); err != nil {
-		return fmt.Errorf("check active audio for checkpoint: %w", err)
+	err := db.GetContext(ctx, &active, `
+		WITH lease AS MATERIALIZED (
+			SELECT set_config('app.job_lease_token', lease_token::text, true) AS token
+			FROM background_jobs
+			WHERE id = $1
+			  AND job_type = 'audio_transcription'
+			  AND resource_id = $2
+			  AND status = 'running'
+			  AND locked_by = $3
+			  AND lease_token = $4::uuid
+			  AND lease_expires_at > clock_timestamp()
+			FOR UPDATE
+		), progress AS (
+			UPDATE audio_transcriptions
+			SET processing_stage = 'transcribing',
+				processing_progress = GREATEST(processing_progress, $5)
+			FROM lease
+			WHERE audio_transcriptions.id = $2
+			  AND status IN ('pending', 'processing')
+			  AND lease.token <> ''
+			RETURNING audio_transcriptions.id
+		), saved AS (
+			INSERT INTO audio_chunk_checkpoints (audio_id, content_hash, result)
+			SELECT id, $6::text, $7::jsonb FROM progress WHERE $6::text <> ''
+			ON CONFLICT (audio_id, content_hash) DO UPDATE SET result = EXCLUDED.result
+		)
+		SELECT EXISTS (SELECT 1 FROM progress)`,
+		lease.JobID, audioID, lease.Owner, lease.Token, progress, checkpointKey, string(encoded),
+	)
+	if err != nil {
+		return fmt.Errorf("save audio piece: %w", failureWriteError(err))
 	}
 	if !active {
 		return ErrJobLeaseLost
 	}
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO audio_chunk_checkpoints (audio_id, content_hash, result)
-		VALUES ($1, $2, $3::jsonb)
-		ON CONFLICT (audio_id, content_hash) DO UPDATE SET result = EXCLUDED.result`,
-		audioID, checkpointKey, string(encoded),
-	); err != nil {
-		return fmt.Errorf("save audio chunk checkpoint: %w", err)
-	}
-	if err := verifyJobLeaseActiveTx(ctx, tx, lease); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return nil
 }
 
 // AudioCompletionOutcome distinguishes an accepted publication from a coverage

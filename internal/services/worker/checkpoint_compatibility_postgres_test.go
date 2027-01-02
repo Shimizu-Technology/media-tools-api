@@ -301,7 +301,7 @@ func TestOlderWorkerCheckpointIsRedoneAndLeftAlone(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := db.SaveAudioChunkCheckpointWithLease(ctx, lease, id, key, []byte(body)); err != nil {
+		if err := db.SaveAudioPieceWithLease(ctx, lease, id, 50, key, []byte(body)); err != nil {
 			t.Fatal(err)
 		}
 		if err := db.ExpireBackgroundJobLeaseWithLease(ctx, lease); err != nil {

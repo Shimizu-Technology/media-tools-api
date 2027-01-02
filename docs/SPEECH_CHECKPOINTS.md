@@ -3,6 +3,23 @@
 Long recordings are transcribed in chunks. Each finished chunk is saved in
 `audio_chunk_checkpoints`, so a restart or retry pays only for what is missing.
 
+## When a chunk is saved
+
+The database can be far from the server, about 90 ms for each round trip. With
+pieces of a few seconds, that delay decides how fast a recording finishes.
+
+- At the start of an attempt, one query reads all saved chunks that match.
+- Each answer is saved with the job's progress in one SQL statement
+  (`SaveAudioPieceWithLease`). That is one round trip and its own transaction.
+  The job row is locked only while the database runs it, so parallel chunks and
+  lease renewal do not wait for each other's network delay. Do not split it into
+  several statements.
+- The statement checks the lease after it has the lock, and the triggers check it
+  again when a chunk is written. A worker that lost the job writes nothing.
+- A worker sends its next chunk only after its last answer is saved. If another
+  chunk fails or the credits run out, answers already on their way are still
+  saved.
+
 ## When a saved chunk is reused
 
 A saved result is reused only when everything that produced it matches the
