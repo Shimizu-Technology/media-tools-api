@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -29,8 +30,10 @@ const uploadFixtureSize = 1234
 type uploadFixture struct {
 	db *database.DB
 	// head answers every check of a stored file.
-	head  func() (*http.Response, error)
-	actor string
+	head func() (*http.Response, error)
+	// headRequest, when set, sees each of those checks.
+	headRequest func(*http.Request)
+	actor       string
 }
 
 func headStatus(status int) func() (*http.Response, error) {
@@ -72,6 +75,9 @@ func newUploadFixture(t *testing.T) (*uploadFixture, func(path string, body any,
 		if r.Method != http.MethodHead {
 			return nil, fmt.Errorf("unexpected %s to storage", r.Method)
 		}
+		if f.headRequest != nil {
+			f.headRequest(r)
+		}
 		return f.head()
 	})
 	t.Cleanup(func() { http.DefaultTransport = original })
@@ -85,6 +91,7 @@ func newUploadFixture(t *testing.T) (*uploadFixture, func(path string, body any,
 	router.Use(func(c *gin.Context) { c.Set("api_key", &models.APIKey{ID: f.actor}) })
 	router.POST("/presign", h.PresignAudioUpload)
 	router.POST("/complete", h.CompleteAudioUpload)
+	router.POST("/retry/:id", h.RetryAudioTranscription)
 	post := func(path string, body any, wantStatus int, out any) {
 		t.Helper()
 		encoded, _ := json.Marshal(body)
@@ -195,4 +202,59 @@ func TestAnExpiredUploadStillReturnsTheItemItMade(t *testing.T) {
 	post("/complete", completionOf(unused.ObjectKey), http.StatusForbidden, &refused)
 	f.actor = newActor()
 	post("/complete", completionOf(used.ObjectKey), http.StatusForbidden, &refused)
+}
+
+// The iPhone sends its copy again after storage_unavailable or not_found, and
+// otherwise relies on the copy in storage.
+func TestRetryOnlySaysARecordingIsGoneWhenItIs(t *testing.T) {
+	f, post, _ := newUploadFixture(t)
+	var presign presignReply
+	post("/presign", uploadFixtureRequest, http.StatusOK, &presign)
+	var item models.AudioTranscription
+	post("/complete", completionOf(presign.ObjectKey), http.StatusAccepted, &item)
+	if _, err := f.db.Exec(`UPDATE background_jobs SET status='failed' WHERE resource_id=$1`, item.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.Exec(`UPDATE audio_transcriptions SET status='failed' WHERE id=$1`, item.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	var reply models.ErrorResponse
+	f.head = headStatus(http.StatusNotFound)
+	post("/retry/"+item.ID, nil, http.StatusBadRequest, &reply)
+	if reply.Error != "storage_unavailable" {
+		t.Errorf("missing file: error = %q", reply.Error)
+	}
+	post("/retry/"+uuid.NewString(), nil, http.StatusNotFound, &reply)
+	if reply.Error != "not_found" {
+		t.Errorf("missing item: error = %q", reply.Error)
+	}
+
+	// Storage that cannot answer does not stop a retry. A client waits a minute for
+	// its answer, so the check has to give up well before that.
+	f.headRequest = func(r *http.Request) {
+		if deadline, ok := r.Context().Deadline(); !ok || time.Until(deadline) > 10*time.Second {
+			t.Errorf("the check may take until %v", deadline)
+		}
+	}
+	f.head = headStatus(http.StatusServiceUnavailable)
+	post("/retry/"+item.ID, nil, http.StatusAccepted, &item)
+	if item.Status != "pending" {
+		t.Errorf("retry: status = %q", item.Status)
+	}
+
+	away, err := database.NewWithSimpleProtocol(os.Getenv("TEST_DATABASE_URL"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	away.Close()
+	response := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(response)
+	c.Request = httptest.NewRequest(http.MethodPost, "/retry", nil)
+	c.Params = gin.Params{{Key: "id", Value: item.ID}}
+	c.Set("api_key", &models.APIKey{ID: f.actor})
+	(&Handler{DB: away}).RetryAudioTranscription(c)
+	if response.Code != http.StatusServiceUnavailable {
+		t.Errorf("database away: %d %s, want 503", response.Code, response.Body)
+	}
 }

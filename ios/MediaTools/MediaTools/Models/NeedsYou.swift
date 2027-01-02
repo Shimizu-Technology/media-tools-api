@@ -106,7 +106,7 @@ extension LocalRecording {
         case .invalid:
             reason = remoteTranscriptionID == nil ? "did not save fully" : "could not be read"
         case .uploadFailed:
-            reason = "upload paused"
+            reason = remoteTranscriptionID == nil ? "upload paused" : "transcription failed"
         default:
             reason = "not sent yet"
         }

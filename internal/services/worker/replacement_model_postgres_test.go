@@ -211,6 +211,29 @@ func TestRetryAsksAgainAboutABlankPiece(t *testing.T) {
 	}
 }
 
+// Every piece is fine by itself, but together they only repeat one sentence. The
+// saved pieces would make the same transcript again, so a retry must not use them.
+func TestRetryAfterAFailedQualityCheckStartsOver(t *testing.T) {
+	db := backfillDB(t)
+	source := filepath.Join(t.TempDir(), "meeting.mp3")
+	generateAudio(t.Context(), t, source, "sine=frequency=330:sample_rate=16000:duration=129,volume=0:enable='lt(mod(t,13),0.8)'", "-b:a", "64k")
+	user, id := ownedAudio(t.Context(), t, db, "meeting.mp3")
+	fake := useFakeSpeech(t, func(call int, _ *http.Request, _ []byte) (int, string) {
+		if call <= 10 {
+			return 200, `{"text":"The garden meeting moved to Friday and Priya will bring the plans."}`
+		}
+		return 200, fmt.Sprintf(`{"text":%q}`, distinctWords(call*40, 20))
+	})
+	opts := audio.TranscriberOptions{Model: audio.GPTTranscribe}
+	if got := runRecordingWith(t, db, id, source, opts, nil); got.Status != "failed" || !strings.Contains(got.ErrorMessage, "quality check") || fake.calls() != 10 {
+		t.Fatalf("repetitive: status=%q error=%q after %d requests", got.Status, got.ErrorMessage, fake.calls())
+	}
+	retryRecording(t, db, user, id)
+	if got := runRecordingWith(t, db, id, source, opts, nil); got.Status != "completed" || got.WordCount != 200 || fake.calls() != 20 {
+		t.Fatalf("retry: status=%q words=%d error=%q after %d requests", got.Status, got.WordCount, got.ErrorMessage, fake.calls())
+	}
+}
+
 // The 2nd, 4th and 6th of seven pieces come back blank. The wider request gives
 // the words of the 2nd and nothing for the 4th, and then the credit runs out. The
 // next attempt must have the words of the 2nd without paying for them again, and

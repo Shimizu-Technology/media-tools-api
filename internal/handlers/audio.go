@@ -684,6 +684,12 @@ func (h *Handler) RetryAudioTranscription(c *gin.Context) {
 	actor := getActorOwnership(c)
 	at, err := h.DB.GetAudioTranscriptionForActor(c.Request.Context(), id, actor.UserID, actor.APIKeyID)
 	if err != nil {
+		// The iPhone sends the recording again after not_found, so a database
+		// that is briefly away must not say that.
+		if !errors.Is(err, sql.ErrNoRows) {
+			c.JSON(http.StatusServiceUnavailable, models.ErrorResponse{Error: "database_unavailable", Message: "Please try again shortly", Code: http.StatusServiceUnavailable})
+			return
+		}
 		c.JSON(http.StatusNotFound, models.ErrorResponse{
 			Error:   "not_found",
 			Message: "Audio transcription not found",
@@ -736,6 +742,24 @@ func (h *Handler) RetryAudioTranscription(c *gin.Context) {
 
 	if writeModelUnavailable(c, h.AudioTranscriber.CheckAvailability()) {
 		return
+	}
+
+	// Without this, every retry of a lost file is accepted and then fails, and a
+	// phone that still has the recording never learns to send it again. Any other
+	// storage answer proves nothing, and a slow one must leave time to queue the
+	// retry, so the worker finds out.
+	if hasS3Source {
+		checkCtx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+		_, err := h.AudioStorage.HeadObject(checkCtx, at.AudioS3Key)
+		cancel()
+		if errors.Is(err, storage.ErrObjectNotFound) {
+			c.JSON(http.StatusBadRequest, models.ErrorResponse{
+				Error:   "storage_unavailable",
+				Message: "The stored recording is missing. Send the recording again if you still have it.",
+				Code:    http.StatusBadRequest,
+			})
+			return
+		}
 	}
 
 	at.Status = "pending"

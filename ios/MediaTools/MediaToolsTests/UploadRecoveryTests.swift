@@ -1,6 +1,13 @@
 import XCTest
 @testable import MediaTools
 
+/// Only the retry tests below expect one.
+extension RecordingUploadServicing {
+    func retryAudioItem(_ id: String, expectedOwnerID: String?) async throws -> AudioTranscription {
+        throw URLError(.notConnectedToInternet)
+    }
+}
+
 /// Answers like the server without a network. Presigning fails unless a test allows it.
 @MainActor
 private final class FakeUploadServer: RecordingUploadServicing {
@@ -13,8 +20,25 @@ private final class FakeUploadServer: RecordingUploadServicing {
     /// Runs while a completion is on its way, before its answer.
     var duringCompletion: (() async -> Void)?
 
+    /// What the server says about the item: its status, or an error. Offline when empty.
+    /// The last answer repeats.
+    var itemAnswers: [Result<String, Error>] = []
+    var retryError: Error?
+    private(set) var retriedItems: [String] = []
+
+    private func item(_ status: String) throws -> AudioTranscription {
+        let data = Data(#"{"id":"remote-1","title":"Memo","status":"\#(status)"}"#.utf8)
+        return try APIClient.makeDecoder().decode(AudioTranscription.self, from: data)
+    }
     func getAudioItem(_ id: String, expectedOwnerID: String?) async throws -> AudioTranscription {
-        throw URLError(.notConnectedToInternet)
+        guard let answer = itemAnswers.first else { throw URLError(.notConnectedToInternet) }
+        if itemAnswers.count > 1 { itemAnswers.removeFirst() }
+        return try item(answer.get())
+    }
+    func retryAudioItem(_ id: String, expectedOwnerID: String?) async throws -> AudioTranscription {
+        retriedItems.append(id)
+        if let retryError { throw retryError }
+        return try item("pending")
     }
     func uploadAudio(fileURL: URL, filename: String, mimeType: String, contentType: String, expectedOwnerID: String?) async throws -> AudioTranscription {
         throw URLError(.notConnectedToInternet)
@@ -413,5 +437,74 @@ final class UploadRecoveryTests: XCTestCase {
         try await wait { state == .serverProcessing }
         XCTAssertEqual(state, .serverProcessing)
         XCTAssertEqual(server.presigns, 0)
+    }
+
+    // MARK: A transcription that failed on the server
+
+    /// The server took the recording and could not transcribe it.
+    private func failTranscription() {
+        recorder.markServerAccepted(recordingID, transcriptionID: "remote-1")
+        recorder.markServerFailed(recordingID, message: "Transcription failed", invalidSource: false)
+        server.presignErrors = []
+    }
+
+    private func tapRetry() async throws {
+        await uploader.transcribe(try XCTUnwrap(recorder.recording(withID: recordingID)))
+    }
+
+    func testRetryingAFailedTranscriptionUsesTheCopyTheServerHas() async throws {
+        failTranscription()
+        server.itemAnswers = [.success("failed"), .success("processing")]
+        try await tapRetry()
+
+        XCTAssertEqual(server.retriedItems, ["remote-1"])
+        XCTAssertEqual(server.presigns, 0, "Sending the file again would leave two items")
+        XCTAssertEqual(state, .serverProcessing)
+    }
+
+    func testATranscriptionThatFinishedElsewhereIsNotRunAgain() async throws {
+        failTranscription()
+        server.itemAnswers = [.success("completed")]
+        try await tapRetry()
+        try await wait { state == nil }
+
+        XCTAssertNil(state, "The transcript is ready, so the iPhone no longer needs its copy")
+        XCTAssertEqual(server.retriedItems, [])
+        XCTAssertEqual(server.presigns, 0)
+    }
+
+    func testARetryThatIsAlreadyRunningIsFollowed() async throws {
+        failTranscription()
+        server.itemAnswers = [.success("failed"), .success("processing")]
+        server.retryError = APIError.httpError(statusCode: 409, code: "already_processing", message: "Busy")
+        try await tapRetry()
+
+        XCTAssertEqual(state, .serverProcessing)
+        XCTAssertEqual(server.presigns, 0)
+    }
+
+    func testTheFileIsSentAgainOnlyWhenTheServerNoLongerHasIt() async throws {
+        for gone in ["not_found", "storage_unavailable"] {
+            failTranscription()
+            transfers = []
+            server.itemAnswers = gone == "not_found"
+                ? [.failure(APIError.httpError(statusCode: 404, code: gone, message: "Gone"))]
+                : [.success("failed")]
+            server.retryError = APIError.httpError(statusCode: 400, code: gone, message: "Gone")
+            try await tapRetry()
+            try await wait { transfers.count == 1 }
+            XCTAssertEqual(transfers.count, 1, gone)
+        }
+    }
+
+    func testARetryWithoutAConnectionKeepsTheRecordingAndCanBeTappedAgain() async throws {
+        failTranscription()
+        try await tapRetry()
+        XCTAssertEqual(state, .uploadFailed)
+        XCTAssertEqual(server.presigns, 0)
+
+        server.itemAnswers = [.success("failed"), .success("processing")]
+        try await tapRetry()
+        XCTAssertEqual(state, .serverProcessing)
     }
 }

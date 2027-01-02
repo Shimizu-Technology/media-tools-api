@@ -548,6 +548,9 @@ const settleFormattingAfterFailedAttempt = `formatting_status = CASE
 // while keeping the earlier transcript and its derivatives intact. It only
 // applies when an earlier usable transcript exists: otherwise it returns an
 // empty outcome and the caller reports an ordinary failure.
+//
+// Either way the candidate's saved pieces go. The next attempt would put them
+// together into the same unusable transcript, so retrying could never help.
 func (db *DB) RejectAudioReplacementWithLease(ctx context.Context, lease JobLease, audioID, reason string) (AudioCompletionOutcome, error) {
 	tx, err := db.BeginTxx(ctx, nil)
 	if err != nil {
@@ -558,7 +561,24 @@ func (db *DB) RejectAudioReplacementWithLease(ctx context.Context, lease JobLeas
 	if err != nil {
 		return AudioCompletionOutcome{}, err
 	}
-	return rejectAudioReplacementTx(ctx, tx, lease, audioID, reason)
+	outcome, err := rejectAudioReplacementTx(ctx, tx, lease, audioID, reason)
+	if err != nil || outcome.Rejected {
+		return outcome, err
+	}
+	// Nothing was rejected, so the transaction is still open. A stopped
+	// recording is no longer active and keeps its pieces for the next attempt.
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM audio_chunk_checkpoints
+		WHERE audio_id = $1 AND EXISTS (
+			SELECT 1 FROM audio_transcriptions
+			WHERE id = $1 AND status IN ('pending', 'processing')
+		)`, audioID); err != nil {
+		return AudioCompletionOutcome{}, fmt.Errorf("clear unusable audio checkpoints: %w", failureWriteError(err))
+	}
+	if err := tx.Commit(); err != nil {
+		return AudioCompletionOutcome{}, fmt.Errorf("commit unusable audio checkpoints: %w", err)
+	}
+	return outcome, nil
 }
 
 // rejectAudioReplacementTx keeps the earlier transcript, records why the new

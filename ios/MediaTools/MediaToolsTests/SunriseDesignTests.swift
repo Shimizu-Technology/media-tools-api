@@ -456,6 +456,9 @@ final class NeedsYouSelectionTests: XCTestCase {
         XCTAssertEqual(recording(.invalid, duration: 1_705).needsYouDetail, "28:25, did not save fully")
         XCTAssertEqual(recording(.invalid, remoteID: "x", duration: 1_705).needsYouDetail, "28:25, could not be read")
         XCTAssertEqual(recording(.uploadFailed, duration: 60).needsYouDetail, "1:00, upload paused")
+        var refused = recording(.uploadFailed, duration: 60)
+        refused.remoteTranscriptionID = "remote-1"
+        XCTAssertEqual(refused.needsYouDetail, "1:00, transcription failed")
         XCTAssertEqual(recording(.invalid, duration: 0).needsYouDetail, "Did not save fully", "An unknown length is left out")
     }
 
