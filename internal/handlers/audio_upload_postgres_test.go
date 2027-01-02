@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -29,8 +30,10 @@ const uploadFixtureSize = 1234
 type uploadFixture struct {
 	db *database.DB
 	// head answers every check of a stored file.
-	head  func() (*http.Response, error)
-	actor string
+	head func() (*http.Response, error)
+	// headRequest, when set, sees each of those checks.
+	headRequest func(*http.Request)
+	actor       string
 }
 
 func headStatus(status int) func() (*http.Response, error) {
@@ -71,6 +74,9 @@ func newUploadFixture(t *testing.T) (*uploadFixture, func(path string, body any,
 	http.DefaultTransport = pipelineTransport(func(r *http.Request) (*http.Response, error) {
 		if r.Method != http.MethodHead {
 			return nil, fmt.Errorf("unexpected %s to storage", r.Method)
+		}
+		if f.headRequest != nil {
+			f.headRequest(r)
 		}
 		return f.head()
 	})
@@ -224,7 +230,13 @@ func TestRetryOnlySaysARecordingIsGoneWhenItIs(t *testing.T) {
 		t.Errorf("missing item: error = %q", reply.Error)
 	}
 
-	// Storage that cannot answer does not stop a retry.
+	// Storage that cannot answer does not stop a retry. A client waits a minute for
+	// its answer, so the check has to give up well before that.
+	f.headRequest = func(r *http.Request) {
+		if deadline, ok := r.Context().Deadline(); !ok || time.Until(deadline) > 10*time.Second {
+			t.Errorf("the check may take until %v", deadline)
+		}
+	}
 	f.head = headStatus(http.StatusServiceUnavailable)
 	post("/retry/"+item.ID, nil, http.StatusAccepted, &item)
 	if item.Status != "pending" {

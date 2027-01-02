@@ -746,9 +746,13 @@ func (h *Handler) RetryAudioTranscription(c *gin.Context) {
 
 	// Without this, every retry of a lost file is accepted and then fails, and a
 	// phone that still has the recording never learns to send it again. Any other
-	// storage answer proves nothing, so the worker finds out.
+	// storage answer proves nothing, and a slow one must leave time to queue the
+	// retry, so the worker finds out.
 	if hasS3Source {
-		if _, err := h.AudioStorage.HeadObject(c.Request.Context(), at.AudioS3Key); errors.Is(err, storage.ErrObjectNotFound) {
+		checkCtx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+		_, err := h.AudioStorage.HeadObject(checkCtx, at.AudioS3Key)
+		cancel()
+		if errors.Is(err, storage.ErrObjectNotFound) {
 			c.JSON(http.StatusBadRequest, models.ErrorResponse{
 				Error:   "storage_unavailable",
 				Message: "The stored recording is missing. Send the recording again if you still have it.",
