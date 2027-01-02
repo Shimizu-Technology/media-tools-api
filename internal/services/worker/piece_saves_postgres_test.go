@@ -159,20 +159,23 @@ func TestSavingPiecesTakesFewRoundTrips(t *testing.T) {
 	finished := make(chan struct{})
 	go func() {
 		defer close(watched)
-		for last := 0; ; time.Sleep(3 * time.Millisecond) {
+		for last, done := 0, false; ; time.Sleep(3 * time.Millisecond) {
+			select {
+			case <-finished:
+				done = true // One more look, after the last save.
+			default:
+			}
 			var now int
 			if err := direct.Get(&now, `SELECT processing_progress FROM audio_transcriptions WHERE id=$1`, id); err != nil || now < last {
 				t.Errorf("progress went from %d to %d (%v)", last, now, err)
 				return
 			}
 			last = now
-			select {
-			case <-finished:
+			if done {
 				if last != 90 {
 					t.Errorf("progress ended at %d, want 90", last)
 				}
 				return
-			default:
 			}
 		}
 	}()

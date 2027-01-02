@@ -16,6 +16,8 @@ pieces of a few seconds, that delay decides how fast a recording finishes.
   several statements.
 - The statement checks the lease after it has the lock, and the triggers check it
   again when a chunk is written. A worker that lost the job writes nothing.
+- If someone is changing the item at that moment, for example its title, only the
+  progress is skipped. The answer is paid for and does not wait.
 - A worker sends its next chunk only after its last answer is saved. If another
   chunk fails or the credits run out, answers already on their way are still
   saved.

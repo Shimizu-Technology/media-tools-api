@@ -186,22 +186,25 @@ func (db *DB) UpdateAudioProcessingWithLease(ctx context.Context, lease JobLease
 }
 
 // SaveAudioPieceWithLease saves one finished piece under its checkpoint key,
-// together with the job's transcribing progress. It writes both or, when the
-// caller no longer owns the lease or the audio item is no longer active,
-// neither. A caller saves only after rejecting whatever the key held, so the
-// new result replaces it. An empty key updates only the progress. Progress
-// never goes back, in whatever order parallel pieces arrive.
+// together with the job's transcribing progress. When the caller no longer owns
+// the lease or the audio item is no longer active, it writes neither. A caller
+// saves only after rejecting whatever the key held, so the new result replaces
+// it. An empty key updates only the progress. Progress never goes back, in
+// whatever order parallel pieces arrive.
 //
 // One statement is one round trip, and its own transaction. The job row is
 // locked only while the database runs it, never while we wait on the network,
 // so neither other pieces nor lease renewal queue behind a distant server.
 //
 // Each step reads from the one before, which fixes the order:
-//   - lease takes the job lock first, as lockJobLeaseTx does, and presents the
-//     token to the fencing triggers. After waiting for the lock, PostgreSQL
-//     checks a changed row again, so a takeover leaves no row here.
-//   - progress and saved write only if lease returned a row. The checkpoint
-//     trigger checks the token and the database clock again, after any wait.
+//   - held takes the job lock first, as lockJobLeaseTx does. After waiting for
+//     it, PostgreSQL checks a changed row again, so a takeover leaves no row.
+//   - lease compares the clock only once we hold the lock. Before that, the
+//     lease could still expire, or a renewal could still be on its way. It also
+//     presents the token to the fencing triggers.
+//   - unlocked leaves out an item that someone is changing, for example its
+//     title. Then only the progress is skipped. The piece is paid for, and must
+//     not wait or fail because of a percentage.
 func (db *DB) SaveAudioPieceWithLease(
 	ctx context.Context,
 	lease JobLease,
@@ -218,8 +221,8 @@ func (db *DB) SaveAudioPieceWithLease(
 	}
 	var active bool
 	err := db.GetContext(ctx, &active, `
-		WITH lease AS MATERIALIZED (
-			SELECT set_config('app.job_lease_token', lease_token::text, true) AS token
+		WITH held AS MATERIALIZED (
+			SELECT lease_token, lease_expires_at
 			FROM background_jobs
 			WHERE id = $1
 			  AND job_type = 'audio_transcription'
@@ -227,23 +230,34 @@ func (db *DB) SaveAudioPieceWithLease(
 			  AND status = 'running'
 			  AND locked_by = $3
 			  AND lease_token = $4::uuid
-			  AND lease_expires_at > clock_timestamp()
 			FOR UPDATE
+		), lease AS MATERIALIZED (
+			SELECT set_config('app.job_lease_token', lease_token::text, true) AS token
+			FROM held
+			WHERE lease_expires_at > clock_timestamp()
+		), item AS MATERIALIZED (
+			SELECT audio_transcriptions.id
+			FROM lease, audio_transcriptions
+			WHERE audio_transcriptions.id = $2
+			  AND status IN ('pending', 'processing')
+			  AND lease.token <> ''
+		), unlocked AS MATERIALIZED (
+			SELECT audio_transcriptions.id
+			FROM item JOIN audio_transcriptions ON audio_transcriptions.id = item.id
+			FOR NO KEY UPDATE OF audio_transcriptions SKIP LOCKED
 		), progress AS (
 			UPDATE audio_transcriptions
 			SET processing_stage = 'transcribing',
 				processing_progress = GREATEST(processing_progress, $5)
-			FROM lease
-			WHERE audio_transcriptions.id = $2
+			FROM unlocked
+			WHERE audio_transcriptions.id = unlocked.id
 			  AND status IN ('pending', 'processing')
-			  AND lease.token <> ''
-			RETURNING audio_transcriptions.id
 		), saved AS (
 			INSERT INTO audio_chunk_checkpoints (audio_id, content_hash, result)
-			SELECT id, $6::text, $7::jsonb FROM progress WHERE $6::text <> ''
+			SELECT id, $6::text, $7::jsonb FROM item WHERE $6::text <> ''
 			ON CONFLICT (audio_id, content_hash) DO UPDATE SET result = EXCLUDED.result
 		)
-		SELECT EXISTS (SELECT 1 FROM progress)`,
+		SELECT EXISTS (SELECT 1 FROM item)`,
 		lease.JobID, audioID, lease.Owner, lease.Token, progress, checkpointKey, string(encoded),
 	)
 	if err != nil {
